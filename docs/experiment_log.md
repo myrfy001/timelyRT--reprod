@@ -44,4 +44,16 @@ Every iteration records: Git commit goal, what was implemented/changed, exact co
   - Cost model automatically selects dual-path `NB=1/NB=2` + CU partitioning on `2×K500SM PCIe` and pure full-SM `NB=1` on NVLink.
   - Background downloads on `node11-cf` completed: `/data/models/Qwen3-0.6B` (1.5 GiB) and `/data/models/Qwen3-8B` (16 GiB) ready alongside `/data/models/Qwen3.8-27B` (Qwen3.5-27B hybrid).
 
+---
+
+## Iteration 3 — M5 (Multi-Target Emitters), M6 (Thin HIP/hipBLAS Runtime), & Compiler Driver (`timelyc`)
+- **Implemented**:
+  - `src/timelyrt/runtime/`: `timely_ffi.h` C ABI + `timely_hip_rt.hpp` (zero-dependency sharded Safetensors BF16 loader with QKV/GateUp vertical weight merging, `hipBLAS` BF16 GEMM wrapper, `hipExtStreamCreateWithCUMask` CU-partitioned stream helper).
+  - `src/timelyrt/backends/emit_kernel_hip.py`: Native wavefront-64 (`gfx928`) fused HIP C++ kernels (`embed_lookup` with LEAD=1 GPU-token handoff, `fused_residual_rms_norm`, `fused_qk_norm_rope_kv_store`, `fused_silu_mul`, unified causal `paged(16)` GQA attention, GPU-side `argmax_sample`).
+  - `src/timelyrt/backends/emit_kernel_triton.py`: Standalone Triton `@triton.jit` fused kernels for K500SM.
+  - `src/timelyrt/backends/emit_host_cpp.py`, `emit_host_python.py`, `emit_host_rust.py`: Multi-target standalone host runtimes (zero vLLM/SGLang imports, single-table continuous batching, 1-copy H2D packed metadata, prefix caching, interval-packed shared scratch, LEAD=0/1 ring buffers, HIP Graph capture/replay).
+  - `src/timelyrt/driver.py`: End-to-end `timelyc` CLI & Python compiler driver invoking `hipcc` and `rustc`.
+- **Verification**: `python3 scripts/run_tests.py tests/unit tests/checker tests/codegen` → **45/45 PASS in 0.75 s**.
+
+
 
