@@ -481,7 +481,7 @@ def check_module(mod: L1Module) -> CheckReport:
     for fname, fn in mod.funcs.items():
         pre_slices: List[StateSlice] = []
         for sname, sspec in mod.states.items():
-            if len(sspec.shape) == 5:  # (L, R, S, Hk, Dh) -> K[l, r, 0:pos]
+            if sspec.has_format("paged"):  # paged KV state: K[l, r, 0:pos] pre-initialized
                 pre_slices.append(
                     StateSlice(
                         sname,
@@ -492,7 +492,7 @@ def check_module(mod: L1Module) -> CheckReport:
                         ),
                     )
                 )
-            elif len(sspec.shape) == 4:  # (L, R, ...) recurrent / conv state
+            else:  # recurrent / ring state: S[l, r] pre-initialized
                 pre_slices.append(
                     StateSlice(
                         sname,

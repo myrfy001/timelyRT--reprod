@@ -25,3 +25,23 @@ Every iteration records: Git commit goal, what was implemented/changed, exact co
   - **32/32 injected concurrency bugs caught (100% catch rate, 0 false positives)** across all 4 paper error classes + deadlock cycles.
   - **$O(L)$ static check scaling**: `L=8: 12.6ms`, `L=16: 19.6ms`, `L=36: 46.4ms`, `L=48: 57.4ms`, `L=96: 124.6ms`, `L=128: 157.4ms` (12.5× for 16× depth!).
 
+---
+
+## Iteration 2 — M4 (L1→L2→L3 Co-Optimization Passes), Backend Descriptors, & M7 Modular Timely Specs
+- **Implemented**:
+  - `src/timelyrt/backends/descriptor.py`: Non-compiling `describe()` callbacks for K500SM (`gfx928`, 120 CUs, wavefront=64).
+  - `src/timelyrt/passes/`:
+    - `lower_l1_to_l2.py`: Compact `LayerLoop` L2 lowering for dense, MoE, and three-state hybrid models.
+    - `t_fusion.py`: `t`-preserving memory-bound fusion + shared-input GEMM merging (`QKV`, `GateUp`) + cross-layer residual+RMSNorm fusion.
+    - `collective_opt.py`: Redundant resharding cancellation, `AllReduce+Slice → ReduceScatter`, post-collective epilogue fusion.
+    - `host_kernel_coplan.py`: `tile_m`-aligned prefill chunking, linear-scan interval-graph scratch packing, joint HBM & heterogeneous hybrid state budgeting.
+    - `cost_model.py`: Hardware-guided analytical cost model + CU-mask ratio search + sync-free `NB=1 ↔ NB=2` crossover threshold discovery.
+    - `stream_ring_synth.py`: `t`-driven streams, transitive-reduced minimal events, `LEAD=0/1` ring buffers, HIP Graph tagging.
+    - `lower_l2_to_l3.py`: Splits L2 into target-independent `L3HostIR` + `L3KernelIR` and runs `verify_l3`.
+  - `src/specs/`: Modular model, flow/schedule, and K500SM hardware specs (all deployments **≤150 LoC** total!).
+- **Verification**: `python3 scripts/run_tests.py tests/unit tests/checker` → **44/44 PASS in 0.66 s**.
+  - Table 4 fusion sweep on Qwen3-8B: `no_fusion=362 → mid_chain_k=254 → layer_end_kv=146 → full_fusion=146` (**59.7%** reduction, paper: 364→146 / 59.9%).
+  - Cost model automatically selects dual-path `NB=1/NB=2` + CU partitioning on `2×K500SM PCIe` and pure full-SM `NB=1` on NVLink.
+  - Background downloads on `node11-cf` completed: `/data/models/Qwen3-0.6B` (1.5 GiB) and `/data/models/Qwen3-8B` (16 GiB) ready alongside `/data/models/Qwen3.8-27B` (Qwen3.5-27B hybrid).
+
+

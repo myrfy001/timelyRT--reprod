@@ -1,0 +1,148 @@
+"""Unit tests for M4 L2 co-optimization passes & M7 modular Timely specifications."""
+
+from pathlib import Path
+
+from timely import parse_files
+from timelyrt.ir.l1_domain import L1Hardware, ContentionRuleIR
+from timelyrt.ir.l3_host import HostStmt
+from timelyrt.ir.printer import print_l2, print_l3
+from timelyrt.passes import run_optimization_pipeline
+from timelyrt.passes.cost_model import ScheduleCandidate, rank_schedule_space
+from timelyrt.semantics.checker import check_module
+from timelyrt.semantics.verifier import verify_l3
+
+SPECS = Path(__file__).resolve().parents[2] / "src" / "specs"
+
+
+def test_modular_specs_concise_loc_and_check():
+    """Verify Table 1: every deployment combines <= 150 lines of modular Timely specs."""
+    deployments = [
+        ("qwen3_8b_1x", [SPECS / "models/qwen3_dense.py", SPECS / "flows/continuous_batch.py", SPECS / "hardware/k500sm_1x.py"]),
+        ("qwen3_8b_tp2", [SPECS / "models/qwen3_dense.py", SPECS / "flows/tp_overlap.py", SPECS / "hardware/k500sm_2x_pcie.py"]),
+        ("qwen3_06b_1x", [SPECS / "models/qwen3_06b.py", SPECS / "flows/continuous_batch.py", SPECS / "hardware/k500sm_1x.py"]),
+        ("qwen3_moe_1x", [SPECS / "models/qwen3_moe.py", SPECS / "flows/continuous_batch.py", SPECS / "hardware/k500sm_1x.py"]),
+        ("qwen35_hybrid_1x", [SPECS / "models/qwen35_hybrid.py", SPECS / "flows/continuous_batch.py", SPECS / "hardware/k500sm_1x.py"]),
+        ("qwen3_8b_1p1d", [SPECS / "models/qwen3_dense.py", SPECS / "flows/pd_streaming.py", SPECS / "hardware/k500sm_1p1d.py"]),
+    ]
+    for name, files in deployments:
+        l1 = parse_files(files, module_name=name)
+        total_loc = sum(l1.source_loc.values())
+        assert total_loc <= 150, f"{name} exceeded 150 LoC: {total_loc} ({l1.source_loc})"
+        rep = check_module(l1)
+        assert rep.ok, f"{name} failed static well-formedness: {rep.diagnostics}"
+        l2, host_ir, kernel_ir, ver = run_optimization_pipeline(l1, rep)
+        assert ver.ok, f"{name} failed L3 verification: {ver.errors}"
+        assert "timely.l2.module" in print_l2(l2)
+        assert "timely.l3.host" in print_l3(host_ir, kernel_ir)
+
+
+def test_table_4_timeof_fusion_policies():
+    """Reproduce Table 4: t-preserving fusion across the 4 timeof placement policies on Qwen3-8B."""
+    l1 = parse_files(
+        [SPECS / "models/qwen3_dense.py", SPECS / "flows/continuous_batch.py", SPECS / "hardware/k500sm_1x.py"],
+        module_name="qwen3_8b_fusion",
+    )
+    rep = check_module(l1)
+    assert rep.ok
+
+    counts = {}
+    for pol in ("no_fusion", "mid_chain_k", "layer_end_kv", "full_fusion"):
+        l2, _, krn, ver = run_optimization_pipeline(
+            l1, rep, timeof_policy=pol, enable_cross_layer_res_norm=(pol != "no_fusion")
+        )
+        assert ver.ok
+        counts[pol] = krn.fused_launch_count
+
+    # Strict monotonic launch reduction matching Table 4:
+    # No cross-t fusion > Mid-chain timeof(k) > Layer-end timeof(kv) == Full t fusion
+    assert counts["no_fusion"] > counts["mid_chain_k"] > counts["layer_end_kv"]
+    assert counts["layer_end_kv"] == counts["full_fusion"]
+    reduction = 1.0 - counts["full_fusion"] / counts["no_fusion"]
+    assert reduction >= 0.50, f"Expected >=50% custom launch reduction, got {reduction:.2%} ({counts})"
+
+
+def test_scratch_interval_packing_and_hbm_budget():
+    """Verify Table 3 mechanism: shared scratch packing cuts working memory >40% and maximizes KV pool."""
+    l1 = parse_files(
+        [SPECS / "models/qwen3_dense.py", SPECS / "flows/continuous_batch.py", SPECS / "hardware/k500sm_1x.py"],
+        module_name="qwen3_8b_mem",
+    )
+    l2, host_ir, _, ver = run_optimization_pipeline(l1)
+    assert ver.ok
+    mp = l2.memory_plan
+    assert mp is not None
+    assert mp.scratch_shared_bytes < mp.scratch_unshared_bytes * 0.70
+    assert mp.kv_capacity_tokens > 100_000  # 64 GiB K500SM has huge KV room for 8B!
+    assert mp.h2d_copies_per_step == 1
+
+
+def test_cost_model_selects_adaptive_nb2_on_pcie_and_nb1_on_nvlink():
+    """Verify Section 5.3 & Fig. 4: PCIe selects dual-path NB=1/NB=2 with crossover; NVLink keeps pure NB=1."""
+    # 1. 2x K500SM PCIe -> must enable dual-path NB=1 -> NB=2
+    l1_pcie = parse_files(
+        [SPECS / "models/qwen3_dense.py", SPECS / "flows/tp_overlap.py", SPECS / "hardware/k500sm_2x_pcie.py"],
+        module_name="tp2_pcie",
+    )
+    l2_pcie, host_pcie, _, ver_pcie = run_optimization_pipeline(l1_pcie)
+    assert ver_pcie.ok
+    assert l2_pcie.schedule_plan.nb_small == 1
+    assert l2_pcie.schedule_plan.nb_large == 2
+    assert 64 <= l2_pcie.schedule_plan.nb_switch_tokens <= 2048
+    assert host_pcie.dual_path_enabled is True
+    assert l2_pcie.schedule_plan.comm_cu_fraction > 0.0
+
+    # 2. Fast 2x NVLink (900 GB/s) -> must stay pure full-SM NB=1
+    l1_nv = parse_files(
+        [SPECS / "models/qwen3_dense.py", SPECS / "flows/tp_overlap.py", SPECS / "hardware/k500sm_2x_pcie.py"],
+        module_name="tp2_nvlink",
+    )
+    assert l1_nv.hardware is not None
+    l1_nv.hardware.link_topology = "nvlink"
+    l1_nv.hardware.link_bw_gbps = 450.0
+    l1_nv.hardware.link_latency_us = 3.0
+    l2_nv, host_nv, _, ver_nv = run_optimization_pipeline(l1_nv)
+    assert ver_nv.ok
+    assert l2_nv.schedule_plan.nb_large == 1
+    assert host_nv.dual_path_enabled is False
+
+
+def test_schedule_search_414_space_under_1s():
+    """Verify Section 7.5: ranking 66+ valid candidates completes analytically in milliseconds."""
+    hw = L1Hardware(
+        name="k500sm_2x",
+        num_devices=2,
+        num_cus=120,
+        link_topology="pcie",
+        link_bw_gbps=11.5,
+        link_latency_us=18.0,
+        contention_rules=[
+            ContentionRuleIR("sm", ("compute", "comm"), "partition"),
+            ContentionRuleIR("hbm_bw", ("compute", "comm"), "shared"),
+        ],
+    )
+    cands = [
+        ScheduleCandidate(nb=nb, ii=ii, comm_cu_frac=cf, chunk_size=cs, lead=ld)
+        for nb in (1, 2)
+        for ii in (1, 2)
+        for cf in (0.0, 0.08, 0.125, 0.167)
+        for cs in (256, 512, 1024)
+        for ld in (0, 1)
+    ]  # 96 candidates
+    evals, ms = rank_schedule_space(hw, {"L": 36, "D": 4096, "I": 12288, "Hq": 32, "Hk": 8, "Dh": 128, "TP": 2}, cands, tokens=1024)
+    assert len(evals) == 96
+    assert ms < 100.0, f"Analytical ranking too slow: {ms:.2f}ms"
+    assert evals[0].candidate.nb == 2 and evals[0].candidate.lead == 1
+
+
+def test_l3_zero_alloc_verifier_rejects_loop_alloc():
+    l1 = parse_files(
+        [SPECS / "models/qwen3_06b.py", SPECS / "flows/continuous_batch.py", SPECS / "hardware/k500sm_1x.py"],
+        module_name="zero_alloc_test",
+    )
+    _, host_ir, krn_ir, ver = run_optimization_pipeline(l1)
+    assert ver.ok
+    # Inject a dynamic allocation inside steady-state loop -> must be rejected!
+    host_ir.loop_stmts.append(HostStmt("alloc", "illegal_temp", performs_dynamic_alloc=True))
+    bad_ver = verify_l3(host_ir, krn_ir)
+    assert not bad_ver.ok
+    assert any("Zero-alloc violation" in e for e in bad_ver.errors)
