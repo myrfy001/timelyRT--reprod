@@ -1,0 +1,32 @@
+{
+  "model": "Qwen3.5-27B (/models/Qwen3.8-27B)",
+  "architecture": "Qwen3_5ForConditionalGeneration",
+  "layers_total": 64,
+  "layers_linear_gated_deltanet": 48,
+  "layers_full_attention": 16,
+  "weights_disk_gib": 51.75,
+  "per_slot_linear_state_mib": 73.88,
+  "kv_bytes_per_tok_timely_kib": 64.0,
+  "kv_bytes_per_tok_uniform_kib": 256.0,
+  "capacity_k500sm_64g": {
+    "hbm_cap_gib": 62.0,
+    "timely_linear_slots": "12 active + 12 snap",
+    "timely_linear_state_gib": 1.73,
+    "timely_kv_tokens": 133471,
+    "uniform_kv_tokens": 37899,
+    "kv_capacity_gain_x": 3.52
+  },
+  "capacity_a100_73g_matched": {
+    "hbm_cap_gib": 73.0,
+    "timely_linear_slots": "32 active + 32 snap",
+    "timely_linear_state_gib": 4.62,
+    "timely_kv_tokens": 288486,
+    "uniform_kv_tokens": 88473,
+    "kv_capacity_gain_x": 3.26
+  },
+  "prefix_agent_4k_empirical_k500sm": {
+    "snapshot_restore_48layers_ms": 0.212,
+    "prefix_recompute_64layers_ms": 2061.61,
+    "ttft_speedup_x": 9708.7
+  }
+}

@@ -379,32 +379,63 @@ __global__ void timely_paged_gqa_attention_bf16(
     float m_i = -1e30f;
     float l_i = 0.0f;
 
-    for (int s = wid; s < seq_len; s += NUM_WAVES) {{
-        int blk_id = btbl[s / block_size];
-        int blk_off = s % block_size;
-        int64_t kv_base = (((int64_t)blk_id * block_size + blk_off) * Hk + hk) * Dh;
-        const hip_bfloat16* k_ptr = k_cache_layer + kv_base;
-        const hip_bfloat16* v_ptr = v_cache_layer + kv_base;
+    if (Dh == 128 && block_size == 16 && WF_SIZE == 64) {{
+        // Fast path: 100% bit-shift addressing (zero integer division!) + 2-elem register path
+        float q0 = q_reg[0], q1 = q_reg[1];
+        float a0 = 0.0f, a1 = 0.0f;
+        int64_t hk_off = (int64_t)hk * 128;
+        int64_t tok_stride = (int64_t)Hk * 128;
+        int64_t blk_stride = 16 * tok_stride;
+        for (int s = wid; s < seq_len; s += NUM_WAVES) {{
+            int blk_id = btbl[s >> 4];
+            int blk_off = s & 15;
+            int64_t kv_base = (int64_t)blk_id * blk_stride + (int64_t)blk_off * tok_stride + hk_off;
+            const hip_bfloat16* k_ptr = k_cache_layer + kv_base;
+            const hip_bfloat16* v_ptr = v_cache_layer + kv_base;
+            float dot = q0 * bf16_to_f32(k_ptr[lane]) + q1 * bf16_to_f32(k_ptr[lane + 64]);
+            dot += __shfl_xor(dot, 32, 64);
+            dot += __shfl_xor(dot, 16, 64);
+            dot += __shfl_xor(dot, 8, 64);
+            dot += __shfl_xor(dot, 4, 64);
+            dot += __shfl_xor(dot, 2, 64);
+            dot += __shfl_xor(dot, 1, 64);
+            float m_new = fmaxf(m_i, dot);
+            float exp_old = __expf(m_i - m_new);
+            float p = __expf(dot - m_new);
+            l_i = l_i * exp_old + p;
+            a0 = a0 * exp_old + p * bf16_to_f32(v_ptr[lane]);
+            a1 = a1 * exp_old + p * bf16_to_f32(v_ptr[lane + 64]);
+            m_i = m_new;
+        }}
+        acc[0] = a0; acc[1] = a1;
+    }} else {{
+        for (int s = wid; s < seq_len; s += NUM_WAVES) {{
+            int blk_id = btbl[s / block_size];
+            int blk_off = s % block_size;
+            int64_t kv_base = (((int64_t)blk_id * block_size + blk_off) * Hk + hk) * Dh;
+            const hip_bfloat16* k_ptr = k_cache_layer + kv_base;
+            const hip_bfloat16* v_ptr = v_cache_layer + kv_base;
 
-        float dot = 0.0f;
-        for (int e = 0; e < elems; ++e) {{
-            int d = lane + e * WF_SIZE;
-            if (d < Dh) dot += q_reg[e] * bf16_to_f32(k_ptr[d]);
-        }}
-        for (int off = WF_SIZE / 2; off > 0; off >>= 1) {{
-            dot += __shfl_xor(dot, off, WF_SIZE);
-        }}
+            float dot = 0.0f;
+            for (int e = 0; e < elems; ++e) {{
+                int d = lane + e * WF_SIZE;
+                if (d < Dh) dot += q_reg[e] * bf16_to_f32(k_ptr[d]);
+            }}
+            for (int off = WF_SIZE / 2; off > 0; off >>= 1) {{
+                dot += __shfl_xor(dot, off, WF_SIZE);
+            }}
 
-        float m_new = fmaxf(m_i, dot);
-        float exp_old = expf(m_i - m_new);
-        float p = expf(dot - m_new);
-        l_i = l_i * exp_old + p;
-        for (int e = 0; e < elems; ++e) {{
-            int d = lane + e * WF_SIZE;
-            float vv = (d < Dh) ? bf16_to_f32(v_ptr[d]) : 0.0f;
-            acc[e] = acc[e] * exp_old + p * vv;
+            float m_new = fmaxf(m_i, dot);
+            float exp_old = expf(m_i - m_new);
+            float p = expf(dot - m_new);
+            l_i = l_i * exp_old + p;
+            for (int e = 0; e < elems; ++e) {{
+                int d = lane + e * WF_SIZE;
+                float vv = (d < Dh) ? bf16_to_f32(v_ptr[d]) : 0.0f;
+                acc[e] = acc[e] * exp_old + p * vv;
+            }}
+            m_i = m_new;
         }}
-        m_i = m_new;
     }}
 
     // Merge 4 wavefronts' partial online-softmax states via LDS
@@ -610,6 +641,40 @@ __global__ void timely_unfused_kv_store_bf16(
         const hip_bfloat16* vs = qkv + (int64_t)tok * qkv_stride + (Hq + Hk + kh) * Dh;
         v_cache_layer[kv_base + tid] = vs[tid];
         v_cache_layer[kv_base + tid + 64] = vs[tid + 64];
+    }}
+}}
+
+/* 10. Wavefront-64 Vectorized bf16x8 Skinny GEMV/GEMM (M <= 4, K % 8 == 0)
+ * Saturates K500SM HBM2e (~650 GB/s vs hipBLAS 276 GB/s at M=1)!
+ * Grid: (ceil(N / 4), M), Block: 256 threads (4 wavefronts of 64 lanes, 1 wavefront per output row). */
+__global__ void timely_gemv_bf16_nt(
+    const hip_bfloat16* __restrict__ A,
+    const hip_bfloat16* __restrict__ B,
+    hip_bfloat16* __restrict__ C,
+    int M, int N, int K
+) {{
+    int wid = threadIdx.x / WF_SIZE;   // 0..3
+    int lane = threadIdx.x % WF_SIZE;  // 0..63
+    int n = blockIdx.x * 4 + wid;
+    int m = blockIdx.y;
+    if (n >= N || m >= M) return;
+
+    const bf16x8* a8 = reinterpret_cast<const bf16x8*>(A + (int64_t)m * K);
+    const bf16x8* b8 = reinterpret_cast<const bf16x8*>(B + (int64_t)n * K);
+    int k8 = K / 8;
+
+    float acc = 0.0f;
+    for (int i = lane; i < k8; i += WF_SIZE) {{
+        bf16x8 va = a8[i];
+        bf16x8 vb = b8[i];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {{
+            acc = fmaf(bf16_to_f32(va.v[j]), bf16_to_f32(vb.v[j]), acc);
+        }}
+    }}
+    acc = wave_reduce_sum(acc);
+    if (lane == 0) {{
+        C[(int64_t)m * N + n] = f32_to_bf16(acc);
     }}
 }}
 

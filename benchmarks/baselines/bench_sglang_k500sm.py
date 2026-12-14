@@ -30,6 +30,7 @@ def bench_model_sglang(model_path: str, concurrencies: list[int], in_len: int, o
     llm = sgl.Engine(
         model_path=model_path,
         dtype="bfloat16",
+        attention_backend="triton",
         mem_fraction_static=0.85,
         disable_radix_cache=False,
         log_level="warning",

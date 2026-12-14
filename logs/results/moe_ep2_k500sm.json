@@ -1,0 +1,41 @@
+{
+  "model": "Qwen3-30B-A3B (EP=2, 48L, 128E, top-8)",
+  "sweep": [
+    {
+      "tokens": 64,
+      "unfused_serial_ms": 285.22,
+      "grouped_nb1_ms": 86.83,
+      "grouped_nb2_overlap_ms": 170.73,
+      "grouped_speedup_vs_serial": 3.285,
+      "overlap_speedup_vs_serial": 1.671,
+      "overlap_vs_nb1": 0.509
+    },
+    {
+      "tokens": 256,
+      "unfused_serial_ms": 326.26,
+      "grouped_nb1_ms": 125.41,
+      "grouped_nb2_overlap_ms": 192.1,
+      "grouped_speedup_vs_serial": 2.602,
+      "overlap_speedup_vs_serial": 1.698,
+      "overlap_vs_nb1": 0.653
+    },
+    {
+      "tokens": 512,
+      "unfused_serial_ms": 393.57,
+      "grouped_nb1_ms": 173.91,
+      "grouped_nb2_overlap_ms": 221.2,
+      "grouped_speedup_vs_serial": 2.263,
+      "overlap_speedup_vs_serial": 1.779,
+      "overlap_vs_nb1": 0.786
+    },
+    {
+      "tokens": 1024,
+      "unfused_serial_ms": 511.99,
+      "grouped_nb1_ms": 233.82,
+      "grouped_nb2_overlap_ms": 293.43,
+      "grouped_speedup_vs_serial": 2.19,
+      "overlap_speedup_vs_serial": 1.745,
+      "overlap_vs_nb1": 0.797
+    }
+  ]
+}

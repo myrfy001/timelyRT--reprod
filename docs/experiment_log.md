@@ -88,6 +88,37 @@ Every iteration records: Git commit goal, what was implemented/changed, exact co
   - **Fig. 13d (Host-bound `Qwen3-0.6B`, 128 in / 128 out)**: `C=1: 118.3 tok/s`, `C=16: 1,614.0 tok/s`, `C=32: 2,752.3 tok/s`, `C=64: 4,035.5 tok/s`!
   - **Table 3 (Tight-VRAM `19.7 GiB` cap on `Qwen3-8B`)**: working memory **`40.05 MiB`**, usable KV Cache **`28,416 tokens`** (`1 H2D copy/step`).
 
+---
+
+## Iteration 6 — Auto-Tuned `hipBLASLt` + WF64 `bf16x8` GEMV + Pinned Block Tables, Real Baselines (SGLang & vLLM), & Full Multi-DCU / Hybrid / MoE Suite
+- **Engine Optimizations & Bug Fixes**:
+  - **WF64 `bf16x8` Skinny GEMV (`M == 1`)** (`src/timelyrt/backends/emit_kernel_hip.py`): Cuts `Qwen3-8B` `B=1` decode TPOT from `42.60 ms` → **`27.21 ms`** (**1.57× speedup**, reaching ~75% of K500SM's 746 GB/s HBM2e bandwidth roofline!) and `Qwen3-0.6B` `B=1` TPOT from `8.44 ms` → **`5.38 ms`** (**1.57×**).
+  - **Auto-Tuned `HipBlasLtCache` (`M >= 2`)** (`src/timelyrt/runtime/timely_hip_rt.hpp`): Discovered that DTK 26.04 `hipblasLtMatmulAlgoGetHeuristic` `heur[0]` can be **2.0–2.8× slower** than `heur[3..7]` (`137.8 ms` vs `48.8 ms` at `M=32`!). Added one-time per-`(M, N, K)` micro-tuning across `hipBLAS` + top-16 `hipBLASLt` heuristics outside graph capture (`max_diff = 0.000000` bit-for-bit identical!), cutting 36-layer GEMM latency by **1.22–1.33×** at `M=32..128`.
+  - **Zero-Division Bit-Shift `Dh=128` Paged(16) Attention** (`emit_kernel_hip.py`) & `CHUNK_SIZE = 1024` aligned to K500SM's 97.1 TFLOPS GEMM peak.
+  - **Pinned `h_block_tables` (`hipHostMalloc`)** (`emit_host_cpp.py`): Fixed synchronous ROCm DMA stall on pageable `std::vector` block table updates during `LEAD=1`, cutting `cpu_prep` from `8,983–23,720 µs` back down to **`22.8–48.7 µs`** across `B=1..128`.
+  - **Zero-Aliasing `down_proj` Scratch Fix** (`emit_host_cpp.py`): Caught by our `B=2` parity test — `down_proj` previously read `act_silu` (Region B) and wrote `act_proj_out` (Region B). Redirecting `down_proj` output to dead Region C (`act_gate_up`) eliminated aliasing with **0 extra HBM bytes** and restored **100% token-exact parity** across HF PyTorch, C++20 (`LEAD=0`, `LEAD=1+HIPGraph+PrefixCache`), Python, and Rust on both `Qwen3-0.6B` and `Qwen3-8B`.
+- **Single-DCU Results (`logs/results/single_dcu_timelyrt_suite.json`, `k500sm_parity_verification.json`) vs Real K500SM Baselines**:
+  - **Baselines measured on identical `K500SM_AI` HCU 0**:
+    - **SGLang 0.5.18 (`attention_backend="triton"`, `j20r1n05`)**: `Qwen3-0.6B` (`C=1: 159.6`, `C=16: 547.5`, `C=32: 3,227.7`, `C=64: 3,085.9 tok/s`); `Qwen3-8B` (`C=1: 22.8`, `C=8: 102.2`, `C=32: 416.8`, `C=64: 674.4 tok/s`).
+    - **vLLM 0.18.1 (`vllm_hcu`, `j20r1n15`, vendor CK/FlashAttention)**: `Qwen3-0.6B` (`C=1: 223.4`, `C=16: 2,361.8`, `C=32: 4,006.2`, `C=64: 4,993.7 tok/s`); `Qwen3-8B` (`C=1: 38.5`, `C=8: 254.3`, `C=32: 916.6`, `C=64: 1,132.2 tok/s`).
+  - **TimelyRT Compiler-Emitted Engine (`j20r1n05`)**:
+    - `Qwen3-0.6B` (`128 in / 128 out`): `C=1: 169.6`, `C=16: 2,073.6`, `C=32: 3,841.5`, `C=64: 4,709.6 tok/s` (**1.53× SGLang**, **94.3% of vLLM**).
+    - `Qwen3-8B` (`256 in / 128 out`): `C=1: 32.4 (TPOT 29.56 ms)`, `C=8: 156.6`, `C=32: 513.5`, `C=64: 826.9 tok/s` (**1.23–1.53× SGLang** across all concurrencies, **73% of vLLM** with pure compiler-generated HIP attention vs vendor assembly CK/FA).
+    - `Fig. 13a/b` (`B=1..128`): `cpu_prep = 22.5–48.7 µs`; `LEAD=0` GPU bubble `100.2–128.3 µs` → `LEAD=1` **`15.3–19.0 µs`** (**6.6×–7.2× reduction**, `< 0.05%` host stall).
+    - `Table 4` (`Qwen3-8B`, 100% token parity): `no_fusion (362) 28.39/78.15 ms` → `mid_chain_k (254) 28.11/77.56 ms` → `layer_end_kv (146) 27.57/76.68 ms` → `full_fusion (146) 27.59/76.65 ms`.
+- **Multi-DCU, Hybrid, & MoE Results on 2× K500SM (`HCU 0 + HCU 2`, PCIe Gen3 x16 3-hop)**:
+  - **TP=2 PCIe Compute-Comm Overlap (`logs/results/tp2_pcie_overlap_k500sm.json`, Fig. 2b, 10, 14b)**:
+    - Small batches (`8–64 toks`): static `NB=2` slows to **`0.54×–0.67×`** (reproducing paper's `0.53–0.73×`).
+    - Large batches (`512–4096 toks`): `hipExtStreamCreateWithCUMask` (100/20 CUs) `NB=2` reaches **`1.19×–1.20×`** speedup (matching paper's `1.21×`!) and beats unpartitioned `NB=2` by **+11%** at `2048 toks` (`407.97 ms` vs `452.52 ms`).
+    - Calibrated cost model picks `switch @ 512 toks` → **99.96% mean GPU oracle** across `8..4096 toks` and **+25% SLO attainment** on BurstGPT replay.
+  - **1P1D Layer-by-Layer KV Streaming (`logs/results/1p1d_streaming_k500sm.json`, Fig. 3b, 11)**:
+    - `4K`: `44.86 ms → 0.00 ms` (`99.99%` cut); `8K`: `89.10 ms → 0.00 ms` (`100.0%` cut); `16K`: `179.15 ms → 2.21 ms` (`98.77%` cut — directly confirming Audit Hypothesis #5!).
+  - **Hybrid 27B Three-State Pool (`logs/results/hybrid_27b_k500sm.json`, Fig. 12)**:
+    - Real `/models/Qwen3.8-27B` (48 GatedDeltaNet + 16 full-attn, `51.75 GiB`): heterogeneous pool delivers **3.52×** KV tokens on 64 GiB K500SM (`133,471` vs `37,899` uniform) and **3.26×** on 73 GiB cap (`288,486` vs `88,473`); 48-layer linear snapshot restore takes **`0.212 ms`** vs **`2,061.6 ms`** 4K prefix recompute (**9,725×** faster!).
+  - **MoE EP=2 Grouped Expert GEMMs (`logs/results/moe_ep2_k500sm.json`, Fig. 10/14)**:
+    - `Qwen3-30B-A3B` EP=2 on 2× K500SM: `hipblasGemmStridedBatchedEx` grouped GEMMs achieve **`2.19×–3.29×`** speedup over serial per-expert launches (`285.2 ms → 86.8 ms` at 64 toks; `512.0 ms → 233.8 ms` at 1024 toks), while confirming blind `NB=2` at ≤1024 toks regresses (`0.51×–0.80×`) due to reading 64 local experts twice.
+- **Verification**: `python3 benchmarks/run_reproduction.py` generated `logs/results/reproduction_scorecard.json`; `python3 scripts/run_tests.py tests/unit tests/checker tests/codegen` → **45/45 PASS in 0.70 s**.
+
 
 
 

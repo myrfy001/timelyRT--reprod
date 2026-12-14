@@ -155,7 +155,7 @@ def compile_specs(
                 "-I", str(out_path),
                 "-I", "/opt/dtk/include",
                 "-L", "/opt/dtk/lib",
-                "-lhipblas", "-lamdhip64",
+                "-lhipblaslt", "-lhipblas", "-lamdhip64",
                 "-o", str(so_path),
             ]
             proc = subprocess.run(cmd, capture_output=True, text=True)

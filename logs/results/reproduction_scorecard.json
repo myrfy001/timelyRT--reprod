@@ -1,0 +1,42 @@
+{
+  "hardware": "K500SM_AI (gfx928:sramecc+:xnack-, 120 CUs, 63.98 GiB HBM2e)",
+  "parity_verified_models": [
+    "qwen3_06b",
+    "qwen3_8b"
+  ],
+  "qwen3_06b_c64": {
+    "timelyrt_tok_s": 4709.6,
+    "sglang_tok_s": 3085.9,
+    "vllm_tok_s": 4993.7,
+    "vs_sglang": 1.526,
+    "vs_vllm": 0.943
+  },
+  "qwen3_8b_c64": {
+    "timelyrt_tok_s": 826.9,
+    "sglang_tok_s": 674.4,
+    "vllm_tok_s": 1132.2,
+    "vs_sglang": 1.226,
+    "vs_vllm": 0.73
+  },
+  "lead1_bubble_reduction": {
+    "lead0_us_range": [
+      100.21,
+      128.34
+    ],
+    "lead1_us_range": [
+      15.25,
+      19.03
+    ]
+  },
+  "tp2_pcie_max_speedup": 1.2043,
+  "p1d1_wait_reduction_8k_pct": 100.0,
+  "p1d1_wait_16k_bulk_vs_stream_ms": [
+    179.15,
+    2.21
+  ],
+  "hybrid_27b_kv_gain_k500sm_x": 3.52,
+  "moe_ep2_grouped_speedup_range": [
+    2.19,
+    3.285
+  ]
+}

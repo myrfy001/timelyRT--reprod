@@ -3,7 +3,7 @@
 import timely
 from timely import timeof
 
-CHUNK_SIZE = 512
+CHUNK_SIZE = 1024
 
 
 @timely.flow(chunk_align="tile_m", eviction="lifo", lead=1, max_concurrency=64, prefix_caching=True)

@@ -1,0 +1,56 @@
+{
+  "p2p_capable": true,
+  "prompts": [
+    {
+      "prompt_len": 4096,
+      "kv_total_mb": 576.0,
+      "bulk_g36": {
+        "prefill_ms": 750.93,
+        "kv_wait_ms": 44.86,
+        "ttft_ms": 795.79,
+        "dec_step_ms": 42.0
+      },
+      "stream_g1": {
+        "prefill_ms": 750.74,
+        "kv_wait_ms": 0.0,
+        "ttft_ms": 750.74,
+        "dec_step_ms": 41.95
+      },
+      "wait_reduction_pct": 99.99
+    },
+    {
+      "prompt_len": 8192,
+      "kv_total_mb": 1152.0,
+      "bulk_g36": {
+        "prefill_ms": 1497.95,
+        "kv_wait_ms": 89.1,
+        "ttft_ms": 1587.05,
+        "dec_step_ms": 42.08
+      },
+      "stream_g1": {
+        "prefill_ms": 1499.11,
+        "kv_wait_ms": 0.0,
+        "ttft_ms": 1499.11,
+        "dec_step_ms": 42.96
+      },
+      "wait_reduction_pct": 100.0
+    },
+    {
+      "prompt_len": 16384,
+      "kv_total_mb": 2304.0,
+      "bulk_g36": {
+        "prefill_ms": 2990.31,
+        "kv_wait_ms": 179.15,
+        "ttft_ms": 3169.46,
+        "dec_step_ms": 42.14
+      },
+      "stream_g1": {
+        "prefill_ms": 2994.31,
+        "kv_wait_ms": 2.21,
+        "ttft_ms": 2996.53,
+        "dec_step_ms": 42.03
+      },
+      "wait_reduction_pct": 98.77
+    }
+  ]
+}

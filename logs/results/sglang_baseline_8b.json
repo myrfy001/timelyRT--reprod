@@ -1,0 +1,28 @@
+{
+  "qwen3_8b": {
+    "1": {
+      "total_ms": 5619.81,
+      "output_tokens": 128,
+      "output_tput_tok_s": 22.8,
+      "avg_ms_per_out_tok": 43.9
+    },
+    "8": {
+      "total_ms": 10021.17,
+      "output_tokens": 1024,
+      "output_tput_tok_s": 102.2,
+      "avg_ms_per_out_tok": 78.29
+    },
+    "32": {
+      "total_ms": 9827.48,
+      "output_tokens": 4096,
+      "output_tput_tok_s": 416.8,
+      "avg_ms_per_out_tok": 76.78
+    },
+    "64": {
+      "total_ms": 12147.58,
+      "output_tokens": 8192,
+      "output_tput_tok_s": 674.4,
+      "avg_ms_per_out_tok": 94.9
+    }
+  }
+}

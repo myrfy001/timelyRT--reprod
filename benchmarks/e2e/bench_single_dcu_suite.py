@@ -104,7 +104,7 @@ def bench_fig13_host_and_bubble(lib_path: str, py_path: Path, model_dir: str) ->
 def bench_fig9_qwen3_8b_concurrency(lib_path: str, py_path: Path, model_dir: str) -> dict:
     """Measure Fig. 9: Qwen3-8B throughput & decode TPOT across concurrencies 1, 8, 32, 64 (256 in, 128 out)."""
     EngineCls = load_py_engine(py_path)
-    eng = EngineCls(lib_path, model_dir, max_reqs=64, max_seq_len=1024, chunk_size=512, lead_steps=1, use_hip_graph=True)
+    eng = EngineCls(lib_path, model_dir, max_reqs=64, max_seq_len=1024, chunk_size=1024, lead_steps=1, use_hip_graph=True)
     ms = eng.mem_stats()
     out = {
         "mem_stats": {

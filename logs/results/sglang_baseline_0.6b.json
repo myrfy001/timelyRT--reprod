@@ -1,0 +1,28 @@
+{
+  "qwen3_06b": {
+    "1": {
+      "total_ms": 801.83,
+      "output_tokens": 128,
+      "output_tput_tok_s": 159.6,
+      "avg_ms_per_out_tok": 6.26
+    },
+    "16": {
+      "total_ms": 3740.48,
+      "output_tokens": 2048,
+      "output_tput_tok_s": 547.5,
+      "avg_ms_per_out_tok": 29.22
+    },
+    "32": {
+      "total_ms": 1269.02,
+      "output_tokens": 4096,
+      "output_tput_tok_s": 3227.7,
+      "avg_ms_per_out_tok": 9.91
+    },
+    "64": {
+      "total_ms": 2654.61,
+      "output_tokens": 8192,
+      "output_tput_tok_s": 3085.9,
+      "avg_ms_per_out_tok": 20.74
+    }
+  }
+}

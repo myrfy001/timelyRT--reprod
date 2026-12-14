@@ -98,9 +98,11 @@ def estimate_step_time(
     layer_weight_bytes = (qkv_params + o_params + ffn_params) * dtype_bytes
     layer_flops_per_tok = 2 * (qkv_params + o_params) + ffn_flops_per_tok
 
-    # Effective hardware compute & bandwidth (calibrated conservatively for DTK/HIP)
-    eff_tflops = hw.bf16_tflops * float(hw.attrs.get("gemm_efficiency", 0.55))
-    eff_hbm_gbps = hw.hbm_bw_gbps * float(hw.attrs.get("hbm_efficiency", 0.78))
+    # Effective hardware compute & bandwidth (calibrated against K500SM microbenchmarks)
+    eff_tflops = hw.bf16_tflops * float(hw.attrs.get("gemm_efficiency", 0.49))
+    eff_hbm_gbps = hw.hbm_bw_gbps * float(hw.attrs.get("hbm_efficiency", 0.83))
+    # Per-layer fixed hipBLAS GEMM launch + small-M underutilization floor (calibrated: ~0.68ms/layer at M<=32 on K500SM TP=2)
+    per_gemm_floor_ms = float(hw.attrs.get("gemm_floor_ms", 0.14))
 
     # Effective communication per layer (2 AllReduces per TP layer, or 2 AllToAlls per EP layer)
     if tp > 1 or ep > 1:
@@ -126,8 +128,7 @@ def estimate_step_time(
     if cand.nb == 1:
         wave_eff = _wave_efficiency(tokens, cand.tile_m, hw.num_cus)
         comp_layer_ms = ((tokens * layer_flops_per_tok) / (eff_tflops * 1e12 * wave_eff)) * 1000.0
-        mem_layer_ms = (layer_weight_bytes / (eff_hbm_gbps * 1e9)) * 1000.0
-        # Roofline compute/memory per layer (smooth blend)
+        mem_layer_ms = max((layer_weight_bytes / (eff_hbm_gbps * 1e9)) * 1000.0, 4.0 * per_gemm_floor_ms)
         exec_layer_ms = max(comp_layer_ms, mem_layer_ms) + 0.15 * min(comp_layer_ms, mem_layer_ms)
         total_layer_ms = exec_layer_ms + comm_layer_ms
         exposed_comm = comm_layer_ms
@@ -137,21 +138,19 @@ def estimate_step_time(
         mb_tokens = max(1, tokens // 2)
         if sm_policy == "partition" and cand.comm_cu_frac > 0.0:
             comp_cu_frac = max(0.5, 1.0 - cand.comm_cu_frac)
-            contention_penalty = 1.0  # clean CU partitioning!
+            contention_penalty = 1.0
         else:
             comp_cu_frac = 1.0
-            # Unpartitioned SM/CU clash slows overlapped kernels (Fig. 4a)
-            contention_penalty = 1.18 if comm_layer_ms > 0 else 1.0
+            contention_penalty = 1.15 if comm_layer_ms > 0 else 1.0
 
-        bw_penalty = 1.06 if (bw_policy == "shared" and comm_layer_ms > 0) else 1.0
+        bw_penalty = 1.05 if (bw_policy == "shared" and comm_layer_ms > 0) else 1.0
         wave_eff = _wave_efficiency(mb_tokens, cand.tile_m, int(hw.num_cus * comp_cu_frac))
 
-        # Per-microbatch compute & memory time (weights read once per microbatch -> 2x total!)
         mb_comp_ms = (
             (mb_tokens * layer_flops_per_tok)
             / (eff_tflops * 1e12 * comp_cu_frac * wave_eff)
         ) * 1000.0
-        mb_mem_ms = (layer_weight_bytes / (eff_hbm_gbps * 1e9)) * 1000.0 * bw_penalty
+        mb_mem_ms = max((layer_weight_bytes / (eff_hbm_gbps * 1e9)) * 1000.0, 4.0 * per_gemm_floor_ms) * bw_penalty
         mb_exec_ms = (max(mb_comp_ms, mb_mem_ms) + 0.15 * min(mb_comp_ms, mb_mem_ms)) * contention_penalty
 
         # Comm time per microbatch (half volume, same alpha latency -> 2x alpha!)

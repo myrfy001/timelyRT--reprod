@@ -46,9 +46,9 @@ TP2_HIP_SRC = r'''
 #include <thread>
 #include <vector>
 
-#define HIP_CHK(c) do { hipError_t e=(c); if(e!=hipSuccess){fprintf(stderr,"HIP %s:%d %s\n",__FILE__,__LINE__,hipGetErrorString(e)); abort();} } while(0)
-#define BLAS_CHK(c) do { hipblasStatus_t s=(c); if(s!=HIPBLAS_STATUS_SUCCESS){fprintf(stderr,"BLAS %s:%d %d\n",__FILE__,__LINE__,(int)s); abort();} } while(0)
-#define RCCL_CHK(c) do { ncclResult_t r=(c); if(r!=ncclSuccess){fprintf(stderr,"RCCL %s:%d %s\n",__FILE__,__LINE__,ncclGetErrorString(r)); abort();} } while(0)
+#define HIP_CHK(c) do { hipError_t _e=(c); if(_e!=hipSuccess){fprintf(stderr,"HIP %s:%d %s\n",__FILE__,__LINE__,hipGetErrorString(_e)); abort();} } while(0)
+#define BLAS_CHK(c) do { hipblasStatus_t _s=(c); if(_s!=HIPBLAS_STATUS_SUCCESS){fprintf(stderr,"BLAS %s:%d %d\n",__FILE__,__LINE__,(int)_s); abort();} } while(0)
+#define RCCL_CHK(c) do { ncclResult_t _r=(c); if(_r!=ncclSuccess){fprintf(stderr,"RCCL %s:%d %s\n",__FILE__,__LINE__,ncclGetErrorString(_r)); abort();} } while(0)
 
 static hipStream_t make_stream_cu(int cu_count, int cu_offset, int total_cus = 120) {
     hipStream_t s = nullptr;
