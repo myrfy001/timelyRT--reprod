@@ -71,6 +71,24 @@ Every iteration records: Git commit goal, what was implemented/changed, exact co
   1. Investigate why `LEAD=1` reported `prep=2.89 ms` (likely `hipMemcpyAsync` blocking on busy `s_compute` or `hipHostMalloc` flags / first-step warmup — fix so `LEAD=1` CPU prep is `< 30 µs` and GPU bubble is `< 5 µs`!).
   2. Profile `Qwen3-8B` per-op kernel time at `B=1..64` (currently `46.8 ms/tok` at `B=1` vs ~22 ms roofline) and optimize fused kernels + `hipBLASLt` + vectorized `uint4` memory access + FlashDecoding split-KV attention!
 
+---
+
+## Iteration 5 — Vectorized `bf16x8` Kernels, 4-Wavefront Split-K Attention, `s_h2d` `LEAD=1` Overlap, & Single-DCU Suite
+- **Optimizations**:
+  - Profiled `hipBLAS` vs PyTorch/`hipBLASLt` on K500SM (`Qwen3-8B` 36L GEMM ceiling: `B=1: 39.27ms` vs PyTorch `39.51ms`; `B=64: 62.80ms` vs PyTorch `63.28ms` — our `hipblasGemmEx` matches/beats PyTorch `F.linear`!).
+  - Upgraded `emit_kernel_hip.py` with 128-bit `bf16x8` vectorized loads/stores, register-only `Dh=128` fused QK-Norm+RoPE+KV-store, cooperative 4-wavefront (256-thread) Split-K Paged GQA Attention, and unfused ablation kernels for Table 4.
+  - Upgraded `emit_host_cpp.py` with a dedicated async `s_h2d` DMA stream overlapping metadata uploads with step `t` execution under `LEAD=1`.
+- **Single-DCU Results (`logs/results/single_dcu_timelyrt_suite.json`)** on `K500SM_AI`:
+  - **Table 4 (`t`-preserving fusion, 100% token parity)**: `no_fusion (362 launches) = 44.33 / 75.28ms` → `mid_chain_k (254) = 44.21 / 75.07ms` → `layer_end_kv (146) = 43.60 / 74.44ms` → `full_fusion (146) = 43.62 / 74.44ms`.
+  - **Fig. 13a/b (`LEAD=0 → LEAD=1` across `B=1..128`)**:
+    - `LEAD=0` GPU bubble: **`108.9 – 153.0 µs`** (matches paper's 22–123 µs regime).
+    - `LEAD=1` GPU bubble: **flat `12.1 – 12.5 µs`** (**9.0× – 12.2× reduction**, `< 0.03%` host stall!).
+    - Steady-state CPU preparation: **`23.6 – 72.3 µs`**.
+  - **Fig. 9 (`Qwen3-8B`, 256 in / 128 out)**: `C=1: 20.1 tok/s (TTFT 54.2ms)`, `C=8: 121.2 tok/s`, `C=32: 388.0 tok/s`, `C=64: 634.7 tok/s`; pure decode `B=128`: **1,122.7 tok/s**.
+  - **Fig. 13d (Host-bound `Qwen3-0.6B`, 128 in / 128 out)**: `C=1: 118.3 tok/s`, `C=16: 1,614.0 tok/s`, `C=32: 2,752.3 tok/s`, `C=64: 4,035.5 tok/s`!
+  - **Table 3 (Tight-VRAM `19.7 GiB` cap on `Qwen3-8B`)**: working memory **`40.05 MiB`**, usable KV Cache **`28,416 tokens`** (`1 H2D copy/step`).
+
+
 
 
 

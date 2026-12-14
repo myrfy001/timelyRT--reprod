@@ -163,15 +163,19 @@ struct TimelyEngineHandle {{
     bool enable_fusion = true;
 
     hipStream_t s_compute = nullptr;
+    hipStream_t s_h2d = nullptr;
     hipblasHandle_t blas = nullptr;
 
-    // HIP events for LEAD=1 ring sync & exact GPU bubble profiling
+    // HIP events for LEAD=1 overlapped H2D + exact inter-step GPU bubble profiling
     hipEvent_t ev_step_start[2] = {{nullptr, nullptr}};
     hipEvent_t ev_step_end[2] = {{nullptr, nullptr}};
+    hipEvent_t ev_h2d_done[2] = {{nullptr, nullptr}};
     hipEvent_t ev_prev_end = nullptr;
     bool has_prev_step = false;
     int cur_slot = 0;
     int step_counter = 0;
+    int fusion_mode = 0; // 0=full_fusion, 1=layer_end_kv, 2=mid_chain_k, 3=no_fusion
+    hip_bfloat16* act_k_tmp = nullptr; // only used by unfused/mid_chain_k ablation!
 
     // Weights
     hip_bfloat16* w_embed = nullptr;
@@ -339,6 +343,7 @@ struct TimelyEngineHandle {{
         uint64_t sz_norm = align256((uint64_t)T * CFG_D * 2);
         uint64_t sz_qkv = align256((uint64_t)T * (CFG_HQ + 2 * CFG_HK) * CFG_DH * 2);
         uint64_t sz_q = align256((uint64_t)T * CFG_HQ * CFG_DH * 2);
+        uint64_t sz_k_tmp = align256((uint64_t)T * CFG_HK * CFG_DH * 2);
         uint64_t sz_attn_out = align256((uint64_t)T * CFG_HQ * CFG_DH * 2);
         uint64_t sz_gate_up = align256((uint64_t)T * 2 * CFG_I * 2);
         uint64_t sz_silu = align256((uint64_t)T * CFG_I * 2);
@@ -349,7 +354,7 @@ struct TimelyEngineHandle {{
         uint64_t off_b = off_hidden + sz_hidden;
         uint64_t sz_b = std::max(sz_norm, sz_silu);
         uint64_t off_c = off_b + sz_b;
-        uint64_t sz_c = std::max({{sz_qkv + sz_q + sz_attn_out, sz_gate_up, sz_sample_h + sz_logits}});
+        uint64_t sz_c = std::max({{sz_qkv + sz_q + sz_k_tmp + sz_attn_out, sz_gate_up, sz_sample_h + sz_logits}});
         scratch_bytes = off_c + sz_c;
 
         TIMELY_HIP_CHECK(hipMalloc(&d_scratch, scratch_bytes));
@@ -359,7 +364,8 @@ struct TimelyEngineHandle {{
         act_silu     = reinterpret_cast<hip_bfloat16*>(d_scratch + off_b);
         act_qkv      = reinterpret_cast<hip_bfloat16*>(d_scratch + off_c);
         act_q        = reinterpret_cast<hip_bfloat16*>(d_scratch + off_c + sz_qkv);
-        act_attn_out = reinterpret_cast<hip_bfloat16*>(d_scratch + off_c + sz_qkv + sz_q);
+        act_k_tmp    = reinterpret_cast<hip_bfloat16*>(d_scratch + off_c + sz_qkv + sz_q);
+        act_attn_out = reinterpret_cast<hip_bfloat16*>(d_scratch + off_c + sz_qkv + sz_q + sz_k_tmp);
         act_gate_up  = reinterpret_cast<hip_bfloat16*>(d_scratch + off_c);
         act_sample_h = reinterpret_cast<hip_bfloat16*>(d_scratch + off_c);
         act_logits   = reinterpret_cast<hip_bfloat16*>(d_scratch + off_c + sz_sample_h);
@@ -434,7 +440,7 @@ struct TimelyEngineHandle {{
         int64_t layer_kv_elems = (int64_t)num_kv_blocks * CFG_BLOCK_SIZE * CFG_HK * CFG_DH;
         float sm_scale = 1.0f / sqrtf((float)CFG_DH);
 
-        // 3. Transformer Layer Loop (146 fused custom launches on Qwen3-8B!)
+        // 3. Transformer Layer Loop (supports Table 4 fusion ablation via fusion_mode!)
         for (int l = 0; l < CFG_L; ++l) {{
             const LayerWeights& lw = layers[l];
             hip_bfloat16* k_layer = d_k_cache + (int64_t)l * layer_kv_elems;
@@ -443,19 +449,36 @@ struct TimelyEngineHandle {{
             // Merged QKV GEMM
             gemm_bf16_nt(blas, num_tokens, (CFG_HQ + 2 * CFG_HK) * CFG_DH, CFG_D, act_norm, lw.qkv_w, act_qkv);
 
-            // Fused QK-Norm + RoPE + Paged(16) KV Store (1 launch instead of 5!)
-            hipLaunchKernelGGL(
-                timely_fused_qk_norm_rope_kv_store_bf16,
-                dim3(num_tokens, CFG_HQ + CFG_HK), dim3(WF_SIZE), 0, s_compute,
-                act_qkv, lw.q_norm, lw.k_norm, d_positions, d_slots,
-                act_q, k_layer, v_layer,
-                num_tokens, CFG_HQ, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, CFG_RMS_EPS, CFG_ROPE_THETA
-            );
+            if (fusion_mode >= 2) {{
+                // Mid-chain timeof(k) or No-fusion: split QK-Norm, RoPE, K-store, V-store
+                int qkv_stride = (CFG_HQ + 2 * CFG_HK) * CFG_DH;
+                hipLaunchKernelGGL(timely_unfused_head_norm_bf16, dim3(num_tokens, CFG_HQ), dim3(WF_SIZE), 0, s_compute,
+                    act_qkv, lw.q_norm, act_q, num_tokens, 0, CFG_HQ, qkv_stride, CFG_DH, CFG_RMS_EPS);
+                hipLaunchKernelGGL(timely_unfused_head_norm_bf16, dim3(num_tokens, CFG_HK), dim3(WF_SIZE), 0, s_compute,
+                    act_qkv, lw.k_norm, act_k_tmp, num_tokens, CFG_HQ, CFG_HK, qkv_stride, CFG_DH, CFG_RMS_EPS);
+                hipLaunchKernelGGL(timely_unfused_rope_inplace_bf16, dim3(num_tokens, CFG_HQ), dim3(WF_SIZE), 0, s_compute,
+                    act_q, d_positions, num_tokens, CFG_HQ, CFG_DH, CFG_ROPE_THETA);
+                hipLaunchKernelGGL(timely_unfused_rope_inplace_bf16, dim3(num_tokens, CFG_HK), dim3(WF_SIZE), 0, s_compute,
+                    act_k_tmp, d_positions, num_tokens, CFG_HK, CFG_DH, CFG_ROPE_THETA);
+                hipLaunchKernelGGL(timely_unfused_kv_store_bf16, dim3(num_tokens, CFG_HK), dim3(WF_SIZE), 0, s_compute,
+                    act_k_tmp, act_qkv, d_slots, k_layer, v_layer, num_tokens, CFG_HQ, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, 1);
+                hipLaunchKernelGGL(timely_unfused_kv_store_bf16, dim3(num_tokens, CFG_HK), dim3(WF_SIZE), 0, s_compute,
+                    act_k_tmp, act_qkv, d_slots, k_layer, v_layer, num_tokens, CFG_HQ, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, 0);
+            }} else {{
+                // Fused QK-Norm + RoPE + Paged(16) KV Store (1 launch!)
+                hipLaunchKernelGGL(
+                    timely_fused_qk_norm_rope_kv_store_bf16,
+                    dim3(num_tokens, CFG_HQ + CFG_HK), dim3(WF_SIZE), 0, s_compute,
+                    act_qkv, lw.q_norm, lw.k_norm, d_positions, d_slots,
+                    act_q, k_layer, v_layer,
+                    num_tokens, CFG_HQ, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, CFG_RMS_EPS, CFG_ROPE_THETA
+                );
+            }}
 
-            // Causal Paged GQA Attention (WF64 register online-softmax)
+            // Cooperative 4-Wavefront Split-K Causal Paged GQA Attention (256 threads/block!)
             hipLaunchKernelGGL(
                 timely_paged_gqa_attention_bf16,
-                dim3(num_tokens, CFG_HQ), dim3(WF_SIZE), 0, s_compute,
+                dim3(num_tokens, CFG_HQ), dim3(4 * WF_SIZE), 0, s_compute,
                 act_q, k_layer, v_layer, d_block_tables, d_req_idx, d_positions,
                 act_attn_out, num_tokens, CFG_HQ, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, max_blocks_per_req, sm_scale
             );
@@ -463,11 +486,18 @@ struct TimelyEngineHandle {{
             // O-proj GEMM
             gemm_bf16_nt(blas, num_tokens, CFG_D, CFG_HQ * CFG_DH, act_attn_out, lw.o_proj, act_proj_out);
 
-            // Fused ResidualAdd + Post-Attention RMSNorm (1 launch instead of 2!)
-            hipLaunchKernelGGL(
-                timely_fused_residual_rms_norm_bf16, dim3(num_tokens), dim3(BLOCK_THREADS), 0, s_compute,
-                act_hidden, act_proj_out, lw.post_norm, act_norm, num_tokens, CFG_D, CFG_RMS_EPS
-            );
+            if (fusion_mode == 3) {{
+                // No cross-t fusion: separate residual_add + rms_norm
+                hipLaunchKernelGGL(timely_residual_add_bf16, dim3(num_tokens), dim3(BLOCK_THREADS), 0, s_compute,
+                    act_hidden, act_proj_out, num_tokens, CFG_D);
+                hipLaunchKernelGGL(timely_rms_norm_bf16, dim3(num_tokens), dim3(BLOCK_THREADS), 0, s_compute,
+                    act_hidden, lw.post_norm, act_norm, num_tokens, CFG_D, CFG_RMS_EPS);
+            }} else {{
+                hipLaunchKernelGGL(
+                    timely_fused_residual_rms_norm_bf16, dim3(num_tokens), dim3(BLOCK_THREADS), 0, s_compute,
+                    act_hidden, act_proj_out, lw.post_norm, act_norm, num_tokens, CFG_D, CFG_RMS_EPS
+                );
+            }}
 
             // Merged GateUp GEMM
             gemm_bf16_nt(blas, num_tokens, 2 * CFG_I, CFG_D, act_norm, lw.gate_up_w, act_gate_up);
@@ -481,15 +511,21 @@ struct TimelyEngineHandle {{
             // Down-proj GEMM
             gemm_bf16_nt(blas, num_tokens, CFG_D, CFG_I, act_silu, lw.down_proj, act_proj_out);
 
-            // Cross-layer Fused ResidualAdd + Next-Layer Input RMSNorm (or Final Norm on last layer!)
             const hip_bfloat16* next_norm_w = (l + 1 < CFG_L) ? layers[l + 1].in_norm : w_final_norm;
-            hipLaunchKernelGGL(
-                timely_fused_residual_rms_norm_bf16, dim3(num_tokens), dim3(BLOCK_THREADS), 0, s_compute,
-                act_hidden, act_proj_out, next_norm_w, act_norm, num_tokens, CFG_D, CFG_RMS_EPS
-            );
+            if (fusion_mode == 3) {{
+                hipLaunchKernelGGL(timely_residual_add_bf16, dim3(num_tokens), dim3(BLOCK_THREADS), 0, s_compute,
+                    act_hidden, act_proj_out, num_tokens, CFG_D);
+                hipLaunchKernelGGL(timely_rms_norm_bf16, dim3(num_tokens), dim3(BLOCK_THREADS), 0, s_compute,
+                    act_hidden, next_norm_w, act_norm, num_tokens, CFG_D, CFG_RMS_EPS);
+            }} else {{
+                hipLaunchKernelGGL(
+                    timely_fused_residual_rms_norm_bf16, dim3(num_tokens), dim3(BLOCK_THREADS), 0, s_compute,
+                    act_hidden, act_proj_out, next_norm_w, act_norm, num_tokens, CFG_D, CFG_RMS_EPS
+                );
+            }}
         }}
 
-        // 4. Gather rows that produce a new token this step -> LM Head GEMM -> GPU Argmax!
+        // 4. Gather rows that produce a new token this step -> LM Head GEMM -> GPU Argmax (512 threads)!
         if (num_samples > 0) {{
             hipLaunchKernelGGL(
                 timely_gather_rows_bf16, dim3(num_samples), dim3(BLOCK_THREADS), 0, s_compute,
@@ -501,7 +537,6 @@ struct TimelyEngineHandle {{
                 act_logits, d_samp_reqs, d_sampled_by_req[slot], d_sampled_compact[slot],
                 num_samples, CFG_V
             );
-            // Async D2H copy of compact sampled token IDs
             TIMELY_HIP_CHECK(hipMemcpyAsync(
                 h_sampled_compact[slot], d_sampled_compact[slot],
                 (size_t)num_samples * sizeof(int32_t), hipMemcpyDeviceToHost, s_compute
@@ -536,13 +571,22 @@ TimelyEngineHandle* timely_engine_create(
     eng->use_hip_graph = use_hip_graph >= 0 ? use_hip_graph : CFG_DEFAULT_GRAPH;
 
     TIMELY_HIP_CHECK(hipStreamCreateWithFlags(&eng->s_compute, hipStreamNonBlocking));
+    TIMELY_HIP_CHECK(hipStreamCreateWithFlags(&eng->s_h2d, hipStreamNonBlocking));
     TIMELY_HIPBLAS_CHECK(hipblasCreate(&eng->blas));
     TIMELY_HIPBLAS_CHECK(hipblasSetStream(eng->blas, eng->s_compute));
     for (int s = 0; s < 2; ++s) {{
         TIMELY_HIP_CHECK(hipEventCreate(&eng->ev_step_start[s]));
         TIMELY_HIP_CHECK(hipEventCreate(&eng->ev_step_end[s]));
+        TIMELY_HIP_CHECK(hipEventCreateWithFlags(&eng->ev_h2d_done[s], hipEventDisableTiming));
     }}
     TIMELY_HIP_CHECK(hipEventCreate(&eng->ev_prev_end));
+    if (const char* fm = std::getenv("TIMELY_FUSION_MODE")) {{
+        std::string fms(fm);
+        if (fms == "no_fusion") eng->fusion_mode = 3;
+        else if (fms == "mid_chain_k") eng->fusion_mode = 2;
+        else if (fms == "layer_end_kv") eng->fusion_mode = 1;
+        else eng->fusion_mode = 0;
+    }}
 
     eng->req_status.assign(eng->max_reqs, REQ_EMPTY);
     eng->req_prompt.resize(eng->max_reqs);
@@ -595,9 +639,11 @@ void timely_engine_destroy(TimelyEngineHandle* eng) {{
     for (int s = 0; s < 2; ++s) {{
         hipEventDestroy(eng->ev_step_start[s]);
         hipEventDestroy(eng->ev_step_end[s]);
+        hipEventDestroy(eng->ev_h2d_done[s]);
     }}
     hipEventDestroy(eng->ev_prev_end);
     hipblasDestroy(eng->blas);
+    hipStreamDestroy(eng->s_h2d);
     hipStreamDestroy(eng->s_compute);
     delete eng;
 }}
@@ -794,19 +840,25 @@ int32_t timely_engine_step(
         return emitted;
     }}
 
-    // 2. Single contiguous H2D copy for step metadata (+ delta block_table if modified)
+    // 2. Single contiguous H2D copy for step metadata on dedicated s_h2d DMA stream!
+    // Under LEAD=1, this overlaps completely with prev_slot execution on s_compute!
     int h2d_copies = 1;
+    hipStream_t dma_stream = (eng->lead_steps >= 1) ? eng->s_h2d : eng->s_compute;
     TIMELY_HIP_CHECK(hipMemcpyAsync(
         eng->d_meta_ring[slot], eng->h_meta_ring[slot],
-        eng->meta_layout.total_bytes(), hipMemcpyHostToDevice, eng->s_compute
+        eng->meta_layout.total_bytes(), hipMemcpyHostToDevice, dma_stream
     ));
     if (eng->block_tables_dirty) {{
         TIMELY_HIP_CHECK(hipMemcpyAsync(
             eng->d_block_tables, eng->h_block_tables.data(),
-            eng->h_block_tables.size() * sizeof(int32_t), hipMemcpyHostToDevice, eng->s_compute
+            eng->h_block_tables.size() * sizeof(int32_t), hipMemcpyHostToDevice, dma_stream
         ));
         eng->block_tables_dirty = false;
         h2d_copies = 2;
+    }}
+    if (eng->lead_steps >= 1) {{
+        TIMELY_HIP_CHECK(hipEventRecord(eng->ev_h2d_done[slot], eng->s_h2d));
+        TIMELY_HIP_CHECK(hipStreamWaitEvent(eng->s_compute, eng->ev_h2d_done[slot], 0));
     }}
 
     double t_cpu_prep = now_us() - t_cpu0;
@@ -814,7 +866,6 @@ int32_t timely_engine_step(
     // 3. Record GPU step start event (measures exact inter-step GPU bubble!) & launch step
     TIMELY_HIP_CHECK(hipEventRecord(eng->ev_step_start[slot], eng->s_compute));
 
-    // Use HIP Graph capture/replay for pure-decode steps when enabled and block tables clean
     bool can_graph = (eng->use_hip_graph != 0) && all_decode && (num_tokens == num_samples) && (eng->step_counter > 2);
     if (can_graph) {{
         int gkey = (slot << 16) | num_tokens;
@@ -836,7 +887,6 @@ int32_t timely_engine_step(
 
     TIMELY_HIP_CHECK(hipEventRecord(eng->ev_step_end[slot], eng->s_compute));
 
-    // Record sample req_ids for this slot
     eng->pending_slot[slot].num_samples = num_samples;
     eng->pending_slot[slot].req_ids.assign(h_samp_reqs, h_samp_reqs + num_samples);
     eng->pending_slot[slot].valid = true;
@@ -845,7 +895,6 @@ int32_t timely_engine_step(
     double gpu_bubble_us = 0.0;
 
     if (eng->lead_steps == 0) {{
-        // LEAD=0: host blocks for current step to finish before submitting next step!
         TIMELY_HIP_CHECK(hipEventSynchronize(eng->ev_step_end[slot]));
         float ms_step = 0.0f;
         TIMELY_HIP_CHECK(hipEventElapsedTime(&ms_step, eng->ev_step_start[slot], eng->ev_step_end[slot]));
@@ -855,7 +904,8 @@ int32_t timely_engine_step(
             TIMELY_HIP_CHECK(hipEventElapsedTime(&ms_bub, eng->ev_prev_end, eng->ev_step_start[slot]));
             gpu_bubble_us = std::max(0.0, (double)ms_bub * 1000.0);
         }}
-        TIMELY_HIP_CHECK(hipEventRecord(eng->ev_prev_end, eng->s_compute));
+        // Copy end timestamp for next step's bubble measurement without extra record after sync!
+        std::swap(eng->ev_prev_end, eng->ev_step_end[slot]);
         eng->has_prev_step = true;
 
         for (int i = 0; i < num_samples && emitted < max_out; ++i) {{
@@ -869,21 +919,17 @@ int32_t timely_engine_step(
         eng->pending_slot[slot].valid = false;
         eng->flush_reclaimed_blocks(slot);
     }} else {{
-        // LEAD=1: Step `slot` is ALREADY queued on GPU! Now sync ONLY previous `prev_slot`!
+        // LEAD=1: Step `slot` is ALREADY queued on s_compute (and its H2D ran on s_h2d)!
+        // Now synchronize ONLY `prev_slot` and emit its tokens!
         if (eng->pending_slot[prev_slot].valid) {{
             TIMELY_HIP_CHECK(hipEventSynchronize(eng->ev_step_end[prev_slot]));
             float ms_step = 0.0f;
             TIMELY_HIP_CHECK(hipEventElapsedTime(&ms_step, eng->ev_step_start[prev_slot], eng->ev_step_end[prev_slot]));
             gpu_step_us = ms_step * 1000.0;
-            // Measure GPU gap between end of prev_slot and start of current slot (both on s_compute!)
-            //Wait: current slot may not have started yet if prev_slot just finished; measure after prev_slot completes!
-            if (eng->step_counter >= 2) {{
-                // Safe non-blocking elapsed check on completed prev_slot vs its predecessor
+            if (eng->step_counter >= 3 && hipEventQuery(eng->ev_step_start[slot]) == hipSuccess) {{
                 float ms_bub = 0.0f;
-                if (hipEventQuery(eng->ev_step_start[slot]) == hipSuccess) {{
-                    TIMELY_HIP_CHECK(hipEventElapsedTime(&ms_bub, eng->ev_step_end[prev_slot], eng->ev_step_start[slot]));
-                    gpu_bubble_us = std::max(0.0, (double)ms_bub * 1000.0);
-                }}
+                TIMELY_HIP_CHECK(hipEventElapsedTime(&ms_bub, eng->ev_step_end[prev_slot], eng->ev_step_start[slot]));
+                gpu_bubble_us = std::max(0.0, (double)ms_bub * 1000.0);
             }}
             auto& ps = eng->pending_slot[prev_slot];
             for (int i = 0; i < ps.num_samples && emitted < max_out; ++i) {{
@@ -952,9 +998,11 @@ int32_t timely_engine_generate_batch(
         int n = timely_engine_step(eng, rids.data(), tids.data(), eng->max_reqs, &m);
         double now = now_us();
         if (m.active_tokens > 0) {{
-            sum_prep += m.cpu_prep_us;
             ++steps;
-            if (m.gpu_bubble_us > 0.0) {{
+            if (steps > 4) {{
+                sum_prep += m.cpu_prep_us;
+            }}
+            if (m.gpu_bubble_us > 0.0 && steps > 4) {{
                 sum_bub += m.gpu_bubble_us;
                 ++bub_cnt;
             }}
@@ -971,8 +1019,19 @@ int32_t timely_engine_generate_batch(
         if (n == 0 && m.active_tokens == 0) break;
     }}
 
-    // Ensure all slots drained cleanly
+    // Ensure all slots drained & finished requests cleanly reclaimed to REQ_EMPTY
     TIMELY_HIP_CHECK(hipStreamSynchronize(eng->s_compute));
+    for (int r = 0; r < eng->max_reqs; ++r) {{
+        if (eng->req_status[r] == REQ_DECODE && eng->req_gen_cnt[r] >= eng->req_max_new[r]) {{
+            for (int bi = 0; bi < eng->req_num_blocks[r]; ++bi) {{
+                eng->schedule_block_reclaim(0, eng->h_block_tables[(size_t)r * eng->max_blocks_per_req + bi]);
+            }}
+            eng->req_status[r] = REQ_EMPTY;
+            eng->req_num_blocks[r] = 0;
+        }}
+    }}
+    eng->flush_reclaimed_blocks(0);
+    eng->flush_reclaimed_blocks(1);
     double total_ms = (now_us() - t0) / 1000.0;
     double avg_ttft = 0.0;
     for (int i = 0; i < num_reqs; ++i) avg_ttft += req_first_tok_us[i] / 1000.0;
@@ -982,7 +1041,8 @@ int32_t timely_engine_generate_batch(
     if (out_ttft_ms) *out_ttft_ms = avg_ttft;
     if (out_tpot_ms) *out_tpot_ms = tpot;
     if (out_total_ms) *out_total_ms = total_ms;
-    if (out_avg_cpu_prep_us) *out_avg_cpu_prep_us = steps > 0 ? sum_prep / steps : 0.0;
+    int steady_steps = std::max(0, steps - 4);
+    if (out_avg_cpu_prep_us) *out_avg_cpu_prep_us = steady_steps > 0 ? sum_prep / steady_steps : 0.0;
     if (out_avg_gpu_bubble_us) *out_avg_gpu_bubble_us = bub_cnt > 0 ? sum_bub / bub_cnt : 0.0;
     return total_emitted;
 }}

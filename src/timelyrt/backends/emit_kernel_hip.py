@@ -1,17 +1,11 @@
 """L3 Kernel IR -> Native HIP C++ Fused Kernels Emitter for Hygon DCU K500SM (`gfx928`).
 
-Emits wavefront-64 optimized fused kernels directly from L3 Kernel IR:
-  1. `timely_embed_lookup_bf16` (supports both prompt token IDs & LEAD=1 GPU-side token handoff!)
-  2. `timely_rms_norm_bf16` (first layer & final norm)
-  3. `timely_fused_residual_rms_norm_bf16` (cross-layer / post-attn residual_add + rms_norm fusion!)
-  4. `timely_fused_qk_norm_rope_kv_store_bf16` (fuses Q-RMSNorm + K-RMSNorm + NeoX RoPE + paged KV write!)
-  5. `timely_fused_silu_mul_bf16` (fuses SiLU(gate) * up from merged GateUp GEMM output!)
-  6. `timely_paged_attention_prefill_bf16` (causal chunked-prefill GQA reading/writing paged(16) KV!)
-  7. `timely_paged_attention_decode_bf16` (high-bandwidth wavefront-64 GQA paged decode attention!)
-  8. `timely_argmax_sample_bf16` (GPU-side greedy argmax into lookahead ring slot!)
-
-Also emits unfused reference variants (`no_fusion` / `mid_chain_k`) when requested by Table 4
-fusion ablation benchmarks!
+Optimizations targeting K500SM (`gfx928`, 120 CUs, wavefront=64, 746 GB/s HBM2e):
+  - Vectorized 128-bit (`uint4` = 8x BF16) coalesced memory loads/stores.
+  - Native 64-lane wavefront shuffle reductions (`__shfl_down`, `__shfl_xor`).
+  - Cooperative 4-wavefront (256-thread) FlashDecoding Split-K Paged GQA Attention
+    with shared-memory online-softmax merge for long-context decode & prefill.
+  - Emits both `t`-preserving fused kernels AND unfused ablation kernels (for Table 4).
 """
 
 from __future__ import annotations
@@ -36,6 +30,10 @@ namespace timelyrt_kernels {{
 static constexpr int WF_SIZE = {wf};
 static constexpr int BLOCK_THREADS = {blk};
 
+struct alignas(16) bf16x8 {{
+    hip_bfloat16 v[8];
+}};
+
 __device__ __forceinline__ float bf16_to_f32(hip_bfloat16 v) {{
     return static_cast<float>(v);
 }}
@@ -44,7 +42,6 @@ __device__ __forceinline__ hip_bfloat16 f32_to_bf16(float v) {{
     return hip_bfloat16(v);
 }}
 
-/* Wavefront-64 warp sum reduction (gfx928 native __shfl_down) */
 __device__ __forceinline__ float wave_reduce_sum(float val) {{
     for (int offset = WF_SIZE / 2; offset > 0; offset >>= 1) {{
         val += __shfl_down(val, offset, WF_SIZE);
@@ -65,9 +62,7 @@ __device__ __forceinline__ float block_reduce_sum(float val, float* smem) {{
     return val;
 }}
 
-/* 1. Embedding lookup supporting BOTH host-packed token_ids AND LEAD=1 GPU-side prev sampled tokens.
- * When `use_gpu_prev_toks != 0`, token_id for row `r` is read directly from `dev_prev_toks[req_ids[r]]`
- * on the GPU without any host synchronization! */
+/* 1. Vectorized Embedding lookup supporting host token_ids & LEAD=1 GPU-side prev sampled tokens */
 __global__ void timely_embed_lookup_bf16(
     const hip_bfloat16* __restrict__ embed_w,
     const int32_t* __restrict__ token_ids,
@@ -83,14 +78,15 @@ __global__ void timely_embed_lookup_bf16(
     int32_t tid = (token_use_prev && token_use_prev[tok])
         ? dev_prev_toks[token_req_idx[tok]]
         : token_ids[tok];
-    const hip_bfloat16* src = embed_w + (int64_t)tid * hidden_size;
-    hip_bfloat16* dst = out + (int64_t)tok * hidden_size;
-    for (int i = threadIdx.x; i < hidden_size; i += blockDim.x) {{
+    const bf16x8* src = reinterpret_cast<const bf16x8*>(embed_w + (int64_t)tid * hidden_size);
+    bf16x8* dst = reinterpret_cast<bf16x8*>(out + (int64_t)tok * hidden_size);
+    int n8 = hidden_size / 8;
+    for (int i = threadIdx.x; i < n8; i += blockDim.x) {{
         dst[i] = src[i];
     }}
 }}
 
-/* 2. RMSNorm BF16 (first layer & final norm) */
+/* 2. Vectorized RMSNorm BF16 */
 __global__ void timely_rms_norm_bf16(
     const hip_bfloat16* __restrict__ x,
     const hip_bfloat16* __restrict__ w,
@@ -102,13 +98,19 @@ __global__ void timely_rms_norm_bf16(
     __shared__ float smem[16];
     int tok = blockIdx.x;
     if (tok >= num_tokens) return;
-    const hip_bfloat16* xi = x + (int64_t)tok * hidden_size;
-    hip_bfloat16* yi = out + (int64_t)tok * hidden_size;
+    const bf16x8* xi = reinterpret_cast<const bf16x8*>(x + (int64_t)tok * hidden_size);
+    const bf16x8* wi = reinterpret_cast<const bf16x8*>(w);
+    bf16x8* yi = reinterpret_cast<bf16x8*>(out + (int64_t)tok * hidden_size);
+    int n8 = hidden_size / 8;
 
     float sum_sq = 0.0f;
-    for (int i = threadIdx.x; i < hidden_size; i += blockDim.x) {{
-        float v = bf16_to_f32(xi[i]);
-        sum_sq += v * v;
+    for (int i = threadIdx.x; i < n8; i += blockDim.x) {{
+        bf16x8 vx = xi[i];
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {{
+            float v = bf16_to_f32(vx.v[k]);
+            sum_sq += v * v;
+        }}
     }}
     float total_sq = block_reduce_sum(sum_sq, smem);
     __shared__ float inv_rms;
@@ -116,13 +118,19 @@ __global__ void timely_rms_norm_bf16(
     __syncthreads();
 
     float scale = inv_rms;
-    for (int i = threadIdx.x; i < hidden_size; i += blockDim.x) {{
-        yi[i] = f32_to_bf16(bf16_to_f32(xi[i]) * scale * bf16_to_f32(w[i]));
+    for (int i = threadIdx.x; i < n8; i += blockDim.x) {{
+        bf16x8 vx = xi[i];
+        bf16x8 vw = wi[i];
+        bf16x8 vo;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {{
+            vo.v[k] = f32_to_bf16(bf16_to_f32(vx.v[k]) * scale * bf16_to_f32(vw.v[k]));
+        }}
+        yi[i] = vo;
     }}
 }}
 
-/* 3. t-Preserving Fused Kernel: ResidualAdd + RMSNorm (eliminates 1 full HBM round-trip!)
- * Computes: residual[i] = residual[i] + delta[i]; norm_out[i] = rms_norm(residual)[i] * w[i] */
+/* 3. Vectorized t-Preserving Fused Kernel: ResidualAdd + RMSNorm (single HBM pass!) */
 __global__ void timely_fused_residual_rms_norm_bf16(
     hip_bfloat16* __restrict__ residual,
     const hip_bfloat16* __restrict__ delta,
@@ -135,15 +143,24 @@ __global__ void timely_fused_residual_rms_norm_bf16(
     __shared__ float smem[16];
     int tok = blockIdx.x;
     if (tok >= num_tokens) return;
-    hip_bfloat16* ri = residual + (int64_t)tok * hidden_size;
-    const hip_bfloat16* di = delta + (int64_t)tok * hidden_size;
-    hip_bfloat16* yi = norm_out + (int64_t)tok * hidden_size;
+    bf16x8* ri = reinterpret_cast<bf16x8*>(residual + (int64_t)tok * hidden_size);
+    const bf16x8* di = reinterpret_cast<const bf16x8*>(delta + (int64_t)tok * hidden_size);
+    const bf16x8* wi = reinterpret_cast<const bf16x8*>(w);
+    bf16x8* yi = reinterpret_cast<bf16x8*>(norm_out + (int64_t)tok * hidden_size);
+    int n8 = hidden_size / 8;
 
     float sum_sq = 0.0f;
-    for (int i = threadIdx.x; i < hidden_size; i += blockDim.x) {{
-        float v = bf16_to_f32(ri[i]) + bf16_to_f32(di[i]);
-        ri[i] = f32_to_bf16(v);
-        sum_sq += v * v;
+    for (int i = threadIdx.x; i < n8; i += blockDim.x) {{
+        bf16x8 vr = ri[i];
+        bf16x8 vd = di[i];
+        bf16x8 vs;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {{
+            float v = bf16_to_f32(vr.v[k]) + bf16_to_f32(vd.v[k]);
+            vs.v[k] = f32_to_bf16(v);
+            sum_sq += v * v;
+        }}
+        ri[i] = vs;
     }}
     float total_sq = block_reduce_sum(sum_sq, smem);
     __shared__ float inv_rms;
@@ -151,17 +168,19 @@ __global__ void timely_fused_residual_rms_norm_bf16(
     __syncthreads();
 
     float scale = inv_rms;
-    for (int i = threadIdx.x; i < hidden_size; i += blockDim.x) {{
-        yi[i] = f32_to_bf16(bf16_to_f32(ri[i]) * scale * bf16_to_f32(w[i]));
+    for (int i = threadIdx.x; i < n8; i += blockDim.x) {{
+        bf16x8 vr = ri[i];
+        bf16x8 vw = wi[i];
+        bf16x8 vo;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {{
+            vo.v[k] = f32_to_bf16(bf16_to_f32(vr.v[k]) * scale * bf16_to_f32(vw.v[k]));
+        }}
+        yi[i] = vo;
     }}
 }}
 
-/* 4. t-Preserving Fused Kernel: Q-RMSNorm + K-RMSNorm + NeoX RoPE + Paged(16) KV Cache Store!
- * Operates directly on the merged QKV GEMM output [num_tokens, (Hq + 2*Hk) * Dh] and writes:
- *   - q_out: [num_tokens, Hq, Dh]
- *   - k_cache[layer, block_id, block_off, hk, dh]
- *   - v_cache[layer, block_id, block_off, hk, dh]
- * Grid: (num_tokens, Hq + Hk) -> blocks 0..Hq-1 handle Q heads; blocks Hq..Hq+Hk-1 handle K+V heads! */
+/* 4. t-Preserving Fused Kernel: Q-RMSNorm + K-RMSNorm + NeoX RoPE + Paged(16) KV Store */
 __global__ void timely_fused_qk_norm_rope_kv_store_bf16(
     const hip_bfloat16* __restrict__ qkv,
     const hip_bfloat16* __restrict__ q_norm_w,
@@ -182,45 +201,82 @@ __global__ void timely_fused_qk_norm_rope_kv_store_bf16(
     int tok = blockIdx.x;
     int h = blockIdx.y;
     if (tok >= num_tokens) return;
-    int tid = threadIdx.x;
+    int tid = threadIdx.x; // 0..63 (1 wavefront)
     int half = Dh / 2;
     int qkv_stride = (Hq + 2 * Hk) * Dh;
     const hip_bfloat16* row = qkv + (int64_t)tok * qkv_stride;
     int pos = positions[tok];
 
-    __shared__ float buf[256]; // supports Dh up to 256
-    __shared__ float smem[8];
+    // Register-only for Dh=128 (2 elems/lane: tid and tid+64)! Fallback to smem for Dh>128
+    if (Dh == 128 && WF_SIZE == 64) {{
+        if (h < Hq) {{
+            const hip_bfloat16* q_src = row + h * 128;
+            float x0 = bf16_to_f32(q_src[tid]);
+            float x1 = bf16_to_f32(q_src[tid + 64]);
+            float sq = x0 * x0 + x1 * x1;
+            for (int off = 32; off > 0; off >>= 1) sq += __shfl_xor(sq, off, 64);
+            float inv = rsqrtf(sq * (1.0f / 128.0f) + eps);
+            x0 = x0 * inv * bf16_to_f32(q_norm_w[tid]);
+            x1 = x1 * inv * bf16_to_f32(q_norm_w[tid + 64]);
+            float freq = 1.0f / powf(rope_theta, (2.0f * (float)tid) / 128.0f);
+            float ang = (float)pos * freq;
+            float cs, sn;
+            sincosf(ang, &sn, &cs);
+            hip_bfloat16* q_dst = q_out + ((int64_t)tok * Hq + h) * 128;
+            q_dst[tid] = f32_to_bf16(x0 * cs - x1 * sn);
+            q_dst[tid + 64] = f32_to_bf16(x1 * cs + x0 * sn);
+        }} else {{
+            int kh = h - Hq;
+            const hip_bfloat16* k_src = row + (Hq + kh) * 128;
+            const hip_bfloat16* v_src = row + (Hq + Hk + kh) * 128;
+            int slot = slot_mapping[tok];
+            int blk_id = slot / block_size;
+            int blk_off = slot % block_size;
+            int64_t kv_base = (((int64_t)blk_id * block_size + blk_off) * Hk + kh) * 128;
+            float x0 = bf16_to_f32(k_src[tid]);
+            float x1 = bf16_to_f32(k_src[tid + 64]);
+            float sq = x0 * x0 + x1 * x1;
+            for (int off = 32; off > 0; off >>= 1) sq += __shfl_xor(sq, off, 64);
+            float inv = rsqrtf(sq * (1.0f / 128.0f) + eps);
+            x0 = x0 * inv * bf16_to_f32(k_norm_w[tid]);
+            x1 = x1 * inv * bf16_to_f32(k_norm_w[tid + 64]);
+            float freq = 1.0f / powf(rope_theta, (2.0f * (float)tid) / 128.0f);
+            float ang = (float)pos * freq;
+            float cs, sn;
+            sincosf(ang, &sn, &cs);
+            hip_bfloat16* k_dst = k_cache_layer + kv_base;
+            hip_bfloat16* v_dst = v_cache_layer + kv_base;
+            k_dst[tid] = f32_to_bf16(x0 * cs - x1 * sn);
+            k_dst[tid + 64] = f32_to_bf16(x1 * cs + x0 * sn);
+            v_dst[tid] = v_src[tid];
+            v_dst[tid + 64] = v_src[tid + 64];
+        }}
+        return;
+    }}
 
+    __shared__ float buf[256];
+    __shared__ float smem[8];
     if (h < Hq) {{
-        // Q head: RMSNorm + NeoX RoPE -> q_out
         const hip_bfloat16* q_src = row + h * Dh;
         float sq = 0.0f;
         for (int i = tid; i < Dh; i += blockDim.x) {{
-            float v = bf16_to_f32(q_src[i]);
-            buf[i] = v;
-            sq += v * v;
+            float v = bf16_to_f32(q_src[i]); buf[i] = v; sq += v * v;
         }}
         float tot = block_reduce_sum(sq, smem);
         __shared__ float inv;
         if (tid == 0) inv = rsqrtf(tot / (float)Dh + eps);
         __syncthreads();
-        for (int i = tid; i < Dh; i += blockDim.x) {{
-            buf[i] = buf[i] * inv * bf16_to_f32(q_norm_w[i]);
-        }}
+        for (int i = tid; i < Dh; i += blockDim.x) buf[i] = buf[i] * inv * bf16_to_f32(q_norm_w[i]);
         __syncthreads();
         hip_bfloat16* q_dst = q_out + ((int64_t)tok * Hq + h) * Dh;
         for (int i = tid; i < half; i += blockDim.x) {{
             float freq = 1.0f / powf(rope_theta, (2.0f * (float)i) / (float)Dh);
-            float ang = (float)pos * freq;
-            float cs = cosf(ang);
-            float sn = sinf(ang);
-            float x0 = buf[i];
-            float x1 = buf[i + half];
+            float cs, sn; sincosf((float)pos * freq, &sn, &cs);
+            float x0 = buf[i], x1 = buf[i + half];
             q_dst[i] = f32_to_bf16(x0 * cs - x1 * sn);
             q_dst[i + half] = f32_to_bf16(x1 * cs + x0 * sn);
         }}
     }} else {{
-        // K + V head: K-RMSNorm + NeoX RoPE -> k_cache, V -> v_cache
         int kh = h - Hq;
         const hip_bfloat16* k_src = row + (Hq + kh) * Dh;
         const hip_bfloat16* v_src = row + (Hq + Hk + kh) * Dh;
@@ -228,39 +284,30 @@ __global__ void timely_fused_qk_norm_rope_kv_store_bf16(
         int blk_id = slot / block_size;
         int blk_off = slot % block_size;
         int64_t kv_base = (((int64_t)blk_id * block_size + blk_off) * Hk + kh) * Dh;
-
         float sq = 0.0f;
         for (int i = tid; i < Dh; i += blockDim.x) {{
-            float v = bf16_to_f32(k_src[i]);
-            buf[i] = v;
-            sq += v * v;
+            float v = bf16_to_f32(k_src[i]); buf[i] = v; sq += v * v;
         }}
         float tot = block_reduce_sum(sq, smem);
         __shared__ float inv;
         if (tid == 0) inv = rsqrtf(tot / (float)Dh + eps);
         __syncthreads();
-        for (int i = tid; i < Dh; i += blockDim.x) {{
-            buf[i] = buf[i] * inv * bf16_to_f32(k_norm_w[i]);
-        }}
+        for (int i = tid; i < Dh; i += blockDim.x) buf[i] = buf[i] * inv * bf16_to_f32(k_norm_w[i]);
         __syncthreads();
         hip_bfloat16* k_dst = k_cache_layer + kv_base;
         hip_bfloat16* v_dst = v_cache_layer + kv_base;
         for (int i = tid; i < half; i += blockDim.x) {{
             float freq = 1.0f / powf(rope_theta, (2.0f * (float)i) / (float)Dh);
-            float ang = (float)pos * freq;
-            float cs = cosf(ang);
-            float sn = sinf(ang);
-            float x0 = buf[i];
-            float x1 = buf[i + half];
+            float cs, sn; sincosf((float)pos * freq, &sn, &cs);
+            float x0 = buf[i], x1 = buf[i + half];
             k_dst[i] = f32_to_bf16(x0 * cs - x1 * sn);
             k_dst[i + half] = f32_to_bf16(x1 * cs + x0 * sn);
-            v_dst[i] = v_src[i];
-            v_dst[i + half] = v_src[i + half];
+            v_dst[i] = v_src[i]; v_dst[i + half] = v_src[i + half];
         }}
     }}
 }}
 
-/* 5. Fused SiLU(gate) * up on merged GateUp GEMM output [num_tokens, 2 * I] -> [num_tokens, I] */
+/* 5. Vectorized Fused SiLU(gate) * up */
 __global__ void timely_fused_silu_mul_bf16(
     const hip_bfloat16* __restrict__ gate_up,
     hip_bfloat16* __restrict__ out,
@@ -269,20 +316,28 @@ __global__ void timely_fused_silu_mul_bf16(
 ) {{
     int tok = blockIdx.x;
     if (tok >= num_tokens) return;
-    const hip_bfloat16* g = gate_up + (int64_t)tok * (2 * inter_size);
-    const hip_bfloat16* u = g + inter_size;
-    hip_bfloat16* y = out + (int64_t)tok * inter_size;
-    for (int i = threadIdx.x; i < inter_size; i += blockDim.x) {{
-        float gv = bf16_to_f32(g[i]);
-        float uv = bf16_to_f32(u[i]);
-        float silu = gv / (1.0f + expf(-gv));
-        y[i] = f32_to_bf16(silu * uv);
+    const bf16x8* g = reinterpret_cast<const bf16x8*>(gate_up + (int64_t)tok * (2 * inter_size));
+    const bf16x8* u = reinterpret_cast<const bf16x8*>(gate_up + (int64_t)tok * (2 * inter_size) + inter_size);
+    bf16x8* y = reinterpret_cast<bf16x8*>(out + (int64_t)tok * inter_size);
+    int n8 = inter_size / 8;
+    for (int i = threadIdx.x; i < n8; i += blockDim.x) {{
+        bf16x8 vg = g[i];
+        bf16x8 vu = u[i];
+        bf16x8 vo;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {{
+            float gv = bf16_to_f32(vg.v[k]);
+            float uv = bf16_to_f32(vu.v[k]);
+            vo.v[k] = f32_to_bf16((gv / (1.0f + expf(-gv))) * uv);
+        }}
+        y[i] = vo;
     }}
 }}
 
-/* 6. Causal Paged(16) GQA Attention (unified prefill + decode over exact same paged pool!)
- * Grid: (num_tokens, Hq), Block: 64 threads (1 wavefront per (token, head) -> ultra-fast register softmax!)
- * Each thread owns Dh/64 elements (e.g. 2 elements for Dh=128) in registers! */
+/* 6. Cooperative 4-Wavefront (256-thread) Split-K Causal Paged(16) GQA Attention!
+ * Grid: (num_tokens, Hq), Block: 256 threads (4 wavefronts of 64 lanes).
+ * Each wavefront independently processes every 4th sequence position with online softmax,
+ * then the 4 wavefronts merge their (m_w, l_w, acc_w) in LDS -> 4x higher bandwidth on long contexts! */
 __global__ void timely_paged_gqa_attention_bf16(
     const hip_bfloat16* __restrict__ q,
     const hip_bfloat16* __restrict__ k_cache_layer,
@@ -299,17 +354,19 @@ __global__ void timely_paged_gqa_attention_bf16(
     int max_blocks_per_req,
     float sm_scale
 ) {{
+    constexpr int NUM_WAVES = 4;
     int tok = blockIdx.x;
     int hq = blockIdx.y;
     if (tok >= num_tokens || hq >= Hq) return;
 
-    int lane = threadIdx.x; // 0..63
+    int tid = threadIdx.x;
+    int lane = tid % WF_SIZE;
+    int wid = tid / WF_SIZE; // 0..3
     int req = token_req_idx[tok];
-    int seq_len = positions[tok] + 1; // causal: attend to [0 .. pos] inclusive
+    int seq_len = positions[tok] + 1;
     int hk = hq / (Hq / Hk);
     const int32_t* btbl = block_tables + (int64_t)req * max_blocks_per_req;
 
-    // Load Q into registers (supports Dh up to 256 -> at most 4 elements per lane in WF64)
     float q_reg[4] = {{0.f, 0.f, 0.f, 0.f}};
     float acc[4] = {{0.f, 0.f, 0.f, 0.f}};
     const hip_bfloat16* q_ptr = q + ((int64_t)tok * Hq + hq) * Dh;
@@ -322,7 +379,7 @@ __global__ void timely_paged_gqa_attention_bf16(
     float m_i = -1e30f;
     float l_i = 0.0f;
 
-    for (int s = 0; s < seq_len; ++s) {{
+    for (int s = wid; s < seq_len; s += NUM_WAVES) {{
         int blk_id = btbl[s / block_size];
         int blk_off = s % block_size;
         int64_t kv_base = (((int64_t)blk_id * block_size + blk_off) * Hk + hk) * Dh;
@@ -334,7 +391,6 @@ __global__ void timely_paged_gqa_attention_bf16(
             int d = lane + e * WF_SIZE;
             if (d < Dh) dot += q_reg[e] * bf16_to_f32(k_ptr[d]);
         }}
-        // Full wavefront-64 reduction (butterfly XOR gives result to ALL 64 lanes!)
         for (int off = WF_SIZE / 2; off > 0; off >>= 1) {{
             dot += __shfl_xor(dot, off, WF_SIZE);
         }}
@@ -351,15 +407,43 @@ __global__ void timely_paged_gqa_attention_bf16(
         m_i = m_new;
     }}
 
-    float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
-    hip_bfloat16* o_ptr = out + ((int64_t)tok * Hq + hq) * Dh;
+    // Merge 4 wavefronts' partial online-softmax states via LDS
+    __shared__ float sm_m[NUM_WAVES];
+    __shared__ float sm_l[NUM_WAVES];
+    __shared__ float sm_acc[NUM_WAVES][256];
+    if (lane == 0) {{
+        sm_m[wid] = m_i;
+        sm_l[wid] = l_i;
+    }}
     for (int e = 0; e < elems; ++e) {{
         int d = lane + e * WF_SIZE;
-        if (d < Dh) o_ptr[d] = f32_to_bf16(acc[e] * inv_l);
+        if (d < Dh) sm_acc[wid][d] = acc[e];
+    }}
+    __syncthreads();
+
+    if (wid == 0) {{
+        float m_all = sm_m[0];
+        for (int w = 1; w < NUM_WAVES; ++w) m_all = fmaxf(m_all, sm_m[w]);
+        float l_all = 0.0f;
+        float scales[NUM_WAVES];
+        for (int w = 0; w < NUM_WAVES; ++w) {{
+            scales[w] = (sm_l[w] > 0.0f) ? expf(sm_m[w] - m_all) : 0.0f;
+            l_all += sm_l[w] * scales[w];
+        }}
+        float inv_l = (l_all > 0.0f) ? (1.0f / l_all) : 0.0f;
+        hip_bfloat16* o_ptr = out + ((int64_t)tok * Hq + hq) * Dh;
+        for (int e = 0; e < elems; ++e) {{
+            int d = lane + e * WF_SIZE;
+            if (d < Dh) {{
+                float sum_v = 0.0f;
+                for (int w = 0; w < NUM_WAVES; ++w) sum_v += sm_acc[w][d] * scales[w];
+                o_ptr[d] = f32_to_bf16(sum_v * inv_l);
+            }}
+        }}
     }}
 }}
 
-/* 7. GPU-side Greedy Argmax Sampling writing directly into `out_toks[req_slot]` for LEAD=1! */
+/* 7. Vectorized GPU-side Greedy Argmax Sampling (512 threads, 8-elem loads) */
 __global__ void timely_argmax_sample_bf16(
     const hip_bfloat16* __restrict__ logits,
     const int32_t* __restrict__ sample_req_ids,
@@ -377,17 +461,28 @@ __global__ void timely_argmax_sample_bf16(
     int wid = tid / WF_SIZE;
 
     const hip_bfloat16* row = logits + (int64_t)s * vocab_size;
+    const bf16x8* row8 = reinterpret_cast<const bf16x8*>(row);
+    int n8 = vocab_size / 8;
+
     float best_v = -1e30f;
     int32_t best_i = 0;
-    for (int i = tid; i < vocab_size; i += blockDim.x) {{
-        float v = bf16_to_f32(row[i]);
-        if (v > best_v) {{
-            best_v = v;
-            best_i = i;
+    for (int i = tid; i < n8; i += blockDim.x) {{
+        bf16x8 vx = row8[i];
+        int base = i * 8;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {{
+            float v = bf16_to_f32(vx.v[k]);
+            if (v > best_v) {{
+                best_v = v;
+                best_i = base + k;
+            }}
         }}
     }}
+    for (int i = n8 * 8 + tid; i < vocab_size; i += blockDim.x) {{
+        float v = bf16_to_f32(row[i]);
+        if (v > best_v) {{ best_v = v; best_i = i; }}
+    }}
 
-    // Wavefront argmax reduction
     for (int off = WF_SIZE / 2; off > 0; off >>= 1) {{
         float ov = __shfl_down(best_v, off, WF_SIZE);
         int32_t oi = __shfl_down(best_i, off, WF_SIZE);
@@ -418,19 +513,7 @@ __global__ void timely_argmax_sample_bf16(
     }}
 }}
 
-/* 8. Unfused ResidualAdd (for Table 4 no-fusion ablation & standalone residual add) */
-__global__ void timely_residual_add_bf16(
-    hip_bfloat16* __restrict__ residual,
-    const hip_bfloat16* __restrict__ delta,
-    int n_elems
-) {{
-    int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n_elems) {{
-        residual[i] = f32_to_bf16(bf16_to_f32(residual[i]) + bf16_to_f32(delta[i]));
-    }}
-}}
-
-/* 9. Gather last-token hidden states of requests that finish prefill/decode this step for LM head */
+/* 8. Gather rows for LM Head */
 __global__ void timely_gather_rows_bf16(
     const hip_bfloat16* __restrict__ src,
     const int32_t* __restrict__ row_indices,
@@ -441,10 +524,92 @@ __global__ void timely_gather_rows_bf16(
     int r = blockIdx.x;
     if (r >= num_rows) return;
     int src_row = row_indices[r];
-    const hip_bfloat16* s = src + (int64_t)src_row * hidden_size;
-    hip_bfloat16* d = dst + (int64_t)r * hidden_size;
-    for (int i = threadIdx.x; i < hidden_size; i += blockDim.x) {{
-        d[i] = s[i];
+    const bf16x8* s = reinterpret_cast<const bf16x8*>(src + (int64_t)src_row * hidden_size);
+    bf16x8* d = reinterpret_cast<bf16x8*>(dst + (int64_t)r * hidden_size);
+    int n8 = hidden_size / 8;
+    for (int i = threadIdx.x; i < n8; i += blockDim.x) d[i] = s[i];
+}}
+
+/* 9. Unfused ablation kernels (for Table 4: No cross-t fusion & Mid-chain timeof(k)) */
+__global__ void timely_residual_add_bf16(
+    hip_bfloat16* __restrict__ residual,
+    const hip_bfloat16* __restrict__ delta,
+    int num_tokens,
+    int hidden_size
+) {{
+    int tok = blockIdx.x;
+    if (tok >= num_tokens) return;
+    bf16x8* r = reinterpret_cast<bf16x8*>(residual + (int64_t)tok * hidden_size);
+    const bf16x8* d = reinterpret_cast<const bf16x8*>(delta + (int64_t)tok * hidden_size);
+    int n8 = hidden_size / 8;
+    for (int i = threadIdx.x; i < n8; i += blockDim.x) {{
+        bf16x8 vr = r[i], vd = d[i], vo;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) vo.v[k] = f32_to_bf16(bf16_to_f32(vr.v[k]) + bf16_to_f32(vd.v[k]));
+        r[i] = vo;
+    }}
+}}
+
+__global__ void timely_unfused_head_norm_bf16(
+    const hip_bfloat16* __restrict__ qkv,
+    const hip_bfloat16* __restrict__ w,
+    hip_bfloat16* __restrict__ out,
+    int num_tokens, int head_offset, int num_heads, int qkv_stride, int Dh, float eps
+) {{
+    int tok = blockIdx.x, h = blockIdx.y;
+    if (tok >= num_tokens || h >= num_heads) return;
+    int tid = threadIdx.x;
+    const hip_bfloat16* src = qkv + (int64_t)tok * qkv_stride + (head_offset + h) * Dh;
+    hip_bfloat16* dst = out + ((int64_t)tok * num_heads + h) * Dh;
+    float x0 = bf16_to_f32(src[tid]);
+    float x1 = bf16_to_f32(src[tid + 64]);
+    float sq = x0 * x0 + x1 * x1;
+    for (int off = 32; off > 0; off >>= 1) sq += __shfl_xor(sq, off, 64);
+    float inv = rsqrtf(sq * (1.0f / (float)Dh) + eps);
+    dst[tid] = f32_to_bf16(x0 * inv * bf16_to_f32(w[tid]));
+    dst[tid + 64] = f32_to_bf16(x1 * inv * bf16_to_f32(w[tid + 64]));
+}}
+
+__global__ void timely_unfused_rope_inplace_bf16(
+    hip_bfloat16* __restrict__ buf,
+    const int32_t* __restrict__ positions,
+    int num_tokens, int num_heads, int Dh, float rope_theta
+) {{
+    int tok = blockIdx.x, h = blockIdx.y;
+    if (tok >= num_tokens || h >= num_heads) return;
+    int tid = threadIdx.x;
+    int pos = positions[tok];
+    hip_bfloat16* p = buf + ((int64_t)tok * num_heads + h) * Dh;
+    float x0 = bf16_to_f32(p[tid]), x1 = bf16_to_f32(p[tid + 64]);
+    float freq = 1.0f / powf(rope_theta, (2.0f * (float)tid) / (float)Dh);
+    float cs, sn; sincosf((float)pos * freq, &sn, &cs);
+    p[tid] = f32_to_bf16(x0 * cs - x1 * sn);
+    p[tid + 64] = f32_to_bf16(x1 * cs + x0 * sn);
+}}
+
+__global__ void timely_unfused_kv_store_bf16(
+    const hip_bfloat16* __restrict__ k_in,
+    const hip_bfloat16* __restrict__ qkv,
+    const int32_t* __restrict__ slot_mapping,
+    hip_bfloat16* __restrict__ k_cache_layer,
+    hip_bfloat16* __restrict__ v_cache_layer,
+    int num_tokens, int Hq, int Hk, int Dh, int block_size, int copy_k
+) {{
+    int tok = blockIdx.x, kh = blockIdx.y;
+    if (tok >= num_tokens || kh >= Hk) return;
+    int tid = threadIdx.x;
+    int slot = slot_mapping[tok];
+    int blk_id = slot / block_size, blk_off = slot % block_size;
+    int64_t kv_base = (((int64_t)blk_id * block_size + blk_off) * Hk + kh) * Dh;
+    if (copy_k) {{
+        const hip_bfloat16* ks = k_in + ((int64_t)tok * Hk + kh) * Dh;
+        k_cache_layer[kv_base + tid] = ks[tid];
+        k_cache_layer[kv_base + tid + 64] = ks[tid + 64];
+    }} else {{
+        int qkv_stride = (Hq + 2 * Hk) * Dh;
+        const hip_bfloat16* vs = qkv + (int64_t)tok * qkv_stride + (Hq + Hk + kh) * Dh;
+        v_cache_layer[kv_base + tid] = vs[tid];
+        v_cache_layer[kv_base + tid + 64] = vs[tid + 64];
     }}
 }}
 
