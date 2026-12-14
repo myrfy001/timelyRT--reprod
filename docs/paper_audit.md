@@ -16,6 +16,7 @@ This document tracks claims, subtle omissions, and potential inaccuracies identi
 ### 3. Hardware Contention & SM/CU Partitioning (§2.2, §5.3, §6)
 - **Observation**: The paper relies on **CUDA Green Contexts** (Hopper/Ampere CUDA 12.4+) to partition SMs between compute and NCCL streams. On Hygon DCU K500SM (`gfx928`, DTK 26.04), the corresponding API is `hipExtStreamCreateWithCUMask`.
 - **Key question to verify empirically**: Does `hipExtStreamCreateWithCUMask` actually isolate compute CUs and RCCL communication CUs on K500SM without degrading hipBLAS GEMM efficiency, and what is the real crossover token count (`NB=1` vs `NB=2`) on K500SM's 120 CUs + PCIe Gen3 x16?
+- **Empirical Verification (Iter 4)**: **CONFIRMED WORKING!** On K500SM (`1024×4096×4096` BF16 GEMM), `120 CUs = 0.5592 ms`, `104 CUs = 0.5572 ms` (**0% slowdown** when dedicating 16 CUs to comm), and `60 CUs = 0.9487 ms` (proving genuine hardware CU masking). Also measured AOT HIP launch = `3.00 µs` vs Python `@triton.jit` = `41.82 µs` (**13.9×** faster on Hygon C86 7185, even larger than the paper's 2.65–3.35× on Xeon/H100!).
 
 ### 4. Host Bubble & CPU Preparation Scaling (§2.1, §7.4)
 - **Observation**: Paper reports `7–71 µs` CPU prep and `2.9 µs` flat GPU bubble (`LEAD=1`) on H100 servers (and `1.02 µs` on RTX 4090). Note that `j20r1n05`/`j20r1n15` use a 2.0 GHz Hygon C86 7185 CPU with lower single-thread frequency than H100 Xeon/EPYC hosts, AND HIP kernel launch / event latency differs from CUDA.

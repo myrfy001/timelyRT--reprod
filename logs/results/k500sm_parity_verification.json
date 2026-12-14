@@ -1,0 +1,36 @@
+[
+  {
+    "model": "qwen3_06b",
+    "spec_loc": 56,
+    "host_loc": 850,
+    "kernel_loc": 443,
+    "check_ms": 5.47,
+    "native_build_s": 9.81,
+    "exact_match_hf_cpp_py_rust": true,
+    "working_mem_mib": 22.71,
+    "kv_capacity_tokens": 511872,
+    "lead0_prep_us": 82.24,
+    "lead0_bubble_us": 28.99,
+    "lead1_prep_us": 404.14,
+    "lead1_bubble_us": 21.71,
+    "rust_prep_us": 443.68,
+    "rust_bubble_us": 20.58
+  },
+  {
+    "model": "qwen3_8b",
+    "spec_loc": 63,
+    "host_loc": 850,
+    "kernel_loc": 443,
+    "check_ms": 10.08,
+    "native_build_s": 9.78,
+    "exact_match_hf_cpp_py_rust": true,
+    "working_mem_mib": 40.04,
+    "kv_capacity_tokens": 294976,
+    "lead0_prep_us": 19.76,
+    "lead0_bubble_us": 23.67,
+    "lead1_prep_us": 2891.88,
+    "lead1_bubble_us": 23.46,
+    "rust_prep_us": 2876.16,
+    "rust_bubble_us": 23.95
+  }
+]

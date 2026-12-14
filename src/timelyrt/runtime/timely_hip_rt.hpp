@@ -272,11 +272,11 @@ inline void gemm_bf16_nt(
         HIPBLAS_OP_T, HIPBLAS_OP_N,
         N, M, K,
         &alpha,
-        B, HIP_R_16BF, K,
-        A, HIP_R_16BF, K,
+        B, HIPBLAS_R_16B, K,
+        A, HIPBLAS_R_16B, K,
         &beta,
-        C, HIP_R_16BF, N,
-        HIPBLAS_COMPUTE_32F,
+        C, HIPBLAS_R_16B, N,
+        HIPBLAS_R_32F,
         HIPBLAS_GEMM_DEFAULT
     ));
 }

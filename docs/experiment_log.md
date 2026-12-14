@@ -55,5 +55,22 @@ Every iteration records: Git commit goal, what was implemented/changed, exact co
   - `src/timelyrt/driver.py`: End-to-end `timelyc` CLI & Python compiler driver invoking `hipcc` and `rustc`.
 - **Verification**: `python3 scripts/run_tests.py tests/unit tests/checker tests/codegen` → **45/45 PASS in 0.75 s**.
 
+---
+
+## Iteration 4 — K500SM Hardware Calibration & 100% Token-Exact Native Parity (Qwen3-0.6B & Qwen3-8B)
+- **Hardware Calibration (`logs/results/k500sm_calibration.json`)** on `j20r1n05` (`K500SM_AI`, `gfx928:sramecc+:xnack-`, 120 CUs, 63.98 GiB HBM2e, wavefront=64):
+  - **BF16 GEMM (`4096×12288`)**: Peak **97.11 TFLOPS** at `M=1024`; confirmed real wave-boundary cliffs: `M=128 (50.89 TFLOPS)` → `M=130 (42.52 TFLOPS, -16.4%)`; `M=1024 (97.11 TFLOPS)` → `M=1030 (93.87 TFLOPS)`.
+  - **HBM2e Copy BW**: **746.43 GB/s** (83.3% of 896 GB/s nominal).
+  - **Inter-DCU PCIe Gen3 x16 P2P (`HCU 0 ↔ HCU 2`, 3 hops)**: **13.46 GB/s** (256 MiB), 59.4 µs latency (64 KiB).
+  - **`hipExtStreamCreateWithCUMask` (ROCm Green Context equivalent)**: **Verified working!** `120 CUs = 0.5592 ms`, `104 CUs = 0.5572 ms` (**~0% compute loss** reserving 16 CUs for comm!), `60 CUs = 0.9487 ms` (true hardware enforcement!).
+  - **AOT HIP Launch vs Python `@triton.jit`**: **3.00 µs vs 41.82 µs** (**13.9× lower launch latency** on Hygon C86 7185 host!).
+- **Native Compilation & 100% Token-Exact Numerical Parity (`logs/results/k500sm_parity_verification.json`)**:
+  - `Qwen3-0.6B`: `56 Timely LoC` → `850 Host + 443 Kernel LoC`, static check `5.47 ms`, native `hipcc + rustc` build `9.81 s`, working mem `22.7 MiB`, KV capacity `511,872 toks`. **100% EXACT MATCH** across HF PyTorch BF16, TimelyRT C++20 (`LEAD=0` & `LEAD=1+HIPGraph+PrefixCache`), Python host, and memory-safe Rust host!
+  - `Qwen3-8B`: `63 Timely LoC` → `850 Host + 443 Kernel LoC`, static check `10.08 ms`, native `hipcc + rustc` build `9.78 s`, working mem `40.0 MiB`, KV capacity `294,976 toks`. **100% EXACT MATCH** across HF PyTorch BF16, TimelyRT C++20, Python host, and Rust host!
+- **Next Optimization Targets Spotted**:
+  1. Investigate why `LEAD=1` reported `prep=2.89 ms` (likely `hipMemcpyAsync` blocking on busy `s_compute` or `hipHostMalloc` flags / first-step warmup — fix so `LEAD=1` CPU prep is `< 30 µs` and GPU bubble is `< 5 µs`!).
+  2. Profile `Qwen3-8B` per-op kernel time at `B=1..64` (currently `46.8 ms/tok` at `B=1` vs ~22 ms roofline) and optimize fused kernels + `hipBLASLt` + vectorized `uint4` memory access + FlashDecoding split-KV attention!
+
+
 
 

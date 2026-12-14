@@ -135,7 +135,7 @@ fn main() {{
         assert!(rc >= 0, "generate_batch failed");
         let tput = (batch_size * max_new) as f64 / (total_ms / 1000.0);
         println!(
-            "{{\\"target\\":\\"rust\\",\\"batch\\":{{}},\\"max_new\\":{{}},\\"lead\\":{{}},\\"ttft_ms\\":{{:.3}},\\"tpot_ms\\":{{:.3}},\\"total_ms\\":{{:.3}},\\"throughput_tok_s\\":{{:.2}},\\"cpu_prep_us\\":{{:.2}},\\"gpu_bubble_us\\":{{:.2}},\\"kv_capacity_tokens\\":{{}},\\"first_seq\\":[{{}}]}}",
+            "{{{{\\"target\\":\\"rust\\",\\"batch\\":{{}},\\"max_new\\":{{}},\\"lead\\":{{}},\\"ttft_ms\\":{{:.3}},\\"tpot_ms\\":{{:.3}},\\"total_ms\\":{{:.3}},\\"throughput_tok_s\\":{{:.2}},\\"cpu_prep_us\\":{{:.2}},\\"gpu_bubble_us\\":{{:.2}},\\"kv_capacity_tokens\\":{{}},\\"first_seq\\":[{{}}]}}}}",
             batch_size, max_new, lead, ttft_ms, tpot_ms, total_ms, tput, prep_us, bub_us, ms.kv_capacity_tokens,
             out_tokens[0..max_new].iter().map(|t| t.to_string()).collect::<Vec<_>>().join(",")
         );
