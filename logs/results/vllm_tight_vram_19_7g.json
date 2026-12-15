@@ -1,0 +1,9 @@
+{
+  "engine": "vLLM 0.18.1 (vllm_hcu)",
+  "model": "/models/Qwen3-8B",
+  "gpu": "node12-cf HCU 0 (K500SM_AI, 300W, 63.98 GiB)",
+  "hbm_cap_gb": 19.7,
+  "gpu_memory_utilization": 0.308,
+  "available_kv_cache_gib": 3.02,
+  "kv_capacity_tokens": 22000
+}

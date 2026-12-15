@@ -1,28 +1,49 @@
 {
   "qwen3_8b": {
-    "1": {
-      "total_ms": 3321.08,
-      "output_tokens": 128,
-      "output_tput_tok_s": 38.5,
-      "avg_ms_per_out_tok": 25.95
+    "gpu_hcu": "0",
+    "cold_unique": {
+      "1": {
+        "total_ms": 3366.05,
+        "output_tokens": 128,
+        "output_tput_tok_s": 38.0
+      },
+      "8": {
+        "total_ms": 4371.71,
+        "output_tokens": 1024,
+        "output_tput_tok_s": 234.2
+      },
+      "32": {
+        "total_ms": 5615.37,
+        "output_tokens": 4096,
+        "output_tput_tok_s": 729.4
+      },
+      "64": {
+        "total_ms": 9579.28,
+        "output_tokens": 8192,
+        "output_tput_tok_s": 855.2
+      }
     },
-    "8": {
-      "total_ms": 4026.8,
-      "output_tokens": 1024,
-      "output_tput_tok_s": 254.3,
-      "avg_ms_per_out_tok": 31.46
-    },
-    "32": {
-      "total_ms": 4468.86,
-      "output_tokens": 4096,
-      "output_tput_tok_s": 916.6,
-      "avg_ms_per_out_tok": 34.91
-    },
-    "64": {
-      "total_ms": 7235.22,
-      "output_tokens": 8192,
-      "output_tput_tok_s": 1132.2,
-      "avg_ms_per_out_tok": 56.53
+    "warm_shared_prefix": {
+      "1": {
+        "total_ms": 3326.16,
+        "output_tokens": 128,
+        "output_tput_tok_s": 38.5
+      },
+      "8": {
+        "total_ms": 4126.05,
+        "output_tokens": 1024,
+        "output_tput_tok_s": 248.2
+      },
+      "32": {
+        "total_ms": 4503.98,
+        "output_tokens": 4096,
+        "output_tput_tok_s": 909.4
+      },
+      "64": {
+        "total_ms": 7123.94,
+        "output_tokens": 8192,
+        "output_tput_tok_s": 1149.9
+      }
     }
   }
 }

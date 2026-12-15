@@ -341,11 +341,6 @@ static constexpr int CFG_HAS_QK_NORM = {has_qk_norm};
 static constexpr int CFG_PACK_SCRATCH = {pack_scratch};
 static constexpr int CFG_STOP_WIN = 16;
 
-inline double now_us() {{
-    using clk = std::chrono::steady_clock;
-    return std::chrono::duration<double, std::micro>(clk::now().time_since_epoch()).count();
-}}
-
 inline uint64_t hash_tokens_16(uint64_t parent_hash, const int32_t* toks, int n) {{
     uint64_t h = parent_hash ^ 0x9e3779b97f4a7c15ULL;
     for (int i = 0; i < n; ++i) {{
@@ -646,6 +641,8 @@ struct TimelyEngineHandle {{
     int32_t* req_max_new = nullptr;
     int32_t* req_last_tok = nullptr;
     uint8_t* req_has_gpu_tok = nullptr;
+    uint8_t* req_stopped = nullptr;
+    uint8_t* req_in_cur_step = nullptr;
     int32_t* req_num_blocks = nullptr;
     int64_t* req_admit_order = nullptr;
     int32_t* req_last_gen_win = nullptr; // [max_reqs * CFG_STOP_WIN] for stop-string check
@@ -726,12 +723,12 @@ struct TimelyEngineHandle {{
         pending_reclaim_cnt[slot] = 0;
     }}
 
-    /* LIFO Preemption: evict most-recently-admitted active request != cur_req to free KV blocks */
+    /* LIFO Preemption: evict most-recently-admitted active request NOT already scheduled in current step */
     bool preempt_lifo_victim(int cur_req) {{
         int victim = -1;
         int64_t best_order = -1;
         for (int r = 0; r < max_reqs; ++r) {{
-            if (r == cur_req) continue;
+            if (r == cur_req || req_in_cur_step[r]) continue;
             if ((req_status[r] == REQ_DECODE || req_status[r] == REQ_PREFILL) && req_num_blocks[r] > 0) {{
                 if (req_admit_order[r] > best_order) {{
                     best_order = req_admit_order[r];
@@ -1144,6 +1141,8 @@ TimelyEngineHandle* timely_engine_create(
     eng->req_max_new      = (int32_t*)std::calloc(mr, sizeof(int32_t));
     eng->req_last_tok     = (int32_t*)std::calloc(mr, sizeof(int32_t));
     eng->req_has_gpu_tok  = (uint8_t*)std::calloc(mr, sizeof(uint8_t));
+    eng->req_stopped      = (uint8_t*)std::calloc(mr, sizeof(uint8_t));
+    eng->req_in_cur_step  = (uint8_t*)std::calloc(mr, sizeof(uint8_t));
     eng->req_num_blocks   = (int32_t*)std::calloc(mr, sizeof(int32_t));
     eng->req_admit_order  = (int64_t*)std::calloc(mr, sizeof(int64_t));
     eng->req_last_gen_win = (int32_t*)std::calloc(mr * CFG_STOP_WIN, sizeof(int32_t));
@@ -1221,6 +1220,8 @@ void timely_engine_destroy(TimelyEngineHandle* eng) {{
     std::free(eng->req_max_new);
     std::free(eng->req_last_tok);
     std::free(eng->req_has_gpu_tok);
+    std::free(eng->req_stopped);
+    std::free(eng->req_in_cur_step);
     std::free(eng->req_num_blocks);
     std::free(eng->req_admit_order);
     std::free(eng->req_last_gen_win);
@@ -1293,6 +1294,7 @@ int32_t timely_engine_submit(
             eng->req_max_new[r] = max_new_tokens;
             eng->req_last_tok[r] = prompt_ids[prompt_len - 1];
             eng->req_has_gpu_tok[r] = 0;
+            eng->req_stopped[r] = 0;
             eng->req_num_blocks[r] = 0;
             eng->req_admit_order[r] = ++eng->admit_counter;
             eng->req_last_gen_len[r] = 0;
@@ -1343,11 +1345,21 @@ int32_t timely_engine_step(
     int prev_slot = (eng->ring_slots > 1) ? (1 - slot) : 0;
     int evict_delta = 0, preempt_delta = 0;
 
-    // 0. Re-admit preempted requests if free/evictable blocks are available
+    // 0. Clear per-step scheduling bitmap and re-admit preempted requests whenever free OR evictable prefix blocks exist
+    std::memset(eng->req_in_cur_step, 0, (size_t)eng->max_reqs * sizeof(uint8_t));
     for (int r = 0; r < eng->max_reqs; ++r) {{
-        if (eng->req_status[r] == REQ_PREEMPTED && eng->free_top >= 2) {{
-            eng->req_status[r] = REQ_PREFILL;
-            eng->req_admit_order[r] = ++eng->admit_counter;
+        if (eng->req_status[r] == REQ_PREEMPTED) {{
+            while (eng->free_top < 2) {{
+                int32_t ev = eng->prefix_cache.evict_lru_unpinned(eng->active_pin_count);
+                if (ev < 0) break;
+                ++eng->total_prefix_evictions;
+                ++evict_delta;
+                eng->free_blocks[eng->free_top++] = ev;
+            }}
+            if (eng->free_top >= 2) {{
+                eng->req_status[r] = REQ_PREFILL;
+                eng->req_admit_order[r] = ++eng->admit_counter;
+            }}
         }}
     }}
 
@@ -1370,10 +1382,14 @@ int32_t timely_engine_step(
     for (int r = 0; r < eng->max_reqs && num_tokens < eng->chunk_size; ++r) {{
         if (eng->req_status[r] != REQ_DECODE) continue;
         if (eng->req_gen_cnt[r] >= eng->req_max_new[r]) {{
-            for (int bi = 0; bi < eng->req_num_blocks[r]; ++bi) {{
-                eng->schedule_block_reclaim(slot, eng->h_block_tables[(size_t)r * eng->max_blocks_per_req + bi]);
+            if (eng->lead_steps == 0) {{
+                eng->release_req_blocks_immediate(r);
+            }} else {{
+                for (int bi = 0; bi < eng->req_num_blocks[r]; ++bi) {{
+                    eng->schedule_block_reclaim(slot, eng->h_block_tables[(size_t)r * eng->max_blocks_per_req + bi]);
+                }}
+                eng->req_num_blocks[r] = 0;
             }}
-            eng->req_num_blocks[r] = 0;
             eng->req_status[r] = REQ_EMPTY;
             continue;
         }}
@@ -1407,6 +1423,7 @@ int32_t timely_engine_step(
         eng->req_seq_len[r] = pos + 1;
         eng->req_gen_cnt[r] += 1;
         eng->req_has_gpu_tok[r] = 1;
+        eng->req_in_cur_step[r] = 1;
         ++num_tokens;
         ++num_samples;
         ++active_reqs;
@@ -1442,16 +1459,19 @@ int32_t timely_engine_step(
             ++num_tokens;
             ++taken;
         }}
-        if (taken > 0) ++active_reqs;
+        if (taken > 0) {{
+            ++active_reqs;
+            eng->req_in_cur_step[r] = 1;
+        }}
         eng->req_prompt_pos[r] += taken;
         eng->req_seq_len[r] += taken;
         if (eng->req_prompt_pos[r] >= plen) {{
             h_samp_rows[num_samples] = num_tokens - 1;
             h_samp_reqs[num_samples] = r;
-            eng->pending_slot[slot].is_first_tok[num_samples] = 1;
+            eng->pending_slot[slot].is_first_tok[num_samples] = (eng->req_gen_cnt[r] == 0) ? 1 : 0;
             ++num_samples;
             eng->req_status[r] = REQ_DECODE;
-            eng->req_gen_cnt[r] = 1;
+            eng->req_gen_cnt[r] += 1;
             eng->req_has_gpu_tok[r] = 1;
             // Register completed 16-token blocks in fixed-capacity LRU Prefix Cache (ZERO heap allocs!)
             uint64_t p_hash = 0;
@@ -1482,6 +1502,7 @@ int32_t timely_engine_step(
                     eng->req_prompt_buf[(size_t)r * eng->max_seq_len + eng->req_prompt_len[r]++] = tok;
                 }}
                 if (eng->check_stop_hit(r, tok)) {{
+                    eng->req_stopped[r] = 1;
                     eng->req_gen_cnt[r] = eng->req_max_new[r];
                 }}
                 out_req_ids[emitted] = r;
@@ -1491,6 +1512,8 @@ int32_t timely_engine_step(
             ps.valid = false;
             eng->flush_reclaimed_blocks(prev_slot);
         }}
+        eng->flush_reclaimed_blocks(0);
+        eng->flush_reclaimed_blocks(1);
         if (check_alloc) {{
             g_in_steady_step = false;
             eng->cumulative_step_allocs += g_step_allocs_local;
@@ -1498,24 +1521,19 @@ int32_t timely_engine_step(
         return emitted;
     }}
 
-    // 2. Async H2D metadata upload: on LEAD=1, overlap on dedicated s_h2d stream with pinned memory!
+    // 2. Async pinned H2D metadata upload on s_compute (100% serialized with prev_slot d_block_tables reads & hipGraphLaunch!)
     int h2d_copies = 1;
-    hipStream_t h2d_stream = (eng->lead_steps >= 1) ? eng->s_h2d : eng->s_compute;
     TIMELY_HIP_CHECK(hipMemcpyAsync(
         eng->d_meta_ring[slot], eng->h_meta_ring[slot],
-        eng->meta_layout.total_bytes(), hipMemcpyHostToDevice, h2d_stream
+        eng->meta_layout.total_bytes(), hipMemcpyHostToDevice, eng->s_compute
     ));
     if (eng->block_tables_dirty) {{
         TIMELY_HIP_CHECK(hipMemcpyAsync(
             eng->d_block_tables, eng->h_block_tables,
-            eng->block_tables_bytes, hipMemcpyHostToDevice, h2d_stream
+            eng->block_tables_bytes, hipMemcpyHostToDevice, eng->s_compute
         ));
         eng->block_tables_dirty = false;
         h2d_copies = 2;
-    }}
-    if (eng->lead_steps >= 1) {{
-        TIMELY_HIP_CHECK(hipEventRecord(eng->ev_h2d_done[slot], eng->s_h2d));
-        TIMELY_HIP_CHECK(hipStreamWaitEvent(eng->s_compute, eng->ev_h2d_done[slot], 0));
     }}
 
     double t_cpu_prep = now_us() - t_cpu0;
@@ -1622,6 +1640,7 @@ int32_t timely_engine_step(
                     eng->req_prompt_buf[(size_t)r * eng->max_seq_len + eng->req_prompt_len[r]++] = tok;
                 }}
                 if (eng->check_stop_hit(r, tok)) {{
+                    eng->req_stopped[r] = 1;
                     eng->req_gen_cnt[r] = eng->req_max_new[r];
                 }}
                 out_req_ids[emitted] = r;
@@ -1685,6 +1704,7 @@ int32_t timely_gpu_exec_step(
             TIMELY_HIP_CHECK(hipEventSynchronize(eng->ev_step_end[prev_slot]));
             std::memcpy(out_sampled_compact, eng->h_sampled_compact[prev_slot], (size_t)prev_num_samples * sizeof(int32_t));
         }}
+        eng->has_prev_step = false; // clean boundary between separate batches!
         return prev_num_samples;
     }}
     // Copy host-packed metadata into pinned ring slot
@@ -1698,19 +1718,14 @@ int32_t timely_gpu_exec_step(
         std::memcpy(eng->meta_layout.sample_rows(hm), sample_rows, (size_t)num_samples * sizeof(int32_t));
         std::memcpy(eng->meta_layout.sample_reqs(hm), sample_reqs, (size_t)num_samples * sizeof(int32_t));
     }}
-    hipStream_t h2d_stream = (eng->lead_steps >= 1) ? eng->s_h2d : eng->s_compute;
     TIMELY_HIP_CHECK(hipMemcpyAsync(
-        eng->d_meta_ring[slot], hm, eng->meta_layout.total_bytes(), hipMemcpyHostToDevice, h2d_stream
+        eng->d_meta_ring[slot], hm, eng->meta_layout.total_bytes(), hipMemcpyHostToDevice, eng->s_compute
     ));
     if (block_tables_dirty && block_tables) {{
         std::memcpy(eng->h_block_tables, block_tables, eng->block_tables_bytes);
         TIMELY_HIP_CHECK(hipMemcpyAsync(
-            eng->d_block_tables, eng->h_block_tables, eng->block_tables_bytes, hipMemcpyHostToDevice, h2d_stream
+            eng->d_block_tables, eng->h_block_tables, eng->block_tables_bytes, hipMemcpyHostToDevice, eng->s_compute
         ));
-    }}
-    if (eng->lead_steps >= 1) {{
-        TIMELY_HIP_CHECK(hipEventRecord(eng->ev_h2d_done[slot], eng->s_h2d));
-        TIMELY_HIP_CHECK(hipStreamWaitEvent(eng->s_compute, eng->ev_h2d_done[slot], 0));
     }}
 
     TIMELY_HIP_CHECK(hipEventRecord(eng->ev_step_start[slot], eng->s_compute));
@@ -1790,6 +1805,7 @@ int32_t timely_engine_generate_batch(
     double* out_avg_gpu_bubble_us
 ) {{
     if (!eng || num_reqs <= 0 || num_reqs > eng->max_reqs) return -1;
+    eng->has_prev_step = false; // Do not count inter-batch idle time as intra-batch GPU bubble!
     double t0 = now_us();
 
     for (int i = 0; i < num_reqs; ++i) {{
@@ -1825,8 +1841,7 @@ int32_t timely_engine_generate_batch(
                 if (eng->batch_slot_ids[i] == r && eng->batch_gen_cnt[i] < max_new_tokens) {{
                     out_tokens[(size_t)i * max_new_tokens + eng->batch_gen_cnt[i]] = tok;
                     eng->batch_gen_cnt[i]++;
-                    if (eng->batch_gen_cnt[i] == max_new_tokens || eng->req_gen_cnt[r] >= eng->req_max_new[r]) {{
-                        // Mark remaining slots with -1 if stopped early by stop-string
+                    if (eng->batch_gen_cnt[i] == max_new_tokens || eng->req_stopped[r]) {{
                         for (int j = eng->batch_gen_cnt[i]; j < max_new_tokens; ++j) {{
                             out_tokens[(size_t)i * max_new_tokens + j] = -1;
                         }}
@@ -1837,10 +1852,24 @@ int32_t timely_engine_generate_batch(
                 }}
             }}
         }}
-        if (n == 0 && m.active_tokens == 0) break;
+        if (n == 0 && m.active_tokens == 0) {{
+            // Check if any preempted/prefill requests still remain waiting for freshly flushed blocks!
+            bool any_waiting = false;
+            for (int i = 0; i < num_reqs; ++i) {{
+                int r = eng->batch_slot_ids[i];
+                if (eng->req_status[r] != REQ_EMPTY && eng->batch_gen_cnt[i] < max_new_tokens) {{
+                    any_waiting = true;
+                    break;
+                }}
+            }}
+            if (!any_waiting) break;
+        }}
     }}
 
-    // Reclaim completed request slots cleanly back to REQ_EMPTY
+    // Reclaim completed request slots cleanly back to REQ_EMPTY and sync pipeline
+    TIMELY_HIP_CHECK(hipStreamSynchronize(eng->s_compute));
+    eng->pending_slot[0].valid = false;
+    eng->pending_slot[1].valid = false;
     for (int i = 0; i < num_reqs; ++i) {{
         int r = eng->batch_slot_ids[i];
         if (r >= 0 && eng->req_status[r] != REQ_EMPTY) {{
