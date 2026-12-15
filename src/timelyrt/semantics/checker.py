@@ -91,6 +91,7 @@ def check_threads(
     pre_initialized_slices: Sequence[StateSlice] = (),
     external_inputs: Sequence[str] = (),
     domain_assumptions: Sequence[LinearIneq] = (),
+    fail_fast: bool = False,
 ) -> CheckReport:
     """Run O(L) well-formedness checking over a set of concurrent L1 threads."""
     diags: List[CheckDiagnostic] = []
@@ -205,6 +206,9 @@ def check_threads(
                                 source_line=op.source_line,
                             )
                         )
+                        if fail_fast:
+                            t1 = time.perf_counter()
+                            return CheckReport(ok=False, diagnostics=diags, t_order_ms=(t1 - t0) * 1000.0)
 
             # 4b. Phase inversion: sequential statements in one thread must satisfy t_prev <= t_cur
             if prev_time is not None and prev_op is not None:
@@ -221,6 +225,9 @@ def check_threads(
                             source_line=op.source_line,
                         )
                     )
+                    if fail_fast:
+                        t1 = time.perf_counter()
+                        return CheckReport(ok=False, diagnostics=diags, t_order_ms=(t1 - t0) * 1000.0)
             prev_time = t_eff
             prev_op = op
 
@@ -262,13 +269,18 @@ def check_threads(
                 return True
         return False
 
+    def _leading_const_key(sl: StateSlice) -> Optional[int]:
+        if sl.axes:
+            a0 = sl.axes[0]
+            if a0.lo.is_const() and a0.hi.is_const() and a0.hi.const == a0.lo.const + 1:
+                return a0.lo.const
+        return None
+
     # 5a. Concurrent disjoint writes (bucketed by constant leading axis like layer `l` for O(L)!)
     for st_name, wlist in writes_by_state.items():
         buckets: Dict[Optional[int], List[Tuple[str, L1Op, StateSlice]]] = {}
         for item in wlist:
-            sl = item[2]
-            key = sl.axes[0].lo.const if (sl.axes and sl.axes[0].lo.is_const() and sl.axes[0].hi == sl.axes[0].lo + 1) else None
-            buckets.setdefault(key, []).append(item)
+            buckets.setdefault(_leading_const_key(item[2]), []).append(item)
 
         wildcard = buckets.get(None, [])
         for key, group in buckets.items():
@@ -298,12 +310,11 @@ def check_threads(
                                 source_line=op2.source_line,
                             )
                         )
+                        if fail_fast:
+                            t2 = time.perf_counter()
+                            return CheckReport(ok=False, diagnostics=diags, t_order_ms=(t1 - t0) * 1000.0, slices_ms=(t2 - t1) * 1000.0)
 
     # 5b. Initialized reads: every read slice must be covered by pre-init + completed writes
-    def _leading_const_key(sl: StateSlice) -> Optional[int]:
-        if sl.axes and sl.axes[0].lo.is_const() and sl.axes[0].hi == sl.axes[0].lo + 1:
-            return sl.axes[0].lo.const
-        return None
 
     for st_name, rlist in reads_by_state.items():
         wlist = writes_by_state.get(st_name, [])
@@ -398,6 +409,9 @@ def check_threads(
                             source_line=op_f.source_line,
                         )
                     )
+                    if fail_fast:
+                        t3 = time.perf_counter()
+                        return CheckReport(ok=False, diagnostics=diags, t_order_ms=(t1 - t0) * 1000.0, slices_ms=(t2 - t1) * 1000.0, leases_ms=(t3 - t2) * 1000.0)
 
     for st_name, wlist in writes_by_state.items():
         rlist = reads_by_state.get(st_name, [])
@@ -427,27 +441,31 @@ def check_threads(
                             source_line=op_w.source_line,
                         )
                     )
+                    if fail_fast:
+                        t3 = time.perf_counter()
+                        return CheckReport(ok=False, diagnostics=diags, t_order_ms=(t1 - t0) * 1000.0, slices_ms=(t2 - t1) * 1000.0, leases_ms=(t3 - t2) * 1000.0)
 
     # 6c. Derive automatic end-based Leases for all tracked values & state slices
-    for val, (_, w_op) in val_producer.items():
-        r_handles = tuple(r.handle for r in readers_of_var.get(val, []) if r.handle != w_op.handle)
-        reclaim_t = t_max(*(t_end(h) for h in r_handles)) if r_handles else t_end(w_op.handle)
-        leases[val] = LeaseInfo(
-            resource=val,
-            writer_handle=w_op.handle,
-            reader_handles=r_handles,
-            reclaim_time=reclaim_t,
-        )
+    if not fail_fast:
+        for val, (_, w_op) in val_producer.items():
+            r_handles = tuple(r.handle for r in readers_of_var.get(val, []) if r.handle != w_op.handle)
+            reclaim_t = t_max(*(t_end(h) for h in r_handles)) if r_handles else t_end(w_op.handle)
+            leases[val] = LeaseInfo(
+                resource=val,
+                writer_handle=w_op.handle,
+                reader_handles=r_handles,
+                reclaim_time=reclaim_t,
+            )
 
-    for st_name, rlist in reads_by_state.items():
-        r_handles = tuple(dict.fromkeys(op.handle for _, op, _ in rlist))
-        reclaim_t = t_max(*(t_end(h) for h in r_handles)) if r_handles else None
-        leases[f"state:{st_name}"] = LeaseInfo(
-            resource=f"state:{st_name}",
-            writer_handle=writes_by_state[st_name][0][1].handle if st_name in writes_by_state else None,
-            reader_handles=r_handles,
-            reclaim_time=reclaim_t,
-        )
+        for st_name, rlist in reads_by_state.items():
+            r_handles = tuple(dict.fromkeys(op.handle for _, op, _ in rlist))
+            reclaim_t = t_max(*(t_end(h) for h in r_handles)) if r_handles else None
+            leases[f"state:{st_name}"] = LeaseInfo(
+                resource=f"state:{st_name}",
+                writer_handle=writes_by_state[st_name][0][1].handle if st_name in writes_by_state else None,
+                reader_handles=r_handles,
+                reclaim_time=reclaim_t,
+            )
 
     t3 = time.perf_counter()
 
@@ -461,7 +479,7 @@ def check_threads(
     )
 
 
-def check_module(mod: L1Module) -> CheckReport:
+def check_module(mod: L1Module, *, fail_fast: bool = False) -> CheckReport:
     """Run static well-formedness checking across all funcs, flows, and schedules in L1Module."""
     all_diags: List[CheckDiagnostic] = []
     all_leases: Dict[str, LeaseInfo] = {}
@@ -541,6 +559,7 @@ def check_module(mod: L1Module) -> CheckReport:
             pre_initialized_slices=pre_slices,
             external_inputs=sc.params,
             domain_assumptions=default_assumptions,
+            fail_fast=fail_fast,
         )
         all_diags.extend(rep.diagnostics)
         all_leases.update(rep.leases)

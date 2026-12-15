@@ -63,21 +63,28 @@ def build_scorecard() -> dict[str, Any]:
     tbl4 = single.get("table4_fusion_qwen3_8b", {})
     fig13 = single.get("fig13ab_host_bubble_qwen3_8b", {})
 
-    # Live full-depth 36-layer L1 schedule space pruning check (Audit #7, ZERO [:23] slicing)
+    # Live natural deduplicated L=36 L1 schedule space pruning check (Round 3 Audit #7)
+    p2p_bw = float(cal.get("pcie_p2p_0_to_2", {}).get("256.0MB", {}).get("gbps", 13.46))
+    p2p_lat = round(float(cal.get("pcie_p2p_0_to_2", {}).get("0.0625MB", {}).get("ms", 0.0594)) * 1000.0, 1)
     hw_2x = L1Hardware(
         name="k500sm_2x",
         num_devices=2,
         num_cus=120,
         link_topology="pcie",
-        link_bw_gbps=12.65,
-        link_latency_us=18.0,
+        link_bw_gbps=p2p_bw,
+        link_latency_us=p2p_lat,
         contention_rules=[
             ContentionRuleIR("sm", ("compute", "comm"), "partition"),
             ContentionRuleIR("hbm_bw", ("compute", "comm"), "shared"),
         ],
     )
     search_36l = search_full_depth_l1_schedule_space(
-        hw_2x, {"L": 36, "D": 4096, "I": 12288, "Hq": 32, "Hk": 8, "Dh": 128, "TP": 2}, tokens=1024
+        hw_2x, {"L": 36, "D": 4096, "I": 12288, "Hq": 32, "Hk": 8, "Dh": 128, "TP": 2},
+        tokens=1024, use_layer_induction=True,
+    )
+    search_36l_unrolled = search_full_depth_l1_schedule_space(
+        hw_2x, {"L": 36, "D": 4096, "I": 12288, "Hq": 32, "Hk": 8, "Dh": 128, "TP": 2},
+        tokens=1024, use_layer_induction=False,
     )
 
     par_models = par.get("models", []) if isinstance(par, dict) else []
@@ -138,13 +145,26 @@ def build_scorecard() -> dict[str, Any]:
             ),
             "triton_kernel_verification": par.get("triton_kernel_verification", {}),
         },
+        "hardware_calibration_verified": {
+            "hbm_copy_bw_gbps": cal.get("hbm_copy_bw", {}).get("gbps"),
+            "bf16_gemm_peak_tflops": cal.get("gemm_bf16_4096x12288", {}).get("1024", {}).get("tflops"),
+            "pcie_p2p_256mb_gbps": cal.get("pcie_p2p_0_to_2", {}).get("256.0MB", {}).get("gbps"),
+            "pcie_p2p_64kb_latency_us": round(
+                float(cal.get("pcie_p2p_0_to_2", {}).get("0.0625MB", {}).get("ms", 0.0594)) * 1000.0, 1
+            ),
+            "hip_launch_us": cal.get("hip_cu_mask_and_launch", {}).get("hip_launch_us"),
+            "triton_py_launch_us": cal.get("triton_launch", {}).get("triton_py_launch_us"),
+        },
         "schedule_search_full_depth_36l": {
             "model_layers": search_36l["model_layers"],
+            "layer_induction_used": search_36l["layer_induction_used"],
+            "unique_temporal_schedules_checked": search_36l["unique_temporal_schedules_checked"],
             "total_candidates": search_36l["total_candidates"],
             "pruned_invalid": search_36l["pruned_candidates"],
             "valid_candidates": search_36l["valid_candidates"],
             "pruned_pct": search_36l["pruned_pct"],
             "static_check_ms": search_36l["static_check_ms"],
+            "unrolled_36l_static_check_ms": search_36l_unrolled["static_check_ms"],
             "rank_ms": search_36l["rank_ms"],
             "search_ms": search_36l["total_search_ms"],
         },
@@ -311,7 +331,7 @@ def verify_docs(scorecard: dict[str, Any]) -> Tuple[bool, List[str]]:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     report = (ROOT / "docs/reproduction_report.md").read_text(encoding="utf-8")
 
-    # 1. Forbidden stale Round 1 & Round 2 numbers that must NEVER reappear!
+    # 1. Forbidden stale Round 1, Round 2, & Round 3 numbers that must NEVER reappear!
     forbidden = [
         (r"\b9,?709\b", "stale synthetic Hybrid 27B TTFT speedup"),
         (r"\b3\.79[×x]", "stale cold-vs-warm SGLang 0.6B bias"),
@@ -324,11 +344,43 @@ def verify_docs(scorecard: dict[str, Any]) -> Tuple[bool, List[str]]:
         (r"\b2,?978\.9\b", "stale broken [198,198] stop-string C=64 tok/s"),
         (r"\b2,?440\.42\b", "stale PyTorch Eager HF Hybrid 27B cold TTFT"),
         (r"\b2\.76[×x]", "stale PyTorch Eager HF Hybrid 27B speedup"),
+        # Round 3 Audit P0-2: ban fabricated calibration values & non-existent paths!
+        (r"\b1,?384\s*GB/s\b", "fabricated HBM2e bandwidth (real k500sm_calibration.json is 746.43 GB/s)"),
+        (r"\b122\.4\s*TFLOP", "fabricated BF16 GEMM peak (real k500sm_calibration.json is 97.11 TFLOP/s)"),
+        (r"\b12\.65\s*GB/s\b", "fabricated PCIe P2P bandwidth (real k500sm_calibration.json is 13.46 GB/s)"),
+        (r"\b18\.0\s*[µu]s\b", "fabricated PCIe P2P latency (real k500sm_calibration.json is 59.4 µs)"),
+        (r"\b807\.82\b", "stale asymmetric cold-JIT SGLang Poisson rate=2.0 p95 TTFT"),
+        (r"\b4\.01[×x]", "stale asymmetric cold-JIT SGLang Poisson 4.01x TTFT claim"),
     ]
-    for doc_name, txt in [("README.md", readme), ("docs/reproduction_report.md", report)]:
+    paper_audit = (ROOT / "docs/paper_audit.md").read_text(encoding="utf-8")
+    for doc_name, txt in [
+        ("README.md", readme),
+        ("docs/reproduction_report.md", report),
+        ("docs/paper_audit.md", paper_audit),
+    ]:
         for pattern, reason in forbidden:
             if re.search(pattern, txt):
                 errors.append(f"[{doc_name}] Contains forbidden stale claim `{pattern}` ({reason})")
+
+        # Round 3 Audit P0-2: verify EVERY referenced repo file path exists on disk!
+        path_pat = re.compile(r"`((?:src|benchmarks|tests|logs/results|docs)/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+)`")
+        for m in path_pat.finditer(txt):
+            rel = m.group(1)
+            if "*" in rel or "{" in rel:
+                continue
+            if not (ROOT / rel).exists():
+                errors.append(f"[{doc_name}] References non-existent file path `{rel}`!")
+
+    # Round 3 Audit P0-2: verify real k500sm_calibration.json numbers appear in docs/reproduction_report.md!
+    cal_v = scorecard["hardware_calibration_verified"]
+    for needle, desc in [
+        (f"{cal_v['hbm_copy_bw_gbps']:.2f}", "k500sm_calibration.json HBM2e copy BW GB/s"),
+        (f"{cal_v['bf16_gemm_peak_tflops']:.2f}", "k500sm_calibration.json BF16 GEMM peak TFLOP/s"),
+        (f"{cal_v['pcie_p2p_256mb_gbps']:.2f}", "k500sm_calibration.json PCIe P2P 256MB BW GB/s"),
+        (f"{cal_v['pcie_p2p_64kb_latency_us']:.1f}", "k500sm_calibration.json PCIe P2P 64KiB latency µs"),
+    ]:
+        if needle not in report:
+            errors.append(f"[docs/reproduction_report.md] Missing verified calibration value `{needle}` ({desc})")
 
     def _has_num(txt: str, needle: str) -> bool:
         return (needle in txt) or (needle.replace(",", "") in txt)

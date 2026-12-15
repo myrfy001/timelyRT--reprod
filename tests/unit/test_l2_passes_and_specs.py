@@ -107,8 +107,9 @@ def test_cost_model_selects_adaptive_nb2_on_pcie_and_nb1_on_nvlink():
 
 
 def test_schedule_search_414_space_under_1s():
-    """Audit #7: Natural full-depth L=36 layer L1 schedule space (336 candidates, ZERO [:23] slicing)
-    -> static `check_module` prunes >85% invalid 36-layer schedules -> analytical ranking."""
+    """Audit #7 (Round 3): Natural, deduplicated L=36 L1 schedule space (468 physical candidates,
+    90 unique temporal skeletons, ZERO synthetic `deadlock_cycle`, ZERO duplicate valid candidates).
+    Verifies Paper §4.3 layer-inductive check (<100 ms) matches full 36-layer unrolled check 100%."""
     from timelyrt.passes.cost_model import search_full_depth_l1_schedule_space
 
     hw = L1Hardware(
@@ -116,24 +117,28 @@ def test_schedule_search_414_space_under_1s():
         num_devices=2,
         num_cus=120,
         link_topology="pcie",
-        link_bw_gbps=12.65,
-        link_latency_us=18.0,
+        link_bw_gbps=13.46,
+        link_latency_us=59.4,
         contention_rules=[
             ContentionRuleIR("sm", ("compute", "comm"), "partition"),
             ContentionRuleIR("hbm_bw", ("compute", "comm"), "shared"),
         ],
     )
-    res = search_full_depth_l1_schedule_space(
-        hw,
-        {"L": 36, "D": 4096, "I": 12288, "Hq": 32, "Hk": 8, "Dh": 128, "TP": 2},
-        tokens=1024,
-    )
-    assert res["model_layers"] == 36
-    assert res["total_candidates"] == 336
-    assert res["valid_candidates"] == 32
-    assert res["pruned_pct"] >= 85.0
-    assert len(res["prune_reasons"]) >= 4, f"Expected all bug classes pruned, got {res['prune_reasons']}"
-    best = res["best_candidate"]
+    cfg = {"L": 36, "D": 4096, "I": 12288, "Hq": 32, "Hk": 8, "Dh": 128, "TP": 2}
+    res_ind = search_full_depth_l1_schedule_space(hw, cfg, tokens=1024, use_layer_induction=True)
+    res_full = search_full_depth_l1_schedule_space(hw, cfg, tokens=1024, use_layer_induction=False)
+
+    # Layer induction must match full 36-layer unrolled checking 100% identically!
+    assert res_ind["total_candidates"] == res_full["total_candidates"] == 468
+    assert res_ind["valid_candidates"] == res_full["valid_candidates"] == 28
+    assert res_ind["pruned_candidates"] == res_full["pruned_candidates"] == 440
+    assert res_ind["prune_reasons"] == res_full["prune_reasons"]
+    assert res_ind["best_candidate"] == res_full["best_candidate"]
+    assert res_ind["model_layers"] == 36
+    assert res_ind["pruned_pct"] >= 90.0
+    assert res_ind["total_search_ms"] < 100.0, f"Inductive search too slow: {res_ind['total_search_ms']}ms"
+    assert len(res_ind["prune_reasons"]) >= 3
+    best = res_ind["best_candidate"]
     assert best.nb == 2 and best.ii == 1 and best.lead == 1 and best.comm_cu_frac > 0.0
 
 

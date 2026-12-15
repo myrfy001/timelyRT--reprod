@@ -293,8 +293,8 @@ class SymbolicTimeEnv:
     """
 
     def __init__(self) -> None:
-        # Map atom -> list of TimeExpr lower bounds: atom >= lb
-        self.lower_bounds: Dict[Atom, List[TimeExpr]] = {}
+        # Map canonical atom -> list of decomposed (atom_or_None, offset) lower bounds: atom >= base + off
+        self.lower_bounds: Dict[Atom, List[Tuple[Optional[Atom], int]]] = {}
         # Equivalence map: alias_atom -> canonical_atom (e.g. non-composite timeof(o) == end(d))
         self.equiv: Dict[Atom, Atom] = {}
         self._cache_dom: Dict[Tuple[Atom, Atom], Optional[int]] = {}
@@ -303,9 +303,16 @@ class SymbolicTimeEnv:
         self._topo_dirty: bool = True
 
     def _canon(self, a: Atom) -> Atom:
-        while a in self.equiv and self.equiv[a] != a:
-            a = self.equiv[a]
-        return a
+        eq = self.equiv
+        nxt = eq.get(a)
+        if nxt is None:
+            return a
+        while True:
+            nxt2 = eq.get(nxt)
+            if nxt2 is None or nxt2 == nxt:
+                eq[a] = nxt
+                return nxt
+            nxt = nxt2
 
     def add_equiv(self, alias: Atom, canonical: Atom) -> None:
         """Declare alias == canonical (eliminates 2-cycles in the inequality DAG)."""
@@ -315,47 +322,53 @@ class SymbolicTimeEnv:
             self.equiv[c_alias] = c_canon
             if c_alias in self.lower_bounds:
                 self.lower_bounds.setdefault(c_canon, []).extend(self.lower_bounds.pop(c_alias))
-            self._cache_dom.clear()
-            self._cache_const.clear()
+            if self._cache_dom:
+                self._cache_dom.clear()
+            if self._cache_const:
+                self._cache_const.clear()
             self._topo_dirty = True
 
     def add_geq(self, lhs: Atom, rhs: TimeExpr) -> None:
         c_lhs = self._canon(lhs)
-        self.lower_bounds.setdefault(c_lhs, []).append(rhs.simplify())
-        self._cache_dom.clear()
-        self._cache_const.clear()
+        terms = decompose_max_terms(rhs)
+        self.lower_bounds.setdefault(c_lhs, []).extend(terms)
+        if self._cache_dom:
+            self._cache_dom.clear()
+        if self._cache_const:
+            self._cache_const.clear()
         self._topo_dirty = True
 
     def _ensure_topo(self) -> None:
-        """Compute longest-path DAG depth for every canonical atom in O(|V|+|E|).
-
-        If depth(u) <= depth(target) and u != target, then target CANNOT be an
-        ancestor of u -> O(1) pruning keeps all layer-local queries strictly O(1)!
-        """
+        """Compute longest-path DAG depth for every canonical atom in O(|V|+|E|)."""
         if not self._topo_dirty:
             return
         self._topo_depth.clear()
         visiting: Set[Atom] = set()
+        lb_map = self.lower_bounds
+        depth_map = self._topo_depth
+        canon = self._canon
 
         def _depth(u: Atom) -> int:
-            cu = self._canon(u)
-            if cu in self._topo_depth:
-                return self._topo_depth[cu]
+            cu = canon(u)
+            d_cached = depth_map.get(cu)
+            if d_cached is not None:
+                return d_cached
             if cu in visiting:
                 return 0
             visiting.add(cu)
             d = 0
-            for lb in self.lower_bounds.get(cu, ()):
-                for atom, _ in decompose_max_terms(lb):
-                    if atom is not None:
-                        ca = self._canon(atom)
-                        if ca != cu:
-                            d = max(d, _depth(ca) + 1)
+            for atom, _ in lb_map.get(cu, ()):
+                if atom is not None:
+                    ca = canon(atom)
+                    if ca != cu:
+                        nd = _depth(ca) + 1
+                        if nd > d:
+                            d = nd
             visiting.remove(cu)
-            self._topo_depth[cu] = d
+            depth_map[cu] = d
             return d
 
-        for u in list(self.lower_bounds.keys()):
+        for u in list(lb_map.keys()):
             _depth(u)
         self._topo_dirty = False
 
@@ -367,7 +380,8 @@ class SymbolicTimeEnv:
         cb = self._canon(b)
         if ca == cb:
             return 0
-        self._ensure_topo()
+        if self._topo_dirty:
+            self._ensure_topo()
         if self._topo_depth.get(ca, 0) <= self._topo_depth.get(cb, 0):
             return None
         key = (ca, cb)
@@ -379,18 +393,21 @@ class SymbolicTimeEnv:
 
     def _min_const_lb(self, a: Atom, visiting: Set[Atom]) -> int:
         ca = self._canon(a)
-        if ca in self._cache_const:
-            return self._cache_const[ca]
+        cached = self._cache_const.get(ca)
+        if cached is not None:
+            return cached
         if ca in visiting:
             return 0
         visiting.add(ca)
         best = 0
-        for lb in self.lower_bounds.get(ca, ()):
-            for atom, off in decompose_max_terms(lb):
-                if atom is None:
-                    best = max(best, off)
-                else:
-                    best = max(best, self._min_const_lb(atom, visiting) + off)
+        for atom, off in self.lower_bounds.get(ca, ()):
+            if atom is None:
+                if off > best:
+                    best = off
+            else:
+                val = self._min_const_lb(atom, visiting) + off
+                if val > best:
+                    best = val
         visiting.remove(ca)
         self._cache_const[ca] = best
         return best
@@ -408,18 +425,19 @@ class SymbolicTimeEnv:
             return None
         visiting.add(ca)
         best: Optional[int] = None
-        for lb in self.lower_bounds.get(ca, ()):
-            for atom, off in decompose_max_terms(lb):
-                if atom is None:
-                    continue
-                cat = self._canon(atom)
-                if cat == target:
-                    best = off if best is None else max(best, off)
-                elif cat != ca and self._topo_depth.get(cat, 0) > target_depth:
-                    sub = self._dfs_gap(cat, target, target_depth, visiting)
-                    if sub is not None:
-                        cand = sub + off
-                        best = cand if best is None else max(best, cand)
+        for atom, off in self.lower_bounds.get(ca, ()):
+            if atom is None:
+                continue
+            cat = self._canon(atom)
+            if cat == target:
+                if best is None or off > best:
+                    best = off
+            elif cat != ca and self._topo_depth.get(cat, 0) > target_depth:
+                sub = self._dfs_gap(cat, target, target_depth, visiting)
+                if sub is not None:
+                    cand = sub + off
+                    if best is None or cand > best:
+                        best = cand
         visiting.remove(ca)
         self._cache_dom[key] = best
         return best
@@ -430,6 +448,8 @@ class SymbolicTimeEnv:
         Since lhs = max_i L_i and rhs = max_j R_j:
             lhs >= rhs  <=>  forall j, exists i such that L_i >= R_j.
         """
+        if lhs == rhs:
+            return True
         l_terms = decompose_max_terms(lhs)
         r_terms = decompose_max_terms(rhs)
         for r_atom, r_off in r_terms:

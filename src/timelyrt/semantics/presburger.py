@@ -186,17 +186,21 @@ def slices_may_overlap(
     if s1.state_name != s2.state_name or len(s1.axes) != len(s2.axes):
         return False, None
 
-    ineqs: List[LinearIneq] = list(extra_constraints)
+    all_const = True
+    ineqs: List[LinearIneq] = []
     for b1, b2 in zip(s1.axes, s2.axes):
-        # Fast constant rejection along any axis (O(1)!)
         if b1.lo.is_const() and b1.hi.is_const() and b2.lo.is_const() and b2.hi.is_const():
             if not (b1.lo.const < b1.hi.const and b2.lo.const < b2.hi.const and b1.lo.const < b2.hi.const and b2.lo.const < b1.hi.const):
                 return False, None
-        ineqs.append(LinearIneq.lt(b1.lo, b1.hi))
-        ineqs.append(LinearIneq.lt(b2.lo, b2.hi))
-        ineqs.append(LinearIneq.lt(b1.lo, b2.hi))
-        ineqs.append(LinearIneq.lt(b2.lo, b1.hi))
-    return is_integer_satisfiable(ineqs)
+        else:
+            all_const = False
+            ineqs.append(LinearIneq.lt(b1.lo, b1.hi))
+            ineqs.append(LinearIneq.lt(b2.lo, b2.hi))
+            ineqs.append(LinearIneq.lt(b1.lo, b2.hi))
+            ineqs.append(LinearIneq.lt(b2.lo, b1.hi))
+    if all_const:
+        return True, {}
+    return is_integer_satisfiable(list(extra_constraints) + ineqs)
 
 
 def _subtract_box(
@@ -306,13 +310,32 @@ def slice_is_covered_by(
         if w.state_name == read_slice.state_name and len(w.axes) == len(read_slice.axes)
     ]
 
-    # Check if read_slice itself is non-empty
-    r_ineqs = list(extra_constraints) + [_bound_nonempty(b) for b in read_slice.axes]
-    r_sat, r_wit = is_integer_satisfiable(r_ineqs)
-    if not r_sat:
-        return True, None
-    if not matching:
-        return False, r_wit
+    # O(1) constant non-emptiness & single-writer containment fast path
+    r_all_const = all(b.lo.is_const() and b.hi.is_const() for b in read_slice.axes)
+    if r_all_const:
+        if any(b.lo.const >= b.hi.const for b in read_slice.axes):
+            return True, None
+        if not matching:
+            return False, {}
+        for w in matching:
+            if w.axes == read_slice.axes:
+                return True, None
+            if all(
+                wb.lo.is_const() and wb.hi.is_const() and wb.lo.const <= rb.lo.const and rb.hi.const <= wb.hi.const
+                for rb, wb in zip(read_slice.axes, w.axes)
+            ):
+                return True, None
+    else:
+        for w in matching:
+            if w.axes == read_slice.axes:
+                return True, None
+        # Check if read_slice itself is non-empty
+        r_ineqs = list(extra_constraints) + [_bound_nonempty(b) for b in read_slice.axes]
+        r_sat, r_wit = is_integer_satisfiable(r_ineqs)
+        if not r_sat:
+            return True, None
+        if not matching:
+            return False, r_wit
 
     uncovered: List[Tuple[SliceBound, ...]] = [read_slice.axes]
     for w in matching:
