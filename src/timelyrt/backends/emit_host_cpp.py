@@ -160,11 +160,21 @@ def _emit_layer_forward_cpp(ir_info: Dict[str, Any]) -> str:
             lines.append(f"                act_k_tmp, {v_src_buf}, d_slots, k_layer, v_layer, num_tokens, {v_head_off}, {v_stride}, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, 0);")
 
         elif name == "paged_attn":
-            lines.append("            // L3 Attention: 4-Wavefront Split-K Causal Paged(16) GQA Attention")
-            lines.append("            hipLaunchKernelGGL(timely_paged_gqa_attention_bf16,")
-            lines.append("                dim3(num_tokens, CFG_HQ), dim3(BLOCK_THREADS), 0, s_compute,")
-            lines.append("                act_q, k_layer, v_layer, d_block_tables, d_req_idx, d_positions,")
-            lines.append("                act_attn_out, num_tokens, CFG_HQ, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, max_blocks_per_req, sm_scale);")
+            lines.append("            // L3 Attention: Decode Split-K + Matrix-Core FlashAttention-2 Causal Prefill (Audit #1)")
+            lines.append("            if (cur_num_dec_toks > 0) {")
+            lines.append("                hipLaunchKernelGGL(timely_paged_gqa_attention_bf16,")
+            lines.append("                    dim3(cur_num_dec_toks, CFG_HQ), dim3(BLOCK_THREADS), 0, s_compute,")
+            lines.append("                    act_q, k_layer, v_layer, d_block_tables, d_req_idx, d_positions,")
+            lines.append("                    act_attn_out, cur_num_dec_toks, CFG_HQ, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, max_blocks_per_req, sm_scale);")
+            lines.append("            }")
+            lines.append("            for (int ps = 0; ps < cur_num_prefill_segs; ++ps) {")
+            lines.append("                const auto& seg = cur_prefill_segs[ps];")
+            lines.append("                timely_run_flash_prefill_gqa_bf16(")
+            lines.append("                    s_compute, blas, flash_sc, act_q, k_layer, v_layer,")
+            lines.append("                    d_block_tables + (size_t)seg.req_id * max_blocks_per_req,")
+            lines.append("                    act_attn_out, seg.tok_off, seg.num_toks, seg.q_pos_start,")
+            lines.append("                    CFG_HQ, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, sm_scale);")
+            lines.append("            }")
 
         elif name == "o_proj":
             lines.append("            // L3 GEMM (O-proj): [M, D] = act_attn_out * o_proj^T")
@@ -651,10 +661,24 @@ struct TimelyEngineHandle {{
     double* req_ttft_ms = nullptr;
     int32_t* req_prefill_slot = nullptr;
 
-    // Stop-token / stop-sequence config (for Fig. 13d host-bound stop-string evaluation)
+    // Stop-token / stop-sequence / true UTF-8 substring stop-string config (Audit #2, Fig. 13d)
     int32_t eos_token_id = -1;
     int32_t stop_seq[CFG_STOP_WIN] = {{0}};
     int32_t stop_seq_len = 0;
+    uint8_t* vocab_bytes = nullptr;
+    int32_t* vocab_offsets = nullptr;
+    int32_t vocab_size_tbl = 0;
+    uint8_t stop_utf8[64] = {{0}};
+    int32_t stop_utf8_len = 0;
+    uint8_t* req_utf8_win = nullptr;     // [max_reqs * 64] sliding UTF-8 window (ZERO heap allocs!)
+    int32_t* req_utf8_len = nullptr;
+
+    // Matrix-Core FlashAttention-2 scratch & pre-allocated per-step prefill segment table (Audit #1)
+    FlashPrefillScratch flash_sc;
+    struct PrefillSeg {{ int32_t req_id, tok_off, num_toks, q_pos_start; }};
+    PrefillSeg cur_prefill_segs[256];
+    int32_t cur_num_prefill_segs = 0;
+    int32_t cur_num_dec_toks = 0;
 
     // Pinned host + device block tables
     int32_t* h_block_tables = nullptr;
@@ -684,12 +708,14 @@ struct TimelyEngineHandle {{
     int32_t* batch_out_reqs = nullptr;
     int32_t* batch_out_toks = nullptr;
 
-    // HIP Graph cache keyed by (slot << 16) | decode_batch_size
+    // Fixed-capacity HIP Graph cache [slot][decode_batch_size] (ZERO std::unordered_map!)
+    static constexpr int MAX_GRAPH_B = 512;
     struct GraphEntry {{
         hipGraph_t graph = nullptr;
         hipGraphExec_t exec = nullptr;
+        bool valid = false;
     }};
-    std::unordered_map<int, GraphEntry> decode_graphs;
+    GraphEntry decode_graphs[2][MAX_GRAPH_B + 1];
 
     void release_req_blocks_immediate(int r) {{
         for (int bi = 0; bi < req_num_blocks[r]; ++bi) {{
@@ -782,6 +808,34 @@ struct TimelyEngineHandle {{
 
     bool check_stop_hit(int r, int32_t tok) {{
         if (eos_token_id >= 0 && tok == eos_token_id) return true;
+        // True zero-alloc UTF-8 substring matching (handles BPE single-token "\\n\\n" ID=271 & merges!)
+        if (stop_utf8_len > 0 && vocab_bytes && tok >= 0 && tok < vocab_size_tbl) {{
+            int32_t b0 = vocab_offsets[tok];
+            int32_t blen = vocab_offsets[tok + 1] - b0;
+            if (blen > 0) {{
+                uint8_t* w = req_utf8_win + (size_t)r * 64;
+                int cur = req_utf8_len[r];
+                if (blen >= 64) {{
+                    std::memcpy(w, vocab_bytes + b0 + (blen - 64), 64);
+                    cur = 64;
+                }} else {{
+                    if (cur + blen > 64) {{
+                        int drop = cur + blen - 64;
+                        std::memmove(w, w + drop, (size_t)(cur - drop));
+                        cur -= drop;
+                    }}
+                    std::memcpy(w + cur, vocab_bytes + b0, (size_t)blen);
+                    cur += blen;
+                }}
+                req_utf8_len[r] = cur;
+                if (cur >= stop_utf8_len) {{
+                    for (int i = 0; i <= cur - stop_utf8_len; ++i) {{
+                        if (std::memcmp(w + i, stop_utf8, (size_t)stop_utf8_len) == 0) return true;
+                    }}
+                }}
+            }}
+            return false;
+        }}
         if (stop_seq_len <= 0) return false;
         int32_t* win = req_last_gen_win + (size_t)r * CFG_STOP_WIN;
         int len = req_last_gen_len[r];
@@ -988,7 +1042,8 @@ struct TimelyEngineHandle {{
         std::memset(h_block_tables, 0, block_tables_bytes);
         TIMELY_HIP_CHECK(hipMalloc(&d_block_tables, block_tables_bytes));
 
-        working_mem_bytes = scratch_bytes + blas_lt.workspace_bytes +
+        flash_sc.init(CFG_HQ, CFG_HK, CFG_DH);
+        working_mem_bytes = scratch_bytes + flash_sc.total_bytes + blas_lt.workspace_bytes +
                             (uint64_t)ring_slots * (mb + max_reqs * 8) + block_tables_bytes;
 
         size_t free_after_work = 0, tot_mem2 = 0;
@@ -1147,6 +1202,8 @@ TimelyEngineHandle* timely_engine_create(
     eng->req_admit_order  = (int64_t*)std::calloc(mr, sizeof(int64_t));
     eng->req_last_gen_win = (int32_t*)std::calloc(mr * CFG_STOP_WIN, sizeof(int32_t));
     eng->req_last_gen_len = (int32_t*)std::calloc(mr, sizeof(int32_t));
+    eng->req_utf8_win     = (uint8_t*)std::calloc(mr * 64, sizeof(uint8_t));
+    eng->req_utf8_len     = (int32_t*)std::calloc(mr, sizeof(int32_t));
     eng->req_submit_us    = (double*)std::calloc(mr, sizeof(double));
     eng->req_ttft_ms      = (double*)std::calloc(mr, sizeof(double));
     eng->req_prefill_slot = (int32_t*)std::calloc(mr, sizeof(int32_t));
@@ -1165,10 +1222,21 @@ void timely_engine_destroy(TimelyEngineHandle* eng) {{
     TIMELY_HIP_CHECK(hipSetDevice(eng->device_id));
     TIMELY_HIP_CHECK(hipStreamSynchronize(eng->s_compute));
     TIMELY_HIP_CHECK(hipStreamSynchronize(eng->s_h2d));
-    for (auto& kv : eng->decode_graphs) {{
-        if (kv.second.exec) hipGraphExecDestroy(kv.second.exec);
-        if (kv.second.graph) hipGraphDestroy(kv.second.graph);
+    for (int s = 0; s < 2; ++s) {{
+        for (int b = 0; b <= TimelyEngineHandle::MAX_GRAPH_B; ++b) {{
+            auto& ge = eng->decode_graphs[s][b];
+            if (ge.valid) {{
+                if (ge.exec) hipGraphExecDestroy(ge.exec);
+                if (ge.graph) hipGraphDestroy(ge.graph);
+                ge.valid = false;
+            }}
+        }}
     }}
+    eng->flash_sc.destroy();
+    std::free(eng->vocab_bytes);
+    std::free(eng->vocab_offsets);
+    std::free(eng->req_utf8_win);
+    std::free(eng->req_utf8_len);
     hipFree(eng->w_embed);
     hipFree(eng->w_final_norm);
     if (!CFG_TIED_EMBED && eng->w_lm_head != eng->w_embed) hipFree(eng->w_lm_head);
@@ -1266,9 +1334,41 @@ void timely_engine_set_stop_seq(
 ) {{
     if (!eng) return;
     eng->eos_token_id = eos_token_id;
+    eng->stop_utf8_len = 0;
     int n = std::min(std::max(0, (int)stop_seq_len), CFG_STOP_WIN);
     eng->stop_seq_len = n;
     for (int i = 0; i < n; ++i) eng->stop_seq[i] = stop_seq_ids[i];
+}}
+
+void timely_engine_set_stop_utf8(
+    TimelyEngineHandle* eng,
+    int32_t eos_token_id,
+    int32_t vocab_size,
+    const uint8_t* vocab_bytes,
+    const int32_t* vocab_offsets,
+    const uint8_t* stop_utf8,
+    int32_t stop_utf8_len
+) {{
+    if (!eng) return;
+    eng->eos_token_id = eos_token_id;
+    eng->stop_seq_len = 0;
+    if (stop_utf8_len <= 0 || !stop_utf8 || vocab_size <= 0 || !vocab_bytes || !vocab_offsets) {{
+        eng->stop_utf8_len = 0;
+        return;
+    }}
+    int n = std::min((int)stop_utf8_len, 63);
+    std::memcpy(eng->stop_utf8, stop_utf8, (size_t)n);
+    eng->stop_utf8_len = n;
+    if (eng->vocab_size_tbl != vocab_size || !eng->vocab_bytes) {{
+        std::free(eng->vocab_bytes);
+        std::free(eng->vocab_offsets);
+        int32_t total_b = vocab_offsets[vocab_size];
+        eng->vocab_bytes = (uint8_t*)std::malloc((size_t)std::max(1, total_b));
+        eng->vocab_offsets = (int32_t*)std::malloc((size_t)(vocab_size + 1) * sizeof(int32_t));
+        std::memcpy(eng->vocab_bytes, vocab_bytes, (size_t)total_b);
+        std::memcpy(eng->vocab_offsets, vocab_offsets, (size_t)(vocab_size + 1) * sizeof(int32_t));
+        eng->vocab_size_tbl = vocab_size;
+    }}
 }}
 
 uint64_t timely_engine_get_step_alloc_count(TimelyEngineHandle* eng) {{
@@ -1298,6 +1398,7 @@ int32_t timely_engine_submit(
             eng->req_num_blocks[r] = 0;
             eng->req_admit_order[r] = ++eng->admit_counter;
             eng->req_last_gen_len[r] = 0;
+            eng->req_utf8_len[r] = 0;
             eng->req_submit_us[r] = now_us();
             eng->req_ttft_ms[r] = 0.0;
             eng->req_prefill_slot[r] = -1;
@@ -1429,6 +1530,10 @@ int32_t timely_engine_step(
         ++active_reqs;
     }}
 
+    // Record decode token count & clear prefill segment table for Matrix-Core FlashAttention-2
+    eng->cur_num_dec_toks = num_tokens;
+    eng->cur_num_prefill_segs = 0;
+
     // Fill remaining chunk budget with tile-aligned chunked prefill tokens
     for (int r = 0; r < eng->max_reqs && num_tokens < eng->chunk_size; ++r) {{
         if (eng->req_status[r] != REQ_PREFILL) continue;
@@ -1438,6 +1543,7 @@ int32_t timely_engine_step(
         int rem = plen - ppos;
         int take = std::min(rem, eng->chunk_size - num_tokens);
         if (take <= 0) continue;
+        int seg_tok_off = num_tokens;
         int32_t* pbuf = eng->req_prompt_buf + (size_t)r * eng->max_seq_len;
         int taken = 0;
         for (int i = 0; i < take; ++i) {{
@@ -1462,6 +1568,9 @@ int32_t timely_engine_step(
         if (taken > 0) {{
             ++active_reqs;
             eng->req_in_cur_step[r] = 1;
+            if (eng->cur_num_prefill_segs < 256) {{
+                eng->cur_prefill_segs[eng->cur_num_prefill_segs++] = {{r, seg_tok_off, taken, ppos}};
+            }}
         }}
         eng->req_prompt_pos[r] += taken;
         eng->req_seq_len[r] += taken;
@@ -1541,30 +1650,32 @@ int32_t timely_engine_step(
     // 3. Record exact kernel-launch start event on s_compute (AFTER H2D wait -> pure kernel-to-kernel bubble!)
     TIMELY_HIP_CHECK(hipEventRecord(eng->ev_step_start[slot], eng->s_compute));
 
-    bool can_graph = (eng->use_hip_graph != 0) && all_decode && (num_tokens == num_samples) && (eng->step_counter > 2);
+    bool can_graph = (eng->use_hip_graph != 0) && all_decode && (num_tokens == num_samples) &&
+                     (num_tokens <= TimelyEngineHandle::MAX_GRAPH_B) && (eng->step_counter > 2);
     if (can_graph) {{
-        int gkey = (slot << 16) | num_tokens;
-        auto it = eng->decode_graphs.find(gkey);
-        if (it == eng->decode_graphs.end()) {{
+        auto& ge = eng->decode_graphs[slot][num_tokens];
+        if (!ge.valid) {{
+            // One-time HIP Graph capture + FlatPlanCache tune (NOT steady-state)
             bool saved_chk = g_in_steady_step;
-            g_in_steady_step = false; // one-time graph capture / HipBlasLt plan caching is NOT steady-state!
+            g_in_steady_step = false;
+            eng->blas_lt.freeze_new_plans = false;
             eng->run_forward_kernels(slot, prev_slot, num_tokens, num_samples);
             TIMELY_HIP_CHECK(hipStreamSynchronize(eng->s_compute));
-            TimelyEngineHandle::GraphEntry ge;
             TIMELY_HIP_CHECK(hipStreamBeginCapture(eng->s_compute, hipStreamCaptureModeThreadLocal));
             eng->run_forward_kernels(slot, prev_slot, num_tokens, num_samples);
             TIMELY_HIP_CHECK(hipStreamEndCapture(eng->s_compute, &ge.graph));
             TIMELY_HIP_CHECK(hipGraphInstantiate(&ge.exec, ge.graph, nullptr, nullptr, 0));
-            eng->decode_graphs[gkey] = ge;
+            ge.valid = true;
             g_in_steady_step = saved_chk;
         }} else {{
-            TIMELY_HIP_CHECK(hipGraphLaunch(it->second.exec, eng->s_compute));
+            TIMELY_HIP_CHECK(hipGraphLaunch(ge.exec, eng->s_compute));
         }}
     }} else {{
-        bool saved_chk = g_in_steady_step;
-        g_in_steady_step = false; // allow one-time HipBlasLtCache heuristic lookup on unseen prefill M
+        // Audit #6: NEVER mask g_in_steady_step on non-graph / prefill / online mixed steps!
+        // When check_alloc is active, freeze_new_plans=true enforces zero-alloc FlatPlanCache / hipBLAS.
+        eng->blas_lt.freeze_new_plans = check_alloc;
         eng->run_forward_kernels(slot, prev_slot, num_tokens, num_samples);
-        g_in_steady_step = saved_chk;
+        eng->blas_lt.freeze_new_plans = false;
     }}
 
     TIMELY_HIP_CHECK(hipEventRecord(eng->ev_step_end[slot], eng->s_compute));
@@ -1729,21 +1840,42 @@ int32_t timely_gpu_exec_step(
     }}
 
     TIMELY_HIP_CHECK(hipEventRecord(eng->ev_step_start[slot], eng->s_compute));
-    bool can_graph = (eng->use_hip_graph != 0) && (all_decode != 0) && (num_tokens == num_samples) && (eng->step_counter > 2);
+    eng->cur_num_dec_toks = num_tokens;
+    eng->cur_num_prefill_segs = 0;
+    if (!all_decode && num_tokens >= 8) {{
+        // Detect contiguous prefill runs for FlashAttention-2 in Rust/Python native hosts too
+        int dec_end = 0;
+        while (dec_end < num_tokens) {{
+            int r = token_req_idx[dec_end];
+            int j = dec_end + 1;
+            while (j < num_tokens && token_req_idx[j] == r && positions[j] == positions[j - 1] + 1) ++j;
+            if (j - dec_end >= 4) break;
+            dec_end = j;
+        }}
+        eng->cur_num_dec_toks = dec_end;
+        int p = dec_end;
+        while (p < num_tokens && eng->cur_num_prefill_segs < 256) {{
+            int r = token_req_idx[p];
+            int j = p + 1;
+            while (j < num_tokens && token_req_idx[j] == r && positions[j] == positions[j - 1] + 1) ++j;
+            eng->cur_prefill_segs[eng->cur_num_prefill_segs++] = {{r, p, j - p, positions[p]}};
+            p = j;
+        }}
+    }}
+    bool can_graph = (eng->use_hip_graph != 0) && (all_decode != 0) && (num_tokens == num_samples) &&
+                     (num_tokens <= TimelyEngineHandle::MAX_GRAPH_B) && (eng->step_counter > 2);
     if (can_graph) {{
-        int gkey = (slot << 16) | num_tokens;
-        auto it = eng->decode_graphs.find(gkey);
-        if (it == eng->decode_graphs.end()) {{
+        auto& ge = eng->decode_graphs[slot][num_tokens];
+        if (!ge.valid) {{
             eng->run_forward_kernels(slot, prev_slot, num_tokens, num_samples);
             TIMELY_HIP_CHECK(hipStreamSynchronize(eng->s_compute));
-            TimelyEngineHandle::GraphEntry ge;
             TIMELY_HIP_CHECK(hipStreamBeginCapture(eng->s_compute, hipStreamCaptureModeThreadLocal));
             eng->run_forward_kernels(slot, prev_slot, num_tokens, num_samples);
             TIMELY_HIP_CHECK(hipStreamEndCapture(eng->s_compute, &ge.graph));
             TIMELY_HIP_CHECK(hipGraphInstantiate(&ge.exec, ge.graph, nullptr, nullptr, 0));
-            eng->decode_graphs[gkey] = ge;
+            ge.valid = true;
         }} else {{
-            TIMELY_HIP_CHECK(hipGraphLaunch(it->second.exec, eng->s_compute));
+            TIMELY_HIP_CHECK(hipGraphLaunch(ge.exec, eng->s_compute));
         }}
     }} else {{
         eng->run_forward_kernels(slot, prev_slot, num_tokens, num_samples);

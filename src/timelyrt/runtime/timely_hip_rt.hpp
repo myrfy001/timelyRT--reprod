@@ -1,4 +1,5 @@
 #pragma once
+#define TIMELY_HIP_RT_HPP 1
 /* Thin native HIP / hipBLAS / Safetensors support header for TimelyRT generated engines.
  * Keeps all model-specific scheduling, state formats, fusion, and streams in compiler-emitted code.
  */
@@ -311,15 +312,15 @@ public:
 };
 
 /* Auto-Tuned Cached hipBLASLt / hipBLAS BF16 Matmul Engine (32 MiB bounded workspace).
- * On Hygon DTK 26.04 (gfx928), hipBLASLt heuristic[0] can be 2-3x slower than heuristic[3..7]
- * or hipBLAS depending on (M, N, K). On first sight of each (M, N, K) outside graph capture,
- * we benchmark hipBLAS + top-16 hipBLASLt heuristics once (~10ms one-time) and cache the winner.
+ * Uses a pre-allocated fixed-capacity open-addressing FlatPlanCache (Audit #6: ZERO dynamic
+ * std::unordered_map heap allocations during steady-state inference!).
  */
 class HipBlasLtCache {
 public:
     hipblasLtHandle_t handle = nullptr;
     void* workspace = nullptr;
     size_t workspace_bytes = 32ULL * 1024 * 1024;
+    bool freeze_new_plans = false; // When true (steady-state), unseen shapes use direct hipBLAS (0 allocs)
 
     struct CachedPlan {
         hipblasLtMatmulDesc_t desc = nullptr;
@@ -329,23 +330,54 @@ public:
         hipblasLtMatmulAlgo_t algo{};
         bool use_lt = false;
     };
-    std::unordered_map<uint64_t, CachedPlan> plans;
+
+    static constexpr uint32_t PLAN_CAP = 4096; // power of 2
+    uint64_t plan_keys[PLAN_CAP] = {0};
+    uint8_t plan_used[PLAN_CAP] = {0};
+    CachedPlan plan_vals[PLAN_CAP];
 
     void init() {
         TIMELY_HIPBLAS_CHECK(hipblasLtCreate(&handle));
         TIMELY_HIP_CHECK(hipMalloc(&workspace, workspace_bytes));
+        std::memset(plan_used, 0, sizeof(plan_used));
     }
 
     void destroy() {
-        for (auto& kv : plans) {
-            if (kv.second.desc) hipblasLtMatmulDescDestroy(kv.second.desc);
-            if (kv.second.layA) hipblasLtMatrixLayoutDestroy(kv.second.layA);
-            if (kv.second.layB) hipblasLtMatrixLayoutDestroy(kv.second.layB);
-            if (kv.second.layC) hipblasLtMatrixLayoutDestroy(kv.second.layC);
+        for (uint32_t i = 0; i < PLAN_CAP; ++i) {
+            if (!plan_used[i]) continue;
+            auto& pl = plan_vals[i];
+            if (pl.desc) hipblasLtMatmulDescDestroy(pl.desc);
+            if (pl.layA) hipblasLtMatrixLayoutDestroy(pl.layA);
+            if (pl.layB) hipblasLtMatrixLayoutDestroy(pl.layB);
+            if (pl.layC) hipblasLtMatrixLayoutDestroy(pl.layC);
+            plan_used[i] = 0;
         }
-        plans.clear();
         if (workspace) { hipFree(workspace); workspace = nullptr; }
         if (handle) { hipblasLtDestroy(handle); handle = nullptr; }
+    }
+
+    inline int32_t find_slot(uint64_t key) const {
+        uint32_t h = (uint32_t)((key ^ (key >> 33)) * 0xff51afd7ed558ccdULL) & (PLAN_CAP - 1);
+        for (uint32_t probe = 0; probe < PLAN_CAP; ++probe) {
+            uint32_t idx = (h + probe) & (PLAN_CAP - 1);
+            if (!plan_used[idx]) return -1;
+            if (plan_keys[idx] == key) return (int32_t)idx;
+        }
+        return -1;
+    }
+
+    inline int32_t insert_slot(uint64_t key, const CachedPlan& pl) {
+        uint32_t h = (uint32_t)((key ^ (key >> 33)) * 0xff51afd7ed558ccdULL) & (PLAN_CAP - 1);
+        for (uint32_t probe = 0; probe < PLAN_CAP; ++probe) {
+            uint32_t idx = (h + probe) & (PLAN_CAP - 1);
+            if (!plan_used[idx] || plan_keys[idx] == key) {
+                plan_keys[idx] = key;
+                plan_used[idx] = 1;
+                plan_vals[idx] = pl;
+                return (int32_t)idx;
+            }
+        }
+        return -1;
     }
 
     void gemm_bf16_nt(
@@ -358,98 +390,96 @@ public:
     ) {
         uint64_t key = ((uint64_t)(uint32_t)M << 40) ^ ((uint64_t)(uint32_t)N << 20) ^ (uint64_t)(uint32_t)K;
         const float alpha = 1.0f, beta = 0.0f;
-        auto it = plans.find(key);
-        if (it == plans.end()) {
+        int32_t slot = find_slot(key);
+        if (slot < 0) {
             hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
             hipStreamIsCapturing(stream, &cap_st);
-            CachedPlan pl;
-            if (cap_st == hipStreamCaptureStatusNone) {
-                hipblasLtMatmulDescCreate(&pl.desc, HIPBLAS_COMPUTE_32F, HIP_R_32F);
-                hipblasOperation_t opT = HIPBLAS_OP_T, opN = HIPBLAS_OP_N;
-                hipblasLtMatmulDescSetAttribute(pl.desc, HIPBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
-                hipblasLtMatmulDescSetAttribute(pl.desc, HIPBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
-                hipblasLtMatrixLayoutCreate(&pl.layA, HIP_R_16BF, K, N, K);
-                hipblasLtMatrixLayoutCreate(&pl.layB, HIP_R_16BF, K, M, K);
-                hipblasLtMatrixLayoutCreate(&pl.layC, HIP_R_16BF, N, M, N);
-
-                hipblasLtMatmulPreference_t pref;
-                hipblasLtMatmulPreferenceCreate(&pref);
-                hipblasLtMatmulPreferenceSetAttribute(pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
-                                                      &workspace_bytes, sizeof(workspace_bytes));
-                hipblasLtMatmulHeuristicResult_t heur[16];
-                int ret_cnt = 0;
-                hipblasStatus_t st = hipblasLtMatmulAlgoGetHeuristic(
-                    handle, pl.desc, pl.layA, pl.layB, pl.layC, pl.layC, pref, 16, heur, &ret_cnt);
-                hipblasLtMatmulPreferenceDestroy(pref);
-
-                hipEvent_t ev0, ev1;
-                hipEventCreate(&ev0);
-                hipEventCreate(&ev1);
-
-                // Benchmark hipBLAS baseline (1 warmup + 2 timed)
-                hipblasGemmEx(fallback_blas, HIPBLAS_OP_T, HIPBLAS_OP_N, N, M, K,
-                              &alpha, B, HIPBLAS_R_16B, K, A, HIPBLAS_R_16B, K,
-                              &beta, C, HIPBLAS_R_16B, N, HIPBLAS_R_32F, HIPBLAS_GEMM_DEFAULT);
-                hipEventRecord(ev0, stream);
-                for (int r = 0; r < 2; ++r) {
-                    hipblasGemmEx(fallback_blas, HIPBLAS_OP_T, HIPBLAS_OP_N, N, M, K,
-                                  &alpha, B, HIPBLAS_R_16B, K, A, HIPBLAS_R_16B, K,
-                                  &beta, C, HIPBLAS_R_16B, N, HIPBLAS_R_32F, HIPBLAS_GEMM_DEFAULT);
-                }
-                hipEventRecord(ev1, stream);
-                hipEventSynchronize(ev1);
-                float best_ms = 1e9f;
-                hipEventElapsedTime(&best_ms, ev0, ev1);
-
-                // Benchmark up to 16 hipBLASLt heuristics and select strictly fastest
-                if (st == HIPBLAS_STATUS_SUCCESS && ret_cnt > 0) {
-                    for (int k = 0; k < ret_cnt; ++k) {
-                        if (hipblasLtMatmul(handle, pl.desc, &alpha, B, pl.layA, A, pl.layB,
-                                            &beta, C, pl.layC, C, pl.layC,
-                                            &heur[k].algo, workspace, workspace_bytes, stream) != HIPBLAS_STATUS_SUCCESS) {
-                            continue;
-                        }
-                        hipEventRecord(ev0, stream);
-                        for (int r = 0; r < 2; ++r) {
-                            hipblasLtMatmul(handle, pl.desc, &alpha, B, pl.layA, A, pl.layB,
-                                            &beta, C, pl.layC, C, pl.layC,
-                                            &heur[k].algo, workspace, workspace_bytes, stream);
-                        }
-                        hipEventRecord(ev1, stream);
-                        hipEventSynchronize(ev1);
-                        float ms = 1e9f;
-                        hipEventElapsedTime(&ms, ev0, ev1);
-                        if (ms < best_ms) {
-                            best_ms = ms;
-                            pl.algo = heur[k].algo;
-                            pl.use_lt = true;
-                        }
-                    }
-                }
-                hipEventDestroy(ev0);
-                hipEventDestroy(ev1);
-                if (!pl.use_lt) {
-                    hipblasLtMatmulDescDestroy(pl.desc); pl.desc = nullptr;
-                    hipblasLtMatrixLayoutDestroy(pl.layA); pl.layA = nullptr;
-                    hipblasLtMatrixLayoutDestroy(pl.layB); pl.layB = nullptr;
-                    hipblasLtMatrixLayoutDestroy(pl.layC); pl.layC = nullptr;
-                }
-                it = plans.emplace(key, pl).first;
-            } else {
-                // Fallback if unexpectedly uncached inside graph capture
+            if (cap_st != hipStreamCaptureStatusNone || freeze_new_plans) {
+                // Zero-allocation direct hipBLAS path (safe in graph capture & steady-state mixed steps)
                 TIMELY_HIPBLAS_CHECK(hipblasGemmEx(
                     fallback_blas, HIPBLAS_OP_T, HIPBLAS_OP_N, N, M, K,
                     &alpha, B, HIPBLAS_R_16B, K, A, HIPBLAS_R_16B, K,
                     &beta, C, HIPBLAS_R_16B, N, HIPBLAS_R_32F, HIPBLAS_GEMM_DEFAULT));
                 return;
             }
+            CachedPlan pl;
+            hipblasLtMatmulDescCreate(&pl.desc, HIPBLAS_COMPUTE_32F, HIP_R_32F);
+            hipblasOperation_t opT = HIPBLAS_OP_T, opN = HIPBLAS_OP_N;
+            hipblasLtMatmulDescSetAttribute(pl.desc, HIPBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
+            hipblasLtMatmulDescSetAttribute(pl.desc, HIPBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
+            hipblasLtMatrixLayoutCreate(&pl.layA, HIP_R_16BF, K, N, K);
+            hipblasLtMatrixLayoutCreate(&pl.layB, HIP_R_16BF, K, M, K);
+            hipblasLtMatrixLayoutCreate(&pl.layC, HIP_R_16BF, N, M, N);
+
+            hipblasLtMatmulPreference_t pref;
+            hipblasLtMatmulPreferenceCreate(&pref);
+            hipblasLtMatmulPreferenceSetAttribute(pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                                  &workspace_bytes, sizeof(workspace_bytes));
+            hipblasLtMatmulHeuristicResult_t heur[16];
+            int ret_cnt = 0;
+            hipblasStatus_t st = hipblasLtMatmulAlgoGetHeuristic(
+                handle, pl.desc, pl.layA, pl.layB, pl.layC, pl.layC, pref, 16, heur, &ret_cnt);
+            hipblasLtMatmulPreferenceDestroy(pref);
+
+            hipEvent_t ev0, ev1;
+            hipEventCreate(&ev0);
+            hipEventCreate(&ev1);
+
+            hipblasGemmEx(fallback_blas, HIPBLAS_OP_T, HIPBLAS_OP_N, N, M, K,
+                          &alpha, B, HIPBLAS_R_16B, K, A, HIPBLAS_R_16B, K,
+                          &beta, C, HIPBLAS_R_16B, N, HIPBLAS_R_32F, HIPBLAS_GEMM_DEFAULT);
+            hipEventRecord(ev0, stream);
+            for (int r = 0; r < 2; ++r) {
+                hipblasGemmEx(fallback_blas, HIPBLAS_OP_T, HIPBLAS_OP_N, N, M, K,
+                              &alpha, B, HIPBLAS_R_16B, K, A, HIPBLAS_R_16B, K,
+                              &beta, C, HIPBLAS_R_16B, N, HIPBLAS_R_32F, HIPBLAS_GEMM_DEFAULT);
+            }
+            hipEventRecord(ev1, stream);
+            hipEventSynchronize(ev1);
+            float best_ms = 1e9f;
+            hipEventElapsedTime(&best_ms, ev0, ev1);
+
+            if (st == HIPBLAS_STATUS_SUCCESS && ret_cnt > 0) {
+                for (int k = 0; k < ret_cnt; ++k) {
+                    if (hipblasLtMatmul(handle, pl.desc, &alpha, B, pl.layA, A, pl.layB,
+                                        &beta, C, pl.layC, C, pl.layC,
+                                        &heur[k].algo, workspace, workspace_bytes, stream) != HIPBLAS_STATUS_SUCCESS) {
+                        continue;
+                    }
+                    hipEventRecord(ev0, stream);
+                    for (int r = 0; r < 2; ++r) {
+                        hipblasLtMatmul(handle, pl.desc, &alpha, B, pl.layA, A, pl.layB,
+                                        &beta, C, pl.layC, C, pl.layC,
+                                        &heur[k].algo, workspace, workspace_bytes, stream);
+                    }
+                    hipEventRecord(ev1, stream);
+                    hipEventSynchronize(ev1);
+                    float ms = 1e9f;
+                    hipEventElapsedTime(&ms, ev0, ev1);
+                    if (ms < best_ms) {
+                        best_ms = ms;
+                        pl.algo = heur[k].algo;
+                        pl.use_lt = true;
+                    }
+                }
+            }
+            hipEventDestroy(ev0);
+            hipEventDestroy(ev1);
+            if (!pl.use_lt) {
+                hipblasLtMatmulDescDestroy(pl.desc); pl.desc = nullptr;
+                hipblasLtMatrixLayoutDestroy(pl.layA); pl.layA = nullptr;
+                hipblasLtMatrixLayoutDestroy(pl.layB); pl.layB = nullptr;
+                hipblasLtMatrixLayoutDestroy(pl.layC); pl.layC = nullptr;
+            }
+            slot = insert_slot(key, pl);
         }
-        if (it->second.use_lt) {
+        if (slot >= 0 && plan_vals[slot].use_lt) {
+            const auto& pl = plan_vals[slot];
             TIMELY_HIPBLAS_CHECK(hipblasLtMatmul(
-                handle, it->second.desc, &alpha,
-                B, it->second.layA, A, it->second.layB,
-                &beta, C, it->second.layC, C, it->second.layC,
-                &it->second.algo, workspace, workspace_bytes, stream
+                handle, pl.desc, &alpha,
+                B, pl.layA, A, pl.layB,
+                &beta, C, pl.layC, C, pl.layC,
+                &pl.algo, workspace, workspace_bytes, stream
             ));
         } else {
             TIMELY_HIPBLAS_CHECK(hipblasGemmEx(
@@ -458,6 +488,46 @@ public:
                 &beta, C, HIPBLAS_R_16B, N, HIPBLAS_R_32F, HIPBLAS_GEMM_DEFAULT
             ));
         }
+    }
+};
+
+/* Pre-allocated fixed-size scratch pool for Matrix-Core FlashAttention-2 Causal Prefill (Audit #1).
+ * Uses O(B_q * B_k) bounded memory (~19 MiB for Hq=32, B_q=256, B_k=256, Dh=128) — zero O(S^2) HBM! */
+struct FlashPrefillScratch {
+    static constexpr int BQ = 256;
+    static constexpr int BK = 256;
+    hip_bfloat16* q_t = nullptr;     // [Hq * BQ * Dh]
+    hip_bfloat16* k_t = nullptr;     // [Hk * BK * Dh]
+    hip_bfloat16* v_t = nullptr;     // [Hk * BK * Dh]
+    float* scores = nullptr;         // [Hq * BQ * BK]
+    hip_bfloat16* probs = nullptr;   // [Hq * BQ * BK]
+    float* o_acc = nullptr;          // [Hq * BQ * Dh]
+    float* m_row = nullptr;          // [Hq * BQ]
+    float* l_row = nullptr;          // [Hq * BQ]
+    size_t total_bytes = 0;
+
+    void init(int Hq, int Hk, int Dh) {
+        size_t b_q = (size_t)Hq * BQ * Dh * sizeof(hip_bfloat16);
+        size_t b_kv = (size_t)Hk * BK * Dh * sizeof(hip_bfloat16);
+        size_t b_s = (size_t)Hq * BQ * BK * sizeof(float);
+        size_t b_p = (size_t)Hq * BQ * BK * sizeof(hip_bfloat16);
+        size_t b_o = (size_t)Hq * BQ * Dh * sizeof(float);
+        size_t b_ml = (size_t)Hq * BQ * sizeof(float);
+        TIMELY_HIP_CHECK(hipMalloc(&q_t, b_q));
+        TIMELY_HIP_CHECK(hipMalloc(&k_t, b_kv));
+        TIMELY_HIP_CHECK(hipMalloc(&v_t, b_kv));
+        TIMELY_HIP_CHECK(hipMalloc(&scores, b_s));
+        TIMELY_HIP_CHECK(hipMalloc(&probs, b_p));
+        TIMELY_HIP_CHECK(hipMalloc(&o_acc, b_o));
+        TIMELY_HIP_CHECK(hipMalloc(&m_row, b_ml));
+        TIMELY_HIP_CHECK(hipMalloc(&l_row, b_ml));
+        total_bytes = b_q + 2 * b_kv + b_s + b_p + b_o + 2 * b_ml;
+    }
+
+    void destroy() {
+        auto f = [](auto*& p) { if (p) { hipFree(p); p = nullptr; } };
+        f(q_t); f(k_t); f(v_t); f(scores); f(probs); f(o_acc); f(m_row); f(l_row);
+        total_bytes = 0;
     }
 };
 

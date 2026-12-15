@@ -710,6 +710,50 @@ __global__ void timely_moe_unpermute_combine_bf16(
         dst[i] = vo;
     }
 }
+
+__global__ void timely_moe_pack_bucket_bf16(
+    const hip_bfloat16* __restrict__ compact_in,
+    const int32_t* __restrict__ expert_offs,
+    const int32_t* __restrict__ expert_cnts,
+    hip_bfloat16* __restrict__ bucket_in,
+    int b_cnt, int pad_m, int D
+) {
+    int bi = blockIdx.y;
+    int r = blockIdx.x;
+    if (bi >= b_cnt || r >= pad_m) return;
+    int cnt = expert_cnts[bi];
+    int n8 = D / 8;
+    bf16x8* dst = reinterpret_cast<bf16x8*>(bucket_in + ((int64_t)bi * pad_m + r) * D);
+    if (r < cnt) {
+        int off = expert_offs[bi];
+        const bf16x8* src = reinterpret_cast<const bf16x8*>(compact_in + (int64_t)(off + r) * D);
+        for (int i = threadIdx.x; i < n8; i += blockDim.x) dst[i] = src[i];
+    } else {
+        bf16x8 z;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) z.v[j] = hip_bfloat16(0.0f);
+        for (int i = threadIdx.x; i < n8; i += blockDim.x) dst[i] = z;
+    }
+}
+
+__global__ void timely_moe_unpack_bucket_bf16(
+    const hip_bfloat16* __restrict__ bucket_out,
+    const int32_t* __restrict__ expert_offs,
+    const int32_t* __restrict__ expert_cnts,
+    hip_bfloat16* __restrict__ compact_out,
+    int b_cnt, int pad_m, int D
+) {
+    int bi = blockIdx.y;
+    int r = blockIdx.x;
+    if (bi >= b_cnt || r >= pad_m) return;
+    int cnt = expert_cnts[bi];
+    if (r >= cnt) return;
+    int off = expert_offs[bi];
+    int n8 = D / 8;
+    const bf16x8* src = reinterpret_cast<const bf16x8*>(bucket_out + ((int64_t)bi * pad_m + r) * D);
+    bf16x8* dst = reinterpret_cast<bf16x8*>(compact_out + (int64_t)(off + r) * D);
+    for (int i = threadIdx.x; i < n8; i += blockDim.x) dst[i] = src[i];
+}
 ''')
 
     # --- Core Attention, Argmax, Gather, & WF64 GEMV Kernels ---
@@ -924,6 +968,186 @@ __global__ void timely_gemv_bf16_nt(
     acc = wave_reduce_sum(acc);
     if (lane == 0) C[(int64_t)m * N + n] = f32_to_bf16(acc);
 }
+
+/* Core Kernel: Matrix-Core FlashAttention-2 Helpers for Fast Causal Prefill (Audit #1)
+ * Packs Q into GQA-grouped [Hk, G*cur_bq, Dh], gathers Paged(16) K/V tiles into [Hk, Nk, Dh],
+ * runs hipBLAS BF16 Matrix-Core Q@K^T and P@V, and performs fused online softmax + causal mask. */
+__global__ void timely_flash_pack_q_bf16(
+    const hip_bfloat16* __restrict__ q_in,   // [M_q_total, Hq, Dh]
+    hip_bfloat16* __restrict__ q_t,          // [Hk, G * cur_bq, Dh]
+    int q_off, int cur_bq, int Hq, int Hk, int Dh
+) {
+    int qi = blockIdx.x, h = blockIdx.y;
+    if (qi >= cur_bq || h >= Hq) return;
+    int G = Hq / Hk;
+    int kh = h / G, g = h % G;
+    const hip_bfloat16* src = q_in + ((int64_t)(q_off + qi) * Hq + h) * Dh;
+    hip_bfloat16* dst = q_t + ((int64_t)(kh * G + g) * cur_bq + qi) * Dh;
+    for (int d = threadIdx.x; d < Dh; d += blockDim.x) dst[d] = src[d];
+}
+
+__global__ void timely_flash_gather_kv_bf16(
+    const hip_bfloat16* __restrict__ k_cache_layer,
+    const hip_bfloat16* __restrict__ v_cache_layer,
+    const int32_t* __restrict__ block_table_r,
+    hip_bfloat16* __restrict__ k_t,          // [Hk, Nk, Dh]
+    hip_bfloat16* __restrict__ v_t,          // [Hk, Nk, Dh]
+    int k_start, int Nk, int Hk, int Dh, int block_size
+) {
+    int j = blockIdx.x, kh = blockIdx.y;
+    if (j >= Nk || kh >= Hk) return;
+    int k_pos = k_start + j;
+    int blk = block_table_r[k_pos / block_size];
+    int slot = blk * block_size + (k_pos % block_size);
+    int64_t src_off = ((int64_t)slot * Hk + kh) * Dh;
+    int64_t dst_off = ((int64_t)kh * Nk + j) * Dh;
+    for (int d = threadIdx.x; d < Dh; d += blockDim.x) {
+        k_t[dst_off + d] = k_cache_layer[src_off + d];
+        v_t[dst_off + d] = v_cache_layer[src_off + d];
+    }
+}
+
+__global__ void timely_flash_online_softmax_bf16(
+    const float* __restrict__ scores,        // [Hq * cur_bq, Nk] (already scaled by sm_scale)
+    hip_bfloat16* __restrict__ probs,        // [Hq * cur_bq, Nk]
+    float* __restrict__ o_acc,               // [Hq * cur_bq, Dh]
+    float* __restrict__ m_row,               // [Hq * cur_bq]
+    float* __restrict__ l_row,               // [Hq * cur_bq]
+    int cur_bq, int q_pos_base, int k_start, int Nk, int Dh
+) {
+    __shared__ float smem[8];
+    int row_id = blockIdx.x;
+    int qi = row_id % cur_bq;
+    int q_pos = q_pos_base + qi;
+    int tid = threadIdx.x;
+    int lane = tid % WF_SIZE;
+    int wid = tid / WF_SIZE;
+    int num_waves = (blockDim.x + WF_SIZE - 1) / WF_SIZE;
+
+    hip_bfloat16* p_row = probs + (int64_t)row_id * Nk;
+    if (q_pos < k_start) {
+        for (int j = tid; j < Nk; j += blockDim.x) p_row[j] = f32_to_bf16(0.0f);
+        return;
+    }
+
+    const float* s_row = scores + (int64_t)row_id * Nk;
+    float local_max = -1e30f;
+    for (int j = tid; j < Nk; j += blockDim.x) {
+        if (k_start + j <= q_pos) {
+            float v = s_row[j];
+            if (v > local_max) local_max = v;
+        }
+    }
+    for (int off = WF_SIZE / 2; off > 0; off >>= 1) {
+        float ov = __shfl_down(local_max, off, WF_SIZE);
+        if (ov > local_max) local_max = ov;
+    }
+    if (lane == 0) smem[wid] = local_max;
+    __syncthreads();
+    if (tid == 0) {
+        float mx = smem[0];
+        for (int w = 1; w < num_waves; ++w) if (smem[w] > mx) mx = smem[w];
+        smem[0] = mx;
+    }
+    __syncthreads();
+    float tile_max = smem[0];
+    __syncthreads();
+
+    float m_old = (k_start == 0) ? -1e30f : m_row[row_id];
+    float m_new = (k_start == 0) ? tile_max : fmaxf(m_old, tile_max);
+    float alpha_scale = (k_start == 0) ? 0.0f : expf(m_old - m_new);
+
+    float local_sum = 0.0f;
+    for (int j = tid; j < Nk; j += blockDim.x) {
+        float p = 0.0f;
+        if (k_start + j <= q_pos) {
+            p = expf(s_row[j] - m_new);
+            local_sum += p;
+        }
+        p_row[j] = f32_to_bf16(p);
+    }
+    float tile_sum = block_reduce_sum(local_sum, smem);
+    if (tid == 0) {
+        m_row[row_id] = m_new;
+        l_row[row_id] = ((k_start == 0) ? 0.0f : (l_row[row_id] * alpha_scale)) + tile_sum;
+    }
+    if (k_start > 0) {
+        float* orow = o_acc + (int64_t)row_id * Dh;
+        for (int d = tid; d < Dh; d += blockDim.x) orow[d] *= alpha_scale;
+    }
+}
+
+__global__ void timely_flash_finalize_bf16(
+    const float* __restrict__ o_acc,         // [Hk, G * cur_bq, Dh]
+    const float* __restrict__ l_row,         // [Hk * G * cur_bq]
+    hip_bfloat16* __restrict__ o_out,        // [M_q_total, Hq, Dh]
+    int q_off, int cur_bq, int Hq, int Hk, int Dh
+) {
+    int qi = blockIdx.x, h = blockIdx.y;
+    if (qi >= cur_bq || h >= Hq) return;
+    int G = Hq / Hk;
+    int kh = h / G, g = h % G;
+    int row_id = (kh * G + g) * cur_bq + qi;
+    float inv_l = 1.0f / (l_row[row_id] + 1e-9f);
+    const float* src = o_acc + (int64_t)row_id * Dh;
+    hip_bfloat16* dst = o_out + ((int64_t)(q_off + qi) * Hq + h) * Dh;
+    for (int d = threadIdx.x; d < Dh; d += blockDim.x) dst[d] = f32_to_bf16(src[d] * inv_l);
+}
+
+#ifdef TIMELY_HIP_RT_HPP
+/* Host launcher for Matrix-Core FlashAttention-2 Causal Prefill (handles arbitrary context & Paged(16) KV). */
+inline void timely_run_flash_prefill_gqa_bf16(
+    hipStream_t stream,
+    hipblasHandle_t blas,
+    timelyrt::FlashPrefillScratch& sc,
+    const hip_bfloat16* q_in,
+    const hip_bfloat16* k_cache_layer,
+    const hip_bfloat16* v_cache_layer,
+    const int32_t* block_table_r,
+    hip_bfloat16* o_out,
+    int q_off, int M_q, int q_pos_start,
+    int Hq, int Hk, int Dh, int block_size, float sm_scale
+) {
+    TIMELY_HIPBLAS_CHECK(hipblasSetStream(blas, stream));
+    int G = Hq / Hk;
+    int dim_th = (Dh < 256) ? Dh : 256;
+    for (int qb = 0; qb < M_q; qb += timelyrt::FlashPrefillScratch::BQ) {
+        int cur_bq = (M_q - qb < timelyrt::FlashPrefillScratch::BQ) ? (M_q - qb) : timelyrt::FlashPrefillScratch::BQ;
+        int cur_q_pos = q_pos_start + qb;
+        int kv_end = cur_q_pos + cur_bq;
+        int Nq = G * cur_bq;
+        hipLaunchKernelGGL(timely_flash_pack_q_bf16, dim3(cur_bq, Hq), dim3(dim_th), 0, stream,
+            q_in, sc.q_t, q_off + qb, cur_bq, Hq, Hk, Dh);
+        for (int k_start = 0; k_start < kv_end; k_start += timelyrt::FlashPrefillScratch::BK) {
+            int Nk = (kv_end - k_start < timelyrt::FlashPrefillScratch::BK) ? (kv_end - k_start) : timelyrt::FlashPrefillScratch::BK;
+            hipLaunchKernelGGL(timely_flash_gather_kv_bf16, dim3(Nk, Hk), dim3(dim_th), 0, stream,
+                k_cache_layer, v_cache_layer, block_table_r, sc.k_t, sc.v_t, k_start, Nk, Hk, Dh, block_size);
+            float alpha_s = sm_scale, beta_0 = 0.0f;
+            TIMELY_HIPBLAS_CHECK(hipblasGemmStridedBatchedEx(
+                blas, HIPBLAS_OP_T, HIPBLAS_OP_N, Nk, Nq, Dh,
+                &alpha_s,
+                sc.k_t, HIPBLAS_R_16B, Dh, (long long)Nk * Dh,
+                sc.q_t, HIPBLAS_R_16B, Dh, (long long)Nq * Dh,
+                &beta_0,
+                sc.scores, HIPBLAS_R_32F, Nk, (long long)Nq * Nk,
+                Hk, HIPBLAS_R_32F, HIPBLAS_GEMM_DEFAULT));
+            hipLaunchKernelGGL(timely_flash_online_softmax_bf16, dim3(Hq * cur_bq), dim3(256), 0, stream,
+                sc.scores, sc.probs, sc.o_acc, sc.m_row, sc.l_row, cur_bq, cur_q_pos, k_start, Nk, Dh);
+            float alpha_1 = 1.0f, beta_o = (k_start == 0) ? 0.0f : 1.0f;
+            TIMELY_HIPBLAS_CHECK(hipblasGemmStridedBatchedEx(
+                blas, HIPBLAS_OP_N, HIPBLAS_OP_N, Dh, Nq, Nk,
+                &alpha_1,
+                sc.v_t, HIPBLAS_R_16B, Dh, (long long)Nk * Dh,
+                sc.probs, HIPBLAS_R_16B, Nk, (long long)Nq * Nk,
+                &beta_o,
+                sc.o_acc, HIPBLAS_R_32F, Dh, (long long)Nq * Dh,
+                Hk, HIPBLAS_R_32F, HIPBLAS_GEMM_DEFAULT));
+        }
+        hipLaunchKernelGGL(timely_flash_finalize_bf16, dim3(cur_bq, Hq), dim3(dim_th), 0, stream,
+            sc.o_acc, sc.l_row, o_out, q_off + qb, cur_bq, Hq, Hk, Dh);
+    }
+}
+#endif
 
 } // namespace timelyrt_kernels
 ''')

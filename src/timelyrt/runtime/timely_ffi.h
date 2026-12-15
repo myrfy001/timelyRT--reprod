@@ -64,6 +64,18 @@ void timely_engine_set_stop_seq(
     int32_t stop_seq_len
 );
 
+/* Configure true zero-alloc UTF-8 substring stop-string checker (Audit #2, Fig. 13d).
+ * Loads pre-decoded token_id -> UTF-8 bytes table ONCE outside steady-state stepping. */
+void timely_engine_set_stop_utf8(
+    TimelyEngineHandle* eng,
+    int32_t eos_token_id,
+    int32_t vocab_size,
+    const uint8_t* vocab_bytes,
+    const int32_t* vocab_offsets, /* length vocab_size + 1 */
+    const uint8_t* stop_utf8,
+    int32_t stop_utf8_len
+);
+
 /* Return cumulative heap allocations observed inside steady-state timely_engine_step (must be 0!) */
 uint64_t timely_engine_get_step_alloc_count(TimelyEngineHandle* eng);
 

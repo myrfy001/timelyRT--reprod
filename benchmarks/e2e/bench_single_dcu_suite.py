@@ -26,7 +26,7 @@ import sys
 import time
 from pathlib import Path
 
-os.environ["HIP_VISIBLE_DEVICES"] = os.environ.get("TIMELY_GPU", "2")
+os.environ["HIP_VISIBLE_DEVICES"] = os.environ.get("TIMELY_GPU", "0")
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
@@ -154,7 +154,7 @@ def bench_concurrency_regimes(
 ) -> dict:
     """Measure Regime A (100% Cold Unique), Regime B (Shared Prefix), and optional Regime C (Stop-String)."""
     EngineCls = load_cpp_engine(py_path, f"reg_{tag}")
-    eng = EngineCls(lib_path, model_dir, max_reqs=128, max_seq_len=2048, chunk_size=chunk_size, lead_steps=1, use_hip_graph=True)
+    eng = EngineCls(lib_path, model_dir, max_reqs=128, max_seq_len=2048, chunk_size=chunk_size, lead_steps=1, use_hip_graph=True, hbm_cap_gb=41.6)
     ms = eng.mem_stats()
     out: dict = {
         "mem_stats": {
@@ -203,11 +203,21 @@ def bench_concurrency_regimes(
         }
         print(f"[{tag} WARM-PREFIX] C={C:2d}: tput={tput:7.1f} tok/s, TTFT={r.ttft_ms:6.1f}ms, TPOT={r.tpot_ms:5.2f}ms")
 
-    # --- Regime C: Per-Step Stop-String Checking (Fig. 13d host-bound!) ---
+    # --- Regime C: True Zero-Alloc UTF-8 Substring Stop-String Checking (Audit #2, Fig. 13d) ---
     if run_stop_string:
+        from transformers import AutoTokenizer
+        tok = AutoTokenizer.from_pretrained(model_dir, trust_remote_code=True)
+        # Pre-decode exact token_id -> UTF-8 bytes table ONCE outside timed benchmark (handles BPE ID=271 "\n\n" & all merges!)
+        vsize = int(getattr(tok, "vocab_size", len(tok)))
+        vsize = max(vsize, len(tok))
+        chunks = bytearray()
+        offsets = [0] * (vsize + 1)
+        for tid in range(vsize):
+            b = tok.decode([tid], skip_special_tokens=False).encode("utf-8", errors="ignore")
+            chunks.extend(b)
+            offsets[tid + 1] = len(chunks)
         out["cold_with_stop_string"] = {}
-        # Enable EOS + 2-token stop sequence (`\n\n` = [271] or [198, 198]) checked on every generated token!
-        eng.set_stop_seq(eos_token_id=151645, stop_seq=[198, 198])
+        eng.set_stop_utf8(bytes(chunks), offsets, "\n\n", eos_token_id=int(tok.eos_token_id or 151645))
         for idx, C in enumerate((32, 64)):
             eng.clear_prefix_cache()
             prompts = make_unique_prompts(C, in_len, salt=700 + idx)
@@ -220,9 +230,11 @@ def bench_concurrency_regimes(
                 "output_tput_tok_s": round(tput, 1),
                 "cpu_prep_us": round(r.avg_cpu_prep_us, 2),
                 "gpu_bubble_us": round(r.avg_gpu_bubble_us, 2),
+                "step_heap_allocs": eng.step_alloc_count(),
             }
-            print(f"[{tag} STOP-STRING] C={C:2d}: tput={tput:7.1f} tok/s, toks={total_toks}, prep={r.avg_cpu_prep_us:4.1f}us")
-        eng.set_stop_seq(eos_token_id=-1, stop_seq=[])
+            print(f"[{tag} STOP-STRING(UTF8)] C={C:2d}: tput={tput:7.1f} tok/s, toks={total_toks}, "
+                  f"total={r.total_ms:.1f}ms, prep={r.avg_cpu_prep_us:4.1f}us, allocs={eng.step_alloc_count()}")
+        eng.set_stop_utf8(b"", [0], "", eos_token_id=-1)
 
     eng.close()
     return out
@@ -231,7 +243,7 @@ def bench_concurrency_regimes(
 def bench_online_poisson_variable_len(lib_path: str, py_path: Path, model_dir: str) -> dict:
     """Audit #9 (Fig. 8): Real online Poisson arrival with variable-length prompts & outputs."""
     EngineCls = load_cpp_engine(py_path, "online_mod")
-    eng = EngineCls(lib_path, model_dir, max_reqs=64, max_seq_len=2048, chunk_size=1024, lead_steps=1, use_hip_graph=True)
+    eng = EngineCls(lib_path, model_dir, max_reqs=64, max_seq_len=2048, chunk_size=1024, lead_steps=1, use_hip_graph=True, hbm_cap_gb=41.6)
     # Warmup graph shapes
     _ = eng.generate_batch(make_unique_prompts(8, 128, salt=800), 8)
     eng.clear_prefix_cache()

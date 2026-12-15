@@ -85,6 +85,11 @@ def _bind_ffi(lib: ctypes.CDLL) -> None:
     lib.timely_engine_set_stop_seq.argtypes = [
         ctypes.c_void_p, ctypes.c_int32, ctypes.POINTER(ctypes.c_int32), ctypes.c_int32,
     ]
+    lib.timely_engine_set_stop_utf8.argtypes = [
+        ctypes.c_void_p, ctypes.c_int32, ctypes.c_int32,
+        ctypes.POINTER(ctypes.c_uint8), ctypes.POINTER(ctypes.c_int32),
+        ctypes.POINTER(ctypes.c_uint8), ctypes.c_int32,
+    ]
     lib.timely_engine_get_step_alloc_count.restype = ctypes.c_uint64
     lib.timely_engine_get_step_alloc_count.argtypes = [ctypes.c_void_p]
     lib.timely_engine_submit.restype = ctypes.c_int32
@@ -167,6 +172,23 @@ class TimelyPythonHostEngine:
         seq = stop_seq or []
         c_seq = (ctypes.c_int32 * len(seq))(*seq) if seq else None
         self._lib.timely_engine_set_stop_seq(self._handle, eos_token_id, c_seq, len(seq))
+
+    def set_stop_utf8(
+        self,
+        vocab_bytes: bytes,
+        vocab_offsets: List[int],
+        stop_str: str,
+        eos_token_id: int = -1,
+    ) -> None:
+        stop_b = stop_str.encode("utf-8")
+        if not stop_b:
+            self._lib.timely_engine_set_stop_utf8(self._handle, eos_token_id, 0, None, None, None, 0)
+            return
+        vsize = len(vocab_offsets) - 1
+        c_vb = (ctypes.c_uint8 * len(vocab_bytes)).from_buffer_copy(vocab_bytes)
+        c_vo = (ctypes.c_int32 * len(vocab_offsets))(*vocab_offsets)
+        c_st = (ctypes.c_uint8 * len(stop_b)).from_buffer_copy(stop_b)
+        self._lib.timely_engine_set_stop_utf8(self._handle, eos_token_id, vsize, c_vb, c_vo, c_st, len(stop_b))
 
     def step_alloc_count(self) -> int:
         return int(self._lib.timely_engine_get_step_alloc_count(self._handle))

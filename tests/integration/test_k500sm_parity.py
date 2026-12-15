@@ -22,7 +22,7 @@ import sys
 import time
 from pathlib import Path
 
-os.environ["HIP_VISIBLE_DEVICES"] = os.environ.get("TIMELY_GPU", "2")
+os.environ["HIP_VISIBLE_DEVICES"] = os.environ.get("TIMELY_GPU", "0")
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
