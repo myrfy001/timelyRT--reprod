@@ -205,3 +205,24 @@ Every iteration records: Git commit goal, what was implemented/changed, exact co
 
 ### Iteration 21 — Final Hardened `--verify-docs` Gate, Full Documentation Alignment & Cluster Sync
 - Rewrote `README.md`, `docs/reproduction_report.md`, `docs/paper_audit.md`, and `docs/experiment_log.md` with exact `k500sm_calibration.json` numbers, verified file paths, transparent `static_check_ms` & `rank_ms`, and every Round 3 hardware result; verified `--verify-docs` **PASSED** and `49/49` tests **PASSED**.
+
+
+---
+
+## Round 4 First-Principles Audit Closure (Iterations 22–25)
+
+### Iteration 22 (Commit `9fea9cb`) — First-Principles MoE Cost Model & Zero-Hardcoding Programmatic Fig. 14b Oracle (`P0-1`)
+- Fixed `src/timelyrt/passes/cost_model.py` to model full-128-expert `EP=2` ragged GEMMs from first principles (`local_active_experts`, per-expert average rows `m_exp` into `_wave_efficiency`, and 4-stream parallel expert GEMM floor `(2 + 2*exp_active/4) * per_gemm_floor_ms` with zero fudge factors) — `compile_specs` now naturally selects `NB=1` (`nb_large=1`) for `qwen3_moe.py` at `M <= 1024` while preserving `nb_switch_tokens = 512, comm_cu_fraction = 0.167` (`100/20`) for Dense `TP=2`.
+- Removed EVERY hardcoded `chosen_key` literal from `benchmarks/e2e/bench_fig14b_oracle.py`; all 5 deployments now map 100% programmatically from `comp.summary["schedule_plan"]` (`test_cost_model_moe_ep2_vs_dense_tp2_schedule_plans` added → **50/50 tests PASS**).
+
+### Iteration 23 (Commit `d8a0f33`) — `timely_gpu_exec_step` `s_h2d` Overlap (`P1-3`), `TP=2` MMAC Refresh (`P1-2`) & Programmatic Fig. 14b (`P0-1`)
+- Wired double-buffered `s_h2d` + `ev_h2d_done[slot]` overlap (and capture-step bubble isolation) into `timely_gpu_exec_step` (`src/timelyrt/backends/emit_host_cpp.py`), cutting `Qwen3-0.6B` Rust native host bubble **`15.0×`** (`216.83 → 14.50 µs`) and `Qwen3-8B` Rust native host bubble to **`11.65 µs`** (`0.93 µs` prep).
+- Refreshed `tp2_pcie_overlap_k500sm.json` with MMAC FlashAttention-2 (`M=1024: 288.67 → 221.91 ms [1.301×]`, sync-free adaptive `138.64 ms`, E2E `C=64: 633.6 tok/s`, matching Fig. 14b to `<0.1%`), refreshed `moe_ep2_k500sm.json` (`1.14×–1.44×` bucketed, `nb_large=1` plan), and ran 100%-programmatic 5-deployment Fig. 14b Oracle → **`100.00%`** mean across 27 real candidates!
+
+### Iteration 24 (Commit `efc8986`) — Strictly Matched `58.86 GiB` Hybrid `Qwen3.5-27B` vs `vLLM 0.18.1` on Identical Prompts & Generic `snap_stride=256` Auto Prefix Cache (`P1-4`)
+- Added `hbm_cap_gb` (`timely_hybrid_create_capped`) and replaced hardcoded `snap_boundary = 1024` with generic `snap_stride = 256` in `src/timelyrt/backends/emit_hybrid_cpp.py`.
+- Re-ran TimelyRT and `vLLM 0.18.1` (`enforce_eager=True` + default graph mode `enforce_eager=False`) under identical **`58.86 GiB` (`0.92`)** physical HBM cap and bit-identical tokenized prompts: **8/8 exact greedy match** (`[220, 271, 248068, 198, 760, 1156, 369, 9859]`), TimelyRT **`51,104`** KV tokens (**`2.72×`** `vLLM`'s `18,816`, **`2.57×`** uniform 64L), **`13.29×`** auto-hit `1024+64` TTFT (`3,974.55 → 298.96 ms`, **`2.82×`** faster than `vLLM` `844.03 ms`), **`120.83 ms`** decode TPOT (`1.15×` faster than `vLLM` `138.42 ms`), and **`7.19×`** generic non-1024 `512+64` auto-hit (`EXACT=True`).
+
+### Iteration 25 — Sysfs PCIe Link Verification (`P1-5`), `P2-6` Disclosures, Restored 4-Host Table & Hardened `--verify-docs` Gate
+- Verified all four `node11-cf` K500SM devices negotiate **`16.0 GT/s PCIe x16`** (PCIe Gen4 x16) via sysfs while cross-root NUMA P2P DMA yields `13.46 GB/s`; unified descriptions across specs and docs.
+- Restored full 4-host comparison table in `docs/reproduction_report.md` §3, added explicit MoE precomputed-route and Stop-String BF16 early-stop disclosures (`P2-6`), hardened `verify_docs()` to ban stale Round 3 claims, and verified `--verify-docs` **PASSED** + **50/50** tests **PASSED**.

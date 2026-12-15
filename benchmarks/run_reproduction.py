@@ -300,14 +300,23 @@ def build_scorecard() -> dict[str, Any]:
             "granularity_sweep_8k": p1d1.get("granularity_sweep_8k", {}),
         },
         "hybrid_27b_native_compiled_64layer": {
+            "hbm_cap_gb": hyb.get("hbm_cap_gb"),
+            "phys_total_used_gib_measured": hyb.get("phys_total_used_gib_measured"),
             "phys_weights_gib_measured": hyb.get("phys_weights_gib_measured"),
             "phys_working_mem_mib_measured": hyb.get("phys_working_mem_mib_measured"),
             "allocated_kv_tokens_actual": hyb.get("allocated_kv_tokens_actual"),
             "dynamic_kv_allocator_zero_leak": hyb.get("dynamic_kv_allocator_zero_leak"),
             "exact_token_match_vs_hf": hyb.get("parity_vs_huggingface_64layer", {}).get("exact_token_match_vs_hf"),
-            "kv_capacity_gain_x": hyb.get("honest_capacity_k500sm_64g", {}).get("kv_capacity_gain_x"),
-            "timely_kv_tokens": hyb.get("honest_capacity_k500sm_64g", {}).get("timely_kv_tokens"),
-            "uniform_kv_tokens": hyb.get("honest_capacity_k500sm_64g", {}).get("uniform_kv_tokens"),
+            "exact_8tok_match_vs_vllm": (
+                hyb_pa.get("snap_tokens") == hyb_vllm.get("metrics", {}).get("warm_greedy_8_tokens")
+            ),
+            "kv_capacity_gain_x_vs_uniform": hyb.get("honest_capacity_matched_58_86g", {}).get("kv_capacity_gain_x"),
+            "kv_capacity_gain_x_vs_vllm_matched": round(
+                hyb.get("allocated_kv_tokens_actual", 0) / max(1, hyb_vllm.get("kv_capacity_tokens", 1)), 2
+            ),
+            "timely_kv_tokens": hyb.get("honest_capacity_matched_58_86g", {}).get("timely_kv_tokens"),
+            "uniform_kv_tokens": hyb.get("honest_capacity_matched_58_86g", {}).get("uniform_kv_tokens"),
+            "generic_non1024_512_plus_64": hyb.get("generic_non1024_prefix_512_plus_64", {}),
             "exact_token_parity_cold_vs_snap": hyb_pa.get("exact_token_parity_cold_vs_snap"),
             "end_to_end_ttft_speedup_x": hyb_pa.get("end_to_end_ttft_speedup_x"),
             "cold_ttft_ms": hyb_pa.get("cold_full_prefill_ttft_ms"),
@@ -316,10 +325,13 @@ def build_scorecard() -> dict[str, Any]:
             "native_decode_tpot_ms": hyb_pa.get("native_64layer_decode_tpot_ms"),
             "batched_decode_b4": hyb.get("batched_decode_b4", {}),
             "vllm_baseline_27b": {
+                "hbm_cap_gb": hyb_vllm.get("hbm_cap_gb"),
                 "supported": hyb_vllm.get("supported"),
                 "available_kv_cache_gib": hyb_vllm.get("available_kv_cache_gib"),
                 "kv_capacity_tokens": hyb_vllm.get("kv_capacity_tokens"),
                 "metrics": hyb_vllm.get("metrics", {}),
+                "graph_mode_supported": hyb_vllm.get("graph_mode_result", {}).get("supported"),
+                "graph_mode_kv_tokens": hyb_vllm.get("graph_mode_result", {}).get("kv_capacity_tokens"),
             },
             "sglang_baseline_27b": {
                 "supported": hyb_sgl.get("supported"),
@@ -373,6 +385,11 @@ def verify_docs(scorecard: dict[str, Any]) -> Tuple[bool, List[str]]:
         (r"\b18\.0\s*[µu]s\b", "fabricated PCIe P2P latency (real k500sm_calibration.json is 59.4 µs)"),
         (r"\b807\.82\b", "stale asymmetric cold-JIT SGLang Poisson rate=2.0 p95 TTFT"),
         (r"\b4\.01[×x]", "stale asymmetric cold-JIT SGLang Poisson 4.01x TTFT claim"),
+        # Round 4 Audit: ban stale unmatched-VRAM Hybrid 6.74x, stale pre-MMAC TP=2, & regressed Rust bubble!
+        (r"\b6\.74[×x]", "stale unmatched-VRAM Hybrid 27B vs vLLM capacity ratio (matched 58.86 GiB is 2.72x)"),
+        (r"\b326\.25\b", "stale pre-MMAC TP=2 M=1024 NB=1 latency (MMAC is 288.67 ms)"),
+        (r"\b158\.48\b", "stale pre-MMAC TP=2 sync-free adaptive latency (MMAC is 138.64 ms)"),
+        (r"\b216\.83\b", "stale pre-s_h2d Rust 0.6B bubble (fixed to 14.50 us)"),
     ]
     paper_audit = (ROOT / "docs/paper_audit.md").read_text(encoding="utf-8")
     for doc_name, txt in [
@@ -424,7 +441,7 @@ def verify_docs(scorecard: dict[str, Any]) -> Tuple[bool, List[str]]:
         (f"{t3['sglang_kv_tokens']:,}", "Table 3 SGLang KV tokens"),
         (f"{t3['vllm_kv_tokens']:,}", "Table 3 vLLM KV tokens"),
         (f"{t3['timelyrt_phys_working_mem_mib']:.1f}", "Table 3 real physical working mem MiB"),
-        (f"{s06['stop_c64_timelyrt_tokens']:,}", "Qwen3-0.6B UTF-8 Stop-String C=64 exact token count"),
+        (f"{s06['stop_c64_timelyrt_tokens']:,}", "Qwen3-0.6B UTF-8 Stop-String C=64 token count (4,464 vs SGLang 4,546 / vLLM 4,725)"),
         (f"{s06['stop_c64_timelyrt']:,.1f}", "Qwen3-0.6B Stop-String C=64 TimelyRT tok/s"),
         (f"{s06['stop_c64_sglang']:,.1f}", "Qwen3-0.6B Stop-String C=64 SGLang tok/s"),
         (f"{s8['cold_c64_timelyrt']:,.1f}", "Qwen3-8B Cold C=64 TimelyRT tok/s"),
@@ -441,13 +458,19 @@ def verify_docs(scorecard: dict[str, Any]) -> Tuple[bool, List[str]]:
         (f"{p1d1['concurrent_decode_b32_512']['p95_delta_pct']:.2f}", "1P1D B=32 concurrent decode p95 delta %"),
         (f"{hyb['end_to_end_ttft_speedup_x']:.2f}", "Native Hybrid 27B 64-layer auto-prefix TTFT speedup"),
         (f"{hyb['snap_suffix_ttft_ms']:.2f}", "Native Hybrid 27B 64-layer auto-hit TTFT ms"),
-        (f"{hyb['kv_capacity_gain_x']:.2f}", "Native Hybrid 27B honest KV capacity gain"),
+        (f"{hyb['kv_capacity_gain_x_vs_uniform']:.2f}", "Native Hybrid 27B matched-58.86G KV capacity gain vs uniform"),
+        (f"{hyb['kv_capacity_gain_x_vs_vllm_matched']:.2f}", "Native Hybrid 27B matched-58.86G KV capacity gain vs vLLM"),
+        (f"{hyb['timely_kv_tokens']:,}", "Native Hybrid 27B matched-58.86G TimelyRT KV tokens"),
         (f"{hyb['vllm_baseline_27b']['kv_capacity_tokens']:,}", "Hybrid 27B vLLM 0.18.1 real KV tokens"),
+        (f"{hyb['generic_non1024_512_plus_64']['speedup_x']:.2f}", "Hybrid 27B generic non-1024 (512+64) speedup"),
         (f"{moe['bucketed_speedup_range'][1]:.2f}", "MoE exact ragged bucketed peak speedup"),
         (f"{moe['nb2_overlap_speedup_range'][1]:.2f}", "MoE exact NB=2 overlap speedup"),
         (f"{s36['total_candidates']}", "Full-depth 36-layer L1 schedule space count"),
         (f"{s36['pruned_pct']:.2f}", "Full-depth 36-layer static pruning pct"),
         ("static_check_ms", "Transparent disclosure of static_check_ms and rank_ms"),
+        ("16.0 GT/s", "Sysfs-verified PCIe link speed disclosure"),
+        (f"{scorecard['parity_and_multi_target_hosts']['qwen3_06b_hosts_us']['rust_native_bubble']:.2f}", "Qwen3-0.6B Rust native host bubble us"),
+        (f"{scorecard['parity_and_multi_target_hosts']['qwen3_8b_hosts_us']['rust_native_bubble']:.2f}", "Qwen3-8B Rust native host bubble us"),
         (f"{f14['mean_pct_gpu_oracle_across_5_deployments']:.2f}%", "Fig. 14b 5-deploy real GPU Oracle mean %"),
     ]
     for needle, desc in required_report:
