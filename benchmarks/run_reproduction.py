@@ -59,6 +59,10 @@ def build_scorecard() -> dict[str, Any]:
     pois_vl = _load("online_poisson_vllm_8b.json") or {}
     pois_sum = _load("online_poisson_3way_summary.json") or {}
     fig14b = _load("fig14b_multi_deploy_oracle.json") or {}
+    fig14a = _load("fig14a_checker_scaling.json") or {}
+    table1 = _load("table1_compiler_porting_effort.json") or {}
+    fig13c = _load("fig13c_tight_vram_3way.json") or {}
+    fig12 = _load("fig12_colocated_tp2_vs_1p1d_sym100w.json") or {}
 
     tr_06 = single.get("fig13d_qwen3_06b_regimes", {})
     tr_8b = single.get("fig9_qwen3_8b_regimes", {})
@@ -120,8 +124,10 @@ def build_scorecard() -> dict[str, Any]:
                         "cpp_lead1_prep": m["cpp_lead1_prep_us"],
                         "cpp_lead1_bubble": m["cpp_lead1_bubble_us"],
                         "py_native_prep": m["py_native_host_prep_us"],
+                        "py_native_bubble": m["py_native_host_bubble_us"],
                         "rust_native_prep": m["rust_native_host_prep_us"],
                         "rust_native_bubble": m["rust_native_host_bubble_us"],
+                        "b32_multi_target_host": m.get("b32_multi_target_host", {}),
                         "preemption_stress_exact": m.get("preemption_stress", {}).get("exact_parity_after_preemption"),
                         "preemptions_triggered": m.get("preemption_stress", {}).get("total_preemptions"),
                     }
@@ -138,8 +144,10 @@ def build_scorecard() -> dict[str, Any]:
                         "cpp_lead1_prep": m["cpp_lead1_prep_us"],
                         "cpp_lead1_bubble": m["cpp_lead1_bubble_us"],
                         "py_native_prep": m["py_native_host_prep_us"],
+                        "py_native_bubble": m["py_native_host_bubble_us"],
                         "rust_native_prep": m["rust_native_host_prep_us"],
                         "rust_native_bubble": m["rust_native_host_bubble_us"],
+                        "b32_multi_target_host": m.get("b32_multi_target_host", {}),
                     }
                     for m in par_models
                     if m["model"] == "qwen3_8b"
@@ -207,6 +215,10 @@ def build_scorecard() -> dict[str, Any]:
             "overload_stress_preemptions": tbl3.get("overload_stress_64x512", {}).get("total_preemptions"),
             "overload_stress_evictions": tbl3.get("overload_stress_64x512", {}).get("total_prefix_evictions"),
         },
+        "table1_compiler_porting_effort": table1,
+        "fig14a_checker_scaling": fig14a,
+        "fig13c_tight_vram_3way": fig13c,
+        "fig12_colocated_tp2_vs_1p1d_sym100w": fig12,
         "table4_fusion_qwen3_8b": tbl4,
         "fig13ab_lead1_bubble": {
             "lead0_bubble_us_range": [
@@ -301,6 +313,9 @@ def build_scorecard() -> dict[str, Any]:
         },
         "hybrid_27b_native_compiled_64layer": {
             "hbm_cap_gb": hyb.get("hbm_cap_gb"),
+            "l2_memory_plan_weights_gib": hyb.get("build_summary", {}).get("memory_plan", {}).get("weights_gib"),
+            "l2_memory_plan_kv_tokens": hyb.get("build_summary", {}).get("memory_plan", {}).get("kv_capacity_tokens"),
+            "l2_merged_gemm_launches_saved": hyb.get("l2_merged_gemm_launches_saved"),
             "phys_total_used_gib_measured": hyb.get("phys_total_used_gib_measured"),
             "phys_weights_gib_measured": hyb.get("phys_weights_gib_measured"),
             "phys_working_mem_mib_measured": hyb.get("phys_working_mem_mib_measured"),
@@ -389,7 +404,13 @@ def verify_docs(scorecard: dict[str, Any]) -> Tuple[bool, List[str]]:
         (r"\b6\.74[×x]", "stale unmatched-VRAM Hybrid 27B vs vLLM capacity ratio (matched 58.86 GiB is 2.72x)"),
         (r"\b326\.25\b", "stale pre-MMAC TP=2 M=1024 NB=1 latency (MMAC is 288.67 ms)"),
         (r"\b158\.48\b", "stale pre-MMAC TP=2 sync-free adaptive latency (MMAC is 138.64 ms)"),
-        (r"\b216\.83\b", "stale pre-s_h2d Rust 0.6B bubble (fixed to 14.50 us)"),
+        (r"\b216\.83\b", "stale pre-s_h2d Rust 0.6B bubble (fixed to 12.52 us)"),
+        # Round 5 Audit: ban unmeasured `~18 µs` approximation & stale pre-merged-GEMM Hybrid 27B numbers!
+        (r"~18\s*[µu]s", "forbidden unmeasured ~18 us Python bubble estimate (measured exact values are 12.82 / 12.29 us)"),
+        (r"\b51,?104\b", "stale pre-merged-GEMM Hybrid 27B KV count (merged-GEMM run is 50,240)"),
+        (r"\b13\.29[×x]", "stale pre-merged-GEMM Hybrid 27B TTFT speedup (merged-GEMM run is 12.96x)"),
+        (r"\b2\.72[×x]", "stale pre-merged-GEMM Hybrid 27B vs vLLM KV ratio (merged-GEMM run is 2.67x)"),
+        (r"benchmarks/e2e/bench_hybrid_27b\.py", "removed legacy synthetic script must not be referenced"),
     ]
     paper_audit = (ROOT / "docs/paper_audit.md").read_text(encoding="utf-8")
     for doc_name, txt in [
@@ -409,6 +430,11 @@ def verify_docs(scorecard: dict[str, Any]) -> Tuple[bool, List[str]]:
                 continue
             if not (ROOT / rel).exists():
                 errors.append(f"[{doc_name}] References non-existent file path `{rel}`!")
+
+    # Round 5 Audit P1-1: ban ANY hand-estimated `~` numeric approximation inside markdown tables of docs/reproduction_report.md!
+    for lineno, line in enumerate(report.splitlines(), 1):
+        if line.lstrip().startswith("|") and re.search(r"~`?\d", line):
+            errors.append(f"[docs/reproduction_report.md:{lineno}] Contains hand-estimated `~` number in table row: {line.strip()}")
 
     # Round 3 Audit P0-2: verify real k500sm_calibration.json numbers appear in docs/reproduction_report.md!
     cal_v = scorecard["hardware_calibration_verified"]
@@ -469,8 +495,27 @@ def verify_docs(scorecard: dict[str, Any]) -> Tuple[bool, List[str]]:
         (f"{s36['pruned_pct']:.2f}", "Full-depth 36-layer static pruning pct"),
         ("static_check_ms", "Transparent disclosure of static_check_ms and rank_ms"),
         ("16.0 GT/s", "Sysfs-verified PCIe link speed disclosure"),
+        (f"{scorecard['parity_and_multi_target_hosts']['qwen3_06b_hosts_us']['py_native_bubble']:.2f}", "Qwen3-0.6B Python native host exact bubble us"),
+        (f"{scorecard['parity_and_multi_target_hosts']['qwen3_8b_hosts_us']['py_native_bubble']:.2f}", "Qwen3-8B Python native host exact bubble us"),
         (f"{scorecard['parity_and_multi_target_hosts']['qwen3_06b_hosts_us']['rust_native_bubble']:.2f}", "Qwen3-0.6B Rust native host bubble us"),
         (f"{scorecard['parity_and_multi_target_hosts']['qwen3_8b_hosts_us']['rust_native_bubble']:.2f}", "Qwen3-8B Rust native host bubble us"),
+        (f"{scorecard['parity_and_multi_target_hosts']['qwen3_06b_hosts_us']['b32_multi_target_host']['python_native_lead1']['throughput_tok_s']:,.1f}", "Qwen3-0.6B B=32 Python native tok/s"),
+        (f"{scorecard['parity_and_multi_target_hosts']['qwen3_8b_hosts_us']['b32_multi_target_host']['rust_native_lead1']['throughput_tok_s']:,.1f}", "Qwen3-8B B=32 Rust native tok/s"),
+        (f"{hyb['l2_memory_plan_weights_gib']:.3f}", "Hybrid 27B aligned L2 memory_plan weights GiB"),
+        (f"{hyb['l2_merged_gemm_launches_saved']}", "Hybrid 27B L2 merged GEMM launches saved"),
+        (f"{hyb['batched_decode_b4']['step_tpot_ms']:.2f}", "Hybrid 27B B=4 merged-GEMM step TPOT ms"),
+        (f"{scorecard['fig13c_tight_vram_3way']['cases']['44']['timelyrt']['output_tput_tok_s']:.1f}", "Fig. 13c C=44 TimelyRT tok/s"),
+        (f"{scorecard['fig13c_tight_vram_3way']['cases']['44']['timelyrt']['p95_ttft_ms']:,.2f}", "Fig. 13c C=44 TimelyRT p95 TTFT ms"),
+        (f"{scorecard['fig13c_tight_vram_3way']['cases']['44']['sglang']['p95_ttft_ms']:,.2f}", "Fig. 13c C=44 SGLang p95 TTFT ms"),
+        (f"{scorecard['fig13c_tight_vram_3way']['cases']['56']['timelyrt']['p95_ttft_ms']:,.2f}", "Fig. 13c C=56 TimelyRT p95 TTFT ms"),
+        (f"{scorecard['fig12_colocated_tp2_vs_1p1d_sym100w']['side_by_side_summary']['colocated_tp2_unchunked']['b32_max_tpot_ms']:,.2f}", "Fig. 12 Colocated TP=2 unchunked max TPOT ms"),
+        (f"{scorecard['fig12_colocated_tp2_vs_1p1d_sym100w']['side_by_side_summary']['colocated_tp2_chunked_512']['b32_p95_tpot_ms']:.2f}", "Fig. 12 Colocated TP=2 chunked-512 p95 TPOT ms"),
+        (f"{scorecard['fig12_colocated_tp2_vs_1p1d_sym100w']['side_by_side_summary']['1p1d_stream_g1']['b32_p95_tpot_ms']:.2f}", "Fig. 12 Sym-100W 1P1D G=1 p95 TPOT ms"),
+        (f"{scorecard['fig12_colocated_tp2_vs_1p1d_sym100w']['side_by_side_summary']['1p1d_stream_vs_colocated_chunked_p95_tpot_speedup_x']:.2f}", "Fig. 12 1P1D vs Colocated chunked p95 TPOT speedup"),
+        (f"{scorecard['fig14a_checker_scaling']['rows'][-1]['total_ms']:.3f}", "Fig. 14a L=128 checker total ms"),
+        (f"{scorecard['fig14a_checker_scaling']['ratio_L128_over_L8']:.2f}", "Fig. 14a L=128/L=8 linear scaling ratio"),
+        (f"{scorecard['table1_compiler_porting_effort']['deployments'][0]['cold_build_s']:.2f}", "Table 1 Qwen3-0.6B cold build s"),
+        (f"{scorecard['table1_compiler_porting_effort']['deployments'][0]['warm_incremental_build_s']:.2f}", "Table 1 Qwen3-0.6B warm Rust host rebuild s"),
         (f"{f14['mean_pct_gpu_oracle_across_5_deployments']:.2f}%", "Fig. 14b 5-deploy real GPU Oracle mean %"),
     ]
     for needle, desc in required_report:
@@ -483,6 +528,8 @@ def verify_docs(scorecard: dict[str, Any]) -> Tuple[bool, List[str]]:
         (f"{tp2['avg_pct_gpu_oracle']:.2f}%", "TP=2 real-weight GPU oracle %"),
         (f"{hyb['end_to_end_ttft_speedup_x']:.2f}", "Native Hybrid 27B real TTFT speedup"),
         (f"{s06['stop_c64_timelyrt']:,.1f}", "Qwen3-0.6B UTF-8 Stop-String C=64 TimelyRT tok/s"),
+        (f"{scorecard['fig13c_tight_vram_3way']['cases']['44']['timelyrt']['output_tput_tok_s']:.1f}", "Fig. 13c C=44 TimelyRT tok/s"),
+        (f"{scorecard['fig12_colocated_tp2_vs_1p1d_sym100w']['side_by_side_summary']['1p1d_stream_vs_colocated_chunked_p95_tpot_speedup_x']:.2f}", "Fig. 12 1P1D vs Colocated chunked p95 TPOT speedup"),
         (f"{f14['mean_pct_gpu_oracle_across_5_deployments']:.2f}%", "Fig. 14b 5-deploy real GPU Oracle mean %"),
     ]
     for needle, desc in required_readme:

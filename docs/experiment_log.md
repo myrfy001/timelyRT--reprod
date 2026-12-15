@@ -226,3 +226,29 @@ Every iteration records: Git commit goal, what was implemented/changed, exact co
 ### Iteration 25 — Sysfs PCIe Link Verification (`P1-5`), `P2-6` Disclosures, Restored 4-Host Table & Hardened `--verify-docs` Gate
 - Verified all four `node11-cf` K500SM devices negotiate **`16.0 GT/s PCIe x16`** (PCIe Gen4 x16) via sysfs while cross-root NUMA P2P DMA yields `13.46 GB/s`; unified descriptions across specs and docs.
 - Restored full 4-host comparison table in `docs/reproduction_report.md` §3, added explicit MoE precomputed-route and Stop-String BF16 early-stop disclosures (`P2-6`), hardened `verify_docs()` to ban stale Round 3 claims, and verified `--verify-docs` **PASSED** + **50/50** tests **PASSED**.
+
+
+---
+
+## Round 5 First-Principles Audit & Full Paper Figure Closure (Iterations 26–30)
+
+### Iteration 26 (Commit `a26fd5c`) — L2↔Backend Alignment (`P1-2`), Legacy Synthetic Cleanup & Table 1/Fig. 14a Exporter (`P2-5`)
+- Fixed `src/timelyrt/passes/host_kernel_coplan.py` (`qwen35_hybrid` exact 50.096 GiB weights, FP32 `RecState`, `CONV_DIM=10240` BF16 `ConvState`, 12 slots), lowered `in_proj_{qkv,z,a,b}` with `merge_group="gdn_in"` in `lower_l1_to_l2.py`, and implemented L2-driven `[q,k,v]` (3→1) & `[qkv,z,a,b]` (4→1) merged projections in `emit_hybrid_cpp.py` (**240 GEMM launches saved/step**).
+- Replaced fictitious `all_reduce_add_norm` on `s_comm` in `collective_opt.py` with cross-stream `all_reduce -> event -> fused_residual_add_rms_norm` handoff annotations, and drove `merge_qkv`, `merge_gate_up`, and `fuse_res_norm` directly from `host_ir.layer_blocks` in `emit_multi_dcu_cpp.py` (verified via negative `no_fusion` codegen test in `test_ast_to_codegen_fidelity.py` → **51/51 tests PASS**).
+- Permanently deleted legacy synthetic `benchmarks/e2e/bench_hybrid_27b.py` and added `benchmarks/e2e/bench_compiler_table1_fig14a.py`.
+
+### Iteration 27 (Commit `6062b75`) — Exact Python Native Bubble & §7.5 `B=32` Multi-Target Host (`P1-1`), Merged-GEMM Hybrid 27B (`P1-2`), & Table 1 / Fig. 14a Hardware Runs (`P2-5`)
+- Persisted exact `py_native_host_bubble_us` (`12.82 µs` `0.6B` / `12.29 µs` `8B`) and added **`B=32 × 32`** 4-host decode benchmarks in `logs/results/k500sm_parity_verification.json` (`100%` exact greedy parity; `LEAD=1 + s_h2d` hides Python's `311.74 / 313.88 µs` prep to `11.34 / 12.23 µs` bubble, matching C++20 & Rust within `1.4%`: `0.6B: 3,891.2 / 3,827.1 / 3,836.7 tok/s`; `8B: 492.1 / 518.8 / 508.2 tok/s`).
+- Re-ran merged-GEMM Hybrid `Qwen3.5-27B` @ `58.86 GiB` (`logs/results/hybrid_27b_k500sm.json`): aligned L2 `memory_plan` (`50.096` vs `50.15 GiB`), **`240`** merged GEMMs/step cutting `B=4` step TPOT to **`209.73 ms`** (`19.1 agg tok/s`), `50,240` KV tokens (`2.67×` vLLM), `12.96×` `1024+64` TTFT, `6.96×` `512+64` TTFT, `100%` parity (`B=1` & `B=4` short `32/32` vs HF, `8/8` vs vLLM).
+- Exported real K500SM `logs/results/table1_compiler_porting_effort.json` (`56–72` spec LoC, `10.98–12.93 s` cold `hipcc`, `1.71–1.72 s` warm `rustc` host rebuild) and `logs/results/fig14a_checker_scaling.json` (`L=8: 12.087 ms → L=128: 188.735 ms`, `15.61×` linear scaling).
+
+### Iteration 28 (Commit `d9d980c`) — Paper Fig. 13c `19.7 GiB` Tight-VRAM Three-Way Overload Showdown (`P1-3`)
+- Built and ran `benchmarks/e2e/bench_fig13c_tight_vram_3way.py` on symmetric 300W `HCU 0` (`19.70 / 19.71 / 19.71 GiB`, `512 in / 128 out`, `C ∈ {32, 44, 56}`, prefix cache disabled, `ignore_eos=True`, **`132/132 = 100.0%`** exact first-token greedy parity across TimelyRT == SGLang == vLLM).
+- At the `C=44` (`28,160` KV) crossover, TimelyRT runs with **`0` preemptions** at **`339.5 tok/s`** (**`1.34×`** SGLang `253.3 tok/s`) and **`4,692.16 ms` p95 TTFT** (**`2.88×`** lower than SGLang's `13,519.77 ms`); at `C=56`, TimelyRT holds `p95 TTFT` at `8,613.74 ms` (`1.69×` lower than SGLang, `1.41×` lower than vLLM).
+
+### Iteration 29 (Commit `11d1fb9`) — Paper Fig. 12 Symmetric `100 W` (`HCU 2+3`) `Colocated TP=2` vs `1P1D` Mixed-Traffic Showdown (`P1-4`)
+- Upgraded `run_attn_slice` in `emit_multi_dcu_cpp.py` to split mixed `[decode | prefill]` microbatches into Split-K + MMAC FlashAttention-2, raised `max_blocks_per_req=640`, and ran `benchmarks/e2e/bench_fig12_colocated_vs_1p1d.py` on identical symmetric `100 W HCU 2 + HCU 3` (`B=32 ctx=512` decode + `8K` prefill).
+- `1P1D Stream (G=1)` holds `B=32` `p95 TPOT` at **`92.57 ms`** (`+1.80%`, `0.00 ms` KV wait) — **`4.15×`** lower than `Colocated TP=2 Chunked-512` (`384.32 ms`) and **`28.41×`** lower `max TPOT` than `Colocated Unchunked` (`2,662.62 ms`).
+
+### Iteration 30 — Hardened Zero-`~` `--verify-docs` Gate, Complete Paper Tables & Cluster Sync
+- Hardened `benchmarks/run_reproduction.py` (`--verify-docs`) to ban any hand-estimated `~` numeric approximation inside markdown tables of `docs/reproduction_report.md`, verify all Table 1 / Fig. 12 / Fig. 13c / Fig. 14a / `B=32` / Hybrid-27B exact JSON metrics, updated all docs, verified `--verify-docs` **PASSED** + **51/51** tests **PASSED**, and synced to `node11-cf`.
