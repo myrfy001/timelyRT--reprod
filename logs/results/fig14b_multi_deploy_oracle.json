@@ -1,52 +1,52 @@
 {
   "num_deployments": 5,
   "total_candidates_measured": 27,
-  "mean_pct_gpu_oracle_across_5_deployments": 99.88,
+  "mean_pct_gpu_oracle_across_5_deployments": 100.0,
   "deployments": [
     {
       "deployment": "single_dcu_qwen3_8b_B32",
       "num_candidates_measured": 6,
       "compiler_chosen": "lead1_cs1024",
-      "gpu_oracle_best": "lead0_cs1024",
-      "chosen_ms": 7484.98,
-      "oracle_ms": 7439.44,
-      "pct_gpu_oracle": 99.39,
+      "gpu_oracle_best": "lead1_cs1024",
+      "chosen_ms": 7442.19,
+      "oracle_ms": 7442.19,
+      "pct_gpu_oracle": 100.0,
       "candidates": {
         "lead0_cs256": {
           "lead": 0,
           "chunk_size": 256,
-          "total_ms": 17550.75,
-          "tput_tok_s": 116.7
+          "total_ms": 17656.57,
+          "tput_tok_s": 116.0
         },
         "lead0_cs512": {
           "lead": 0,
           "chunk_size": 512,
-          "total_ms": 9971.79,
-          "tput_tok_s": 205.4
+          "total_ms": 9992.72,
+          "tput_tok_s": 204.9
         },
         "lead0_cs1024": {
           "lead": 0,
           "chunk_size": 1024,
-          "total_ms": 7439.44,
-          "tput_tok_s": 275.3
+          "total_ms": 7497.32,
+          "tput_tok_s": 273.2
         },
         "lead1_cs256": {
           "lead": 1,
           "chunk_size": 256,
-          "total_ms": 17517.82,
-          "tput_tok_s": 116.9
+          "total_ms": 17652.8,
+          "tput_tok_s": 116.0
         },
         "lead1_cs512": {
           "lead": 1,
           "chunk_size": 512,
-          "total_ms": 9992.59,
-          "tput_tok_s": 205.0
+          "total_ms": 9971.17,
+          "tput_tok_s": 205.4
         },
         "lead1_cs1024": {
           "lead": 1,
           "chunk_size": 1024,
-          "total_ms": 7484.98,
-          "tput_tok_s": 273.6
+          "total_ms": 7442.19,
+          "tput_tok_s": 275.2
         }
       }
     },
@@ -55,67 +55,89 @@
       "num_candidates_measured": 6,
       "compiler_chosen": "lead1_cs1024",
       "gpu_oracle_best": "lead1_cs1024",
-      "chosen_ms": 2318.73,
-      "oracle_ms": 2318.73,
+      "chosen_ms": 2327.62,
+      "oracle_ms": 2327.62,
       "pct_gpu_oracle": 100.0,
       "candidates": {
         "lead0_cs256": {
           "lead": 0,
           "chunk_size": 256,
-          "total_ms": 6566.89,
+          "total_ms": 6566.87,
           "tput_tok_s": 623.7
         },
         "lead0_cs512": {
           "lead": 0,
           "chunk_size": 512,
-          "total_ms": 4279.64,
-          "tput_tok_s": 957.1
+          "total_ms": 4259.28,
+          "tput_tok_s": 961.7
         },
         "lead0_cs1024": {
           "lead": 0,
           "chunk_size": 1024,
-          "total_ms": 2355.24,
-          "tput_tok_s": 1739.1
+          "total_ms": 2345.36,
+          "tput_tok_s": 1746.4
         },
         "lead1_cs256": {
           "lead": 1,
           "chunk_size": 256,
-          "total_ms": 6526.89,
-          "tput_tok_s": 627.6
+          "total_ms": 6520.96,
+          "tput_tok_s": 628.1
         },
         "lead1_cs512": {
           "lead": 1,
           "chunk_size": 512,
-          "total_ms": 4221.93,
-          "tput_tok_s": 970.2
+          "total_ms": 4266.73,
+          "tput_tok_s": 960.0
         },
         "lead1_cs1024": {
           "lead": 1,
           "chunk_size": 1024,
-          "total_ms": 2318.73,
-          "tput_tok_s": 1766.5
+          "total_ms": 2327.62,
+          "tput_tok_s": 1759.7
         }
       }
     },
     {
       "deployment": "tp2_pcie_qwen3_8b_M1024",
       "num_candidates_measured": 5,
+      "compiler_schedule_plan": {
+        "nb_small": 1,
+        "nb_large": 2,
+        "nb_switch_tokens": 512,
+        "lead": 1,
+        "chunk_size": 512,
+        "tile_m": 128,
+        "compute_cu_fraction": 0.833,
+        "comm_cu_fraction": 0.167,
+        "pd_stream_granularity": 1
+      },
       "compiler_chosen": "nb2_cupart_100_20",
       "gpu_oracle_best": "nb2_cupart_100_20",
-      "chosen_ms": 221.61,
-      "oracle_ms": 221.61,
+      "chosen_ms": 222.18,
+      "oracle_ms": 222.18,
       "pct_gpu_oracle": 100.0,
       "candidates_ms": {
-        "nb1_120cu": 288.18,
-        "nb2_unpart": 224.03,
-        "nb2_cupart_112_8": 222.75,
-        "nb2_cupart_100_20": 221.61,
-        "nb2_cupart_88_32": 312.43
+        "nb1_120cu": 288.68,
+        "nb2_unpart": 223.57,
+        "nb2_cupart_112_8": 223.53,
+        "nb2_cupart_100_20": 222.18,
+        "nb2_cupart_88_32": 313.07
       }
     },
     {
       "deployment": "p1d1_pcie_qwen3_8b_S8192",
       "num_candidates_measured": 5,
+      "compiler_schedule_plan": {
+        "nb_small": 1,
+        "nb_large": 1,
+        "nb_switch_tokens": 1073741824,
+        "lead": 1,
+        "chunk_size": 1024,
+        "tile_m": 128,
+        "compute_cu_fraction": 1.0,
+        "comm_cu_fraction": 0.0,
+        "pd_stream_granularity": 1
+      },
       "compiler_chosen": "stream_g1",
       "gpu_oracle_best": "stream_g1",
       "chosen_ms": 1996.92,
@@ -132,17 +154,28 @@
     {
       "deployment": "moe_ep2_qwen3_30b_a3b_M1024",
       "num_candidates_measured": 5,
+      "compiler_schedule_plan": {
+        "nb_small": 1,
+        "nb_large": 1,
+        "nb_switch_tokens": 1073741824,
+        "lead": 1,
+        "chunk_size": 512,
+        "tile_m": 128,
+        "compute_cu_fraction": 1.0,
+        "comm_cu_fraction": 0.0,
+        "pd_stream_granularity": 1
+      },
       "compiler_chosen": "nb1_bucketed",
       "gpu_oracle_best": "nb1_bucketed",
-      "chosen_ms": 609.09,
-      "oracle_ms": 609.09,
+      "chosen_ms": 609.12,
+      "oracle_ms": 609.12,
       "pct_gpu_oracle": 100.0,
       "candidates_ms": {
-        "nb1_serial": 703.39,
-        "nb1_bucketed": 609.09,
-        "nb2_cupart_104_16": 739.98,
-        "nb2_cupart_112_8": 746.1,
-        "nb2_cupart_96_24": 729.84
+        "nb1_serial": 702.22,
+        "nb1_bucketed": 609.12,
+        "nb2_cupart_104_16": 742.5,
+        "nb2_cupart_112_8": 746.77,
+        "nb2_cupart_96_24": 723.2
       }
     }
   ]

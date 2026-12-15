@@ -1843,8 +1843,11 @@ int32_t timely_gpu_exec_step(
         std::memcpy(eng->meta_layout.sample_rows(hm), sample_rows, (size_t)num_samples * sizeof(int32_t));
         std::memcpy(eng->meta_layout.sample_reqs(hm), sample_reqs, (size_t)num_samples * sizeof(int32_t));
     }}
+    // Round 4 Audit P1-3: Wire real double-buffered async `s_h2d` + `ev_h2d_done[slot]` overlap into
+    // `timely_gpu_exec_step` (matching `timely_engine_step`) so independent Rust/Python hosts overlap H2D under LEAD=1!
+    hipStream_t h2d_stream = (eng->lead_steps >= 1) ? eng->s_h2d : eng->s_compute;
     TIMELY_HIP_CHECK(hipMemcpyAsync(
-        eng->d_meta_ring[slot], hm, eng->meta_layout.total_bytes(), hipMemcpyHostToDevice, eng->s_compute
+        eng->d_meta_ring[slot], hm, eng->meta_layout.total_bytes(), hipMemcpyHostToDevice, h2d_stream
     ));
     if (block_tables_dirty && block_tables) {{
         std::memcpy(eng->h_block_tables, block_tables, eng->block_tables_bytes);
@@ -1852,9 +1855,13 @@ int32_t timely_gpu_exec_step(
     }}
     if (eng->block_tables_dirty[slot]) {{
         TIMELY_HIP_CHECK(hipMemcpyAsync(
-            eng->d_block_tables[slot], eng->h_block_tables, eng->block_tables_bytes, hipMemcpyHostToDevice, eng->s_compute
+            eng->d_block_tables[slot], eng->h_block_tables, eng->block_tables_bytes, hipMemcpyHostToDevice, h2d_stream
         ));
         eng->block_tables_dirty[slot] = false;
+    }}
+    if (eng->lead_steps >= 1) {{
+        TIMELY_HIP_CHECK(hipEventRecord(eng->ev_h2d_done[slot], eng->s_h2d));
+        TIMELY_HIP_CHECK(hipStreamWaitEvent(eng->s_compute, eng->ev_h2d_done[slot], 0));
     }}
 
     TIMELY_HIP_CHECK(hipEventRecord(eng->ev_step_start[slot], eng->s_compute));
@@ -1882,6 +1889,7 @@ int32_t timely_gpu_exec_step(
     }}
     bool can_graph = (eng->use_hip_graph != 0) && (all_decode != 0) && (num_tokens == num_samples) &&
                      (num_tokens <= TimelyEngineHandle::MAX_GRAPH_B) && (eng->step_counter > 2);
+    bool captured_now = false;
     if (can_graph) {{
         auto& ge = eng->decode_graphs[slot][num_tokens];
         if (!ge.valid) {{
@@ -1892,6 +1900,7 @@ int32_t timely_gpu_exec_step(
             TIMELY_HIP_CHECK(hipStreamEndCapture(eng->s_compute, &ge.graph));
             TIMELY_HIP_CHECK(hipGraphInstantiate(&ge.exec, ge.graph, nullptr, nullptr, 0));
             ge.valid = true;
+            captured_now = true;
         }} else {{
             TIMELY_HIP_CHECK(hipGraphLaunch(ge.exec, eng->s_compute));
         }}
@@ -1899,6 +1908,9 @@ int32_t timely_gpu_exec_step(
         eng->run_forward_kernels(slot, prev_slot, num_tokens, num_samples);
     }}
     TIMELY_HIP_CHECK(hipEventRecord(eng->ev_step_end[slot], eng->s_compute));
+    if (captured_now) {{
+        eng->has_prev_step = false;
+    }}
 
     double gpu_step_us = 0.0, gpu_bub_us = -1.0;
     int emitted = 0;
