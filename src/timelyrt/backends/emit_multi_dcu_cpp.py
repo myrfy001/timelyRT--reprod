@@ -193,7 +193,7 @@ struct TP2RankState {{
 
     int max_toks = 4096;
     int max_reqs = 128;
-    int max_blocks_per_req = 128;
+    int max_blocks_per_req = 640;
     int num_kv_blocks = 4096;
     hip_bfloat16 *act_hidden = nullptr, *act_norm = nullptr, *act_qkv = nullptr;
     hip_bfloat16 *act_q = nullptr, *act_attn_out = nullptr, *act_proj_out = nullptr;
@@ -300,8 +300,8 @@ struct TP2RankState {{
         float alpha = 1.0f, beta = 0.0f;
         TIMELY_HIPBLAS_CHECK(hipblasGemmEx(
             bh, HIPBLAS_OP_T, HIPBLAS_OP_N, N, M, K, &alpha,
-            B, HIP_R_16BF, K, A, HIP_R_16BF, K, &beta,
-            C, HIP_R_16BF, ldc, HIP_R_32F, HIPBLAS_GEMM_DEFAULT));
+            B, HIPBLAS_R_16B, K, A, HIPBLAS_R_16B, K, &beta,
+            C, HIPBLAS_R_16B, ldc, HIPBLAS_R_32F, HIPBLAS_GEMM_DEFAULT));
     }}
 
     void run_qkv_proj(hipStream_t st, hipblasHandle_t bh, int ln, const ShardedLayerWeights& lw,
@@ -321,14 +321,28 @@ struct TP2RankState {{
 
     void run_attn_slice(hipStream_t st, hipblasHandle_t bh, int off, int len,
                         const hip_bfloat16* kl, const hip_bfloat16* vl, float sm_scale) {{
-        // Dispatch FlashAttention-2 for contiguous prefill segments inside [off, off+len), Split-K for decode!
-        bool used_flash = false;
-        if (!prefill_segs.empty() && off >= num_dec_toks) {{
+        // Handle mixed [decode | prefill] slices cleanly:
+        //   [off, dec_end) -> Split-K decode attention
+        //   [pre_start, off+len) -> Single-kernel MMAC FlashAttention-2 per prefill segment
+        int end = off + len;
+        int dec_end = std::min(end, num_dec_toks);
+        if (dec_end > off) {{
+            int dlen = dec_end - off;
+            hipLaunchKernelGGL(timely_paged_gqa_attention_bf16,
+                dim3(dlen, CFG_HQ_SHARD), dim3(BLOCK_THREADS), 0, st,
+                act_q + (size_t)off * CFG_HQ_SHARD * CFG_DH, kl, vl, d_block_tables,
+                d_req_idx + off, d_positions + off,
+                act_attn_out + (size_t)off * CFG_HQ_SHARD * CFG_DH,
+                dlen, CFG_HQ_SHARD, CFG_HK_SHARD, CFG_DH, CFG_BLOCK_SIZE, max_blocks_per_req, sm_scale);
+        }}
+        int pre_start = std::max(off, num_dec_toks);
+        if (pre_start < end) {{
+            bool covered = false;
             for (const auto& seg : prefill_segs) {{
-                int s0 = std::max(off, seg.tok_off);
-                int s1 = std::min(off + len, seg.tok_off + seg.num_toks);
+                int s0 = std::max(pre_start, seg.tok_off);
+                int s1 = std::min(end, seg.tok_off + seg.num_toks);
                 if (s1 > s0) {{
-                    used_flash = true;
+                    covered = true;
                     timely_run_flash_prefill_gqa_bf16(
                         st, bh, flash_sc, act_q, kl, vl,
                         d_block_tables + (size_t)seg.req_id * max_blocks_per_req,
@@ -336,14 +350,15 @@ struct TP2RankState {{
                         CFG_HQ_SHARD, CFG_HK_SHARD, CFG_DH, CFG_BLOCK_SIZE, sm_scale);
                 }}
             }}
-        }}
-        if (!used_flash) {{
-            hipLaunchKernelGGL(timely_paged_gqa_attention_bf16,
-                dim3(len, CFG_HQ_SHARD), dim3(BLOCK_THREADS), 0, st,
-                act_q + (size_t)off * CFG_HQ_SHARD * CFG_DH, kl, vl, d_block_tables,
-                d_req_idx + off, d_positions + off,
-                act_attn_out + (size_t)off * CFG_HQ_SHARD * CFG_DH,
-                len, CFG_HQ_SHARD, CFG_HK_SHARD, CFG_DH, CFG_BLOCK_SIZE, max_blocks_per_req, sm_scale);
+            if (!covered) {{
+                int plen = end - pre_start;
+                hipLaunchKernelGGL(timely_paged_gqa_attention_bf16,
+                    dim3(plen, CFG_HQ_SHARD), dim3(BLOCK_THREADS), 0, st,
+                    act_q + (size_t)pre_start * CFG_HQ_SHARD * CFG_DH, kl, vl, d_block_tables,
+                    d_req_idx + pre_start, d_positions + pre_start,
+                    act_attn_out + (size_t)pre_start * CFG_HQ_SHARD * CFG_DH,
+                    plen, CFG_HQ_SHARD, CFG_HK_SHARD, CFG_DH, CFG_BLOCK_SIZE, max_blocks_per_req, sm_scale);
+            }}
         }}
     }}
 
@@ -564,8 +579,9 @@ int timely_tp2_generate_greedy(
     TimelyTP2Handle* h, const int32_t* prompt, int plen, int max_new, int use_nb2_prefill, int32_t* out_toks
 ) {{
     std::vector<int32_t> p(prompt, prompt + plen), pos(plen), sl(plen), ri(plen, 0);
-    std::vector<int32_t> btbl(128 * 128, 0);
-    for (int b = 0; b < 128; ++b) btbl[b] = b;
+    int mbpr = h->ranks[0].max_blocks_per_req;
+    std::vector<int32_t> btbl(128 * mbpr, 0);
+    for (int b = 0; b < mbpr; ++b) btbl[b] = b;
     for (int i = 0; i < plen; ++i) {{ pos[i] = i; sl[i] = i; }}
     std::vector<int32_t> sr = {{plen - 1}}, sq = {{0}};
     std::vector<TP2RankState::PrefillSeg> psegs = {{{{0, 0, plen, 0}}}};
@@ -603,8 +619,9 @@ int timely_tp2_generate_greedy(
 
 /* Single-step TP=2 latency benchmark (mode: 0=NB1, 1=NB2_unpart, 2=NB2_cu_part) */
 double timely_tp2_bench_step(TimelyTP2Handle* h, int M, int mode, int iters) {{
-    std::vector<int32_t> toks(M), pos(M), sl(M), ri(M), btbl(128 * 128, 0);
-    for (int b = 0; b < 128 * 128; ++b) btbl[b] = b % 4096;
+    int mbpr = h->ranks[0].max_blocks_per_req;
+    std::vector<int32_t> toks(M), pos(M), sl(M), ri(M), btbl(128 * mbpr, 0);
+    for (int b = 0; b < 128 * mbpr; ++b) btbl[b] = b % 4096;
     std::vector<TP2RankState::PrefillSeg> psegs;
     int n_dec = M;
     if (M >= 256) {{
@@ -657,8 +674,9 @@ int timely_tp2_run_syncfree_trace(
     // Pre-allocate per-step input buffers on both ranks so ZERO host-GPU sync occurs during the trace!
     struct StepBuf {{ int32_t *tok, *pos, *sl, *ri; int M, n_dec; std::vector<TP2RankState::PrefillSeg> psegs; }};
     std::vector<StepBuf> bufs[2];
-    std::vector<int32_t> btbl(128 * 128, 0);
-    for (int b = 0; b < 128 * 128; ++b) btbl[b] = b % 4096;
+    int mbpr = h->ranks[0].max_blocks_per_req;
+    std::vector<int32_t> btbl(128 * mbpr, 0);
+    for (int b = 0; b < 128 * mbpr; ++b) btbl[b] = b % 4096;
 
     for (int r = 0; r < 2; ++r) {{
         TIMELY_HIP_CHECK(hipSetDevice(h->devs[r]));
@@ -761,7 +779,7 @@ int timely_tp2_generate_batch(
     TimelyTP2Handle* h, const int32_t* flat_prompts, const int32_t* prompt_offsets,
     int num_reqs, int max_new, int32_t* out_toks, double* out_total_ms
 ) {{
-    int max_blks = 128;
+    int max_blks = h->ranks[0].max_blocks_per_req;
     std::vector<int32_t> btbl(128 * max_blks, 0);
     int next_blk = 0;
     std::vector<int> req_len(num_reqs), req_blk_cnt(num_reqs, 0);
@@ -844,6 +862,162 @@ int timely_tp2_generate_batch(
     }}
     *out_total_ms = (now_us() - t0) / 1000.0;
     return num_reqs * max_new;
+}}
+
+/* Round 5 Audit P1-4 (Paper Fig. 12): Colocated TP=2 Mixed Traffic (B=32 ctx=512 Decode + 8K Prefill).
+ * chunk_size == 512 -> Chunked Prefill (each step packs B=32 decode + 512 prefill = 544 toks w/ adaptive NB=2).
+ * chunk_size >= prefill_len -> Unchunked Prefill (full 8K prefill runs in 1024-tok slices before next decode step).
+ */
+void timely_tp2_bench_mixed_colocated(
+    TimelyTP2Handle* h, int prefill_len, int dec_B, int dec_ctx, int chunk_size,
+    double* out_iso_p50, double* out_iso_p95, double* out_iso_max,
+    double* out_mix_p50, double* out_mix_p95, double* out_mix_max,
+    double* out_prefill_ttft_ms
+) {{
+    int mbpr = h->ranks[0].max_blocks_per_req;
+    std::vector<int32_t> btbl(128 * mbpr, 0);
+    // Req 0: blocks [0..575] for up to 8K prefill; Reqs 1..dec_B: disjoint 40-block pools starting at 600
+    for (int b = 0; b < 576 && b < mbpr; ++b) btbl[b] = b;
+    for (int r = 1; r <= dec_B; ++r) {{
+        int base = 600 + (r - 1) * 40;
+        for (int b = 0; b < 40; ++b) btbl[(size_t)r * mbpr + b] = (base + b) % 4096;
+    }}
+    for (int rk = 0; rk < 2; ++rk) {{
+        TIMELY_HIP_CHECK(hipSetDevice(h->devs[rk]));
+        TIMELY_HIP_CHECK(hipMemcpy(h->ranks[rk].d_block_tables, btbl.data(), btbl.size() * 4, hipMemcpyHostToDevice));
+    }}
+
+    auto run_step = [&](const std::vector<int32_t>& toks, const std::vector<int32_t>& pos,
+                        const std::vector<int32_t>& sl, const std::vector<int32_t>& ri,
+                        const std::vector<int32_t>& sr, const std::vector<int32_t>& sq,
+                        int n_dec, const std::vector<TP2RankState::PrefillSeg>& psegs) -> double {{
+        int M = (int)toks.size();
+        int ns = (int)sr.size();
+        bool use_nb2 = (M >= CFG_NB_SWITCH);
+        double t0 = now_us();
+        for (int rk = 0; rk < 2; ++rk) {{
+            hipStream_t st = use_nb2 ? h->ranks[rk].s_comp_part : h->ranks[rk].s_full;
+            h->ranks[rk].upload_batch(toks, pos, sl, ri, {{}}, sr, sq, n_dec, psegs, st);
+        }}
+        std::thread a([&]() {{
+            if (use_nb2) h->ranks[0].run_nb2(M, true, ns, h->ranks[0].d_tok_ids, h->ranks[0].d_positions, h->ranks[0].d_slots, h->ranks[0].d_req_idx);
+            else h->ranks[0].run_nb1(M, ns, h->ranks[0].d_tok_ids, h->ranks[0].d_positions, h->ranks[0].d_slots, h->ranks[0].d_req_idx);
+        }});
+        std::thread b([&]() {{
+            if (use_nb2) h->ranks[1].run_nb2(M, true, ns, h->ranks[1].d_tok_ids, h->ranks[1].d_positions, h->ranks[1].d_slots, h->ranks[1].d_req_idx);
+            else h->ranks[1].run_nb1(M, ns, h->ranks[1].d_tok_ids, h->ranks[1].d_positions, h->ranks[1].d_slots, h->ranks[1].d_req_idx);
+        }});
+        a.join(); b.join(); h->sync_all();
+        return (now_us() - t0) / 1000.0;
+    }};
+
+    auto make_dec_only = [&](int step_off, std::vector<int32_t>& toks, std::vector<int32_t>& pos,
+                             std::vector<int32_t>& sl, std::vector<int32_t>& ri,
+                             std::vector<int32_t>& sr, std::vector<int32_t>& sq) {{
+        toks.assign(dec_B, 777); pos.resize(dec_B); sl.resize(dec_B); ri.resize(dec_B);
+        sr.resize(dec_B); sq.resize(dec_B);
+        int p = dec_ctx + (step_off % 32);
+        for (int i = 0; i < dec_B; ++i) {{
+            ri[i] = 1 + i; pos[i] = p;
+            int pb = btbl[(size_t)(1 + i) * mbpr + (p / CFG_BLOCK_SIZE)];
+            sl[i] = pb * CFG_BLOCK_SIZE + (p % CFG_BLOCK_SIZE);
+            sr[i] = i; sq[i] = i;
+        }}
+    }};
+
+    // 1. Warmup + Isolated B=32 ctx=512 decode baseline (24 steps)
+    std::vector<int32_t> dt, dp, ds, dr, dsr, dsq;
+    std::vector<TP2RankState::PrefillSeg> empty_seg;
+    for (int w = 0; w < 4; ++w) {{
+        make_dec_only(w, dt, dp, ds, dr, dsr, dsq);
+        (void)run_step(dt, dp, ds, dr, dsr, dsq, dec_B, empty_seg);
+    }}
+    std::vector<double> iso_ms;
+    for (int s = 0; s < 24; ++s) {{
+        make_dec_only(s, dt, dp, ds, dr, dsr, dsq);
+        iso_ms.push_back(run_step(dt, dp, ds, dr, dsr, dsq, dec_B, empty_seg));
+    }}
+
+    // 2. Mixed Traffic: 48 decode steps with 2 x 8K Prefill arrivals (at step 4 and step 28)
+    std::vector<double> mix_ms;
+    std::vector<double> pre_ttfts;
+    int pre_remaining = 0;
+    int pre_pos = 0;
+    double pre_start_us = 0.0;
+    bool chunked = (chunk_size > 0 && chunk_size < prefill_len);
+
+    // Warmup one mixed/prefill step shape
+    {{
+        int wc = chunked ? chunk_size : 1024;
+        std::vector<int32_t> wt(wc, 555), wp(wc), ws(wc), wr(wc, 0), wsr = {{wc - 1}}, wsq = {{0}};
+        for (int i = 0; i < wc; ++i) {{ wp[i] = i; ws[i] = i; }}
+        std::vector<TP2RankState::PrefillSeg> wseg = {{{{0, 0, wc, 0}}}};
+        (void)run_step(wt, wp, ws, wr, wsr, wsq, 0, wseg);
+    }}
+
+    for (int step = 0; step < 48; ++step) {{
+        if (step == 4 || step == 28) {{
+            pre_remaining = prefill_len;
+            pre_pos = 0;
+            pre_start_us = now_us();
+        }}
+        if (pre_remaining > 0 && !chunked) {{
+            // Unchunked 8K Prefill stalls active B=32 decode until the entire 8K prefill finishes!
+            double stall_ms = 0.0;
+            while (pre_remaining > 0) {{
+                int take = std::min(1024, pre_remaining);
+                std::vector<int32_t> pt(take, 666), pp(take), ps(take), pr(take, 0);
+                for (int i = 0; i < take; ++i) {{ pp[i] = pre_pos + i; ps[i] = pre_pos + i; }}
+                std::vector<int32_t> psr, psq;
+                if (pre_remaining == take) {{ psr.push_back(take - 1); psq.push_back(0); }}
+                std::vector<TP2RankState::PrefillSeg> pseg = {{{{0, 0, take, pre_pos}}}};
+                stall_ms += run_step(pt, pp, ps, pr, psr, psq, 0, pseg);
+                pre_pos += take;
+                pre_remaining -= take;
+            }}
+            pre_ttfts.push_back((now_us() - pre_start_us) / 1000.0);
+            // Next decode token arrives after stall + decode step!
+            make_dec_only(step, dt, dp, ds, dr, dsr, dsq);
+            double d_ms = run_step(dt, dp, ds, dr, dsr, dsq, dec_B, empty_seg);
+            mix_ms.push_back(stall_ms + d_ms);
+        }} else if (pre_remaining > 0 && chunked) {{
+            // Chunked Prefill: pack B=32 decode tokens + chunk_size prefill tokens in the same step!
+            make_dec_only(step, dt, dp, ds, dr, dsr, dsq);
+            int take = std::min(chunk_size, pre_remaining);
+            int off = (int)dt.size();
+            for (int i = 0; i < take; ++i) {{
+                dt.push_back(666); dp.push_back(pre_pos + i);
+                ds.push_back(pre_pos + i); dr.push_back(0);
+            }}
+            if (pre_remaining == take) {{
+                dsr.push_back(off + take - 1);
+                dsq.push_back(dec_B);
+            }}
+            std::vector<TP2RankState::PrefillSeg> pseg = {{{{0, off, take, pre_pos}}}};
+            double s_ms = run_step(dt, dp, ds, dr, dsr, dsq, dec_B, pseg);
+            mix_ms.push_back(s_ms);
+            pre_pos += take;
+            pre_remaining -= take;
+            if (pre_remaining == 0) {{
+                pre_ttfts.push_back((now_us() - pre_start_us) / 1000.0);
+            }}
+        }} else {{
+            make_dec_only(step, dt, dp, ds, dr, dsr, dsq);
+            mix_ms.push_back(run_step(dt, dp, ds, dr, dsr, dsq, dec_B, empty_seg));
+        }}
+    }}
+
+    std::sort(iso_ms.begin(), iso_ms.end());
+    std::sort(mix_ms.begin(), mix_ms.end());
+    *out_iso_p50 = iso_ms[iso_ms.size() / 2];
+    *out_iso_p95 = iso_ms[std::min(iso_ms.size() - 1, (size_t)(iso_ms.size() * 0.95))];
+    *out_iso_max = iso_ms.back();
+    *out_mix_p50 = mix_ms[mix_ms.size() / 2];
+    *out_mix_p95 = mix_ms[std::min(mix_ms.size() - 1, (size_t)(mix_ms.size() * 0.95))];
+    *out_mix_max = mix_ms.back();
+    double ttft_sum = 0.0;
+    for (double x : pre_ttfts) ttft_sum += x;
+    *out_prefill_ttft_ms = pre_ttfts.empty() ? 0.0 : (ttft_sum / pre_ttfts.size());
 }}
 
 }} // extern "C"
@@ -1049,8 +1223,8 @@ struct P1D1Node {{
         float alpha = 1.0f, beta = 0.0f;
         TIMELY_HIPBLAS_CHECK(hipblasGemmEx(
             blas, HIPBLAS_OP_T, HIPBLAS_OP_N, N, M, K, &alpha,
-            B, HIP_R_16BF, K, A, HIP_R_16BF, K, &beta,
-            C, HIP_R_16BF, ldc, HIP_R_32F, HIPBLAS_GEMM_DEFAULT));
+            B, HIPBLAS_R_16B, K, A, HIPBLAS_R_16B, K, &beta,
+            C, HIPBLAS_R_16B, ldc, HIPBLAS_R_32F, HIPBLAS_GEMM_DEFAULT));
     }}
 
     void run_qkv_proj(int ln, const FullLayerWeights& lw, const hip_bfloat16* x_in, hip_bfloat16* out_qkv) {{
@@ -1365,6 +1539,51 @@ void timely_1p1d_concurrent_interference_batched(
     *out_iso_p95 = iso_ms[std::min(iso_ms.size() - 1, (size_t)(iso_ms.size() * 0.95))];
     *out_conc_p50 = conc_ms[conc_ms.size() / 2];
     *out_conc_p95 = conc_ms[std::min(conc_ms.size() - 1, (size_t)(conc_ms.size() * 0.95))];
+    *out_conc_steps = (int)conc_ms.size();
+}}
+
+void timely_1p1d_concurrent_interference_full(
+    Timely1P1DHandle* h, int prefill_len, int dec_ctx_len, int batch_B, int stream_g1,
+    double* out_iso_p50, double* out_iso_p95, double* out_iso_max,
+    double* out_conc_p50, double* out_conc_p95, double* out_conc_max,
+    double* out_avg_pre_ms, double* out_avg_wait_ms, int* out_conc_steps
+) {{
+    for (int w = 0; w < 4; ++w) h->node_d.run_decode_batch(batch_B, dec_ctx_len);
+    std::vector<double> iso_ms, conc_ms;
+    for (int s = 0; s < 24; ++s) {{
+        double t0 = now_us();
+        h->node_d.run_decode_batch(batch_B, dec_ctx_len + (s % 32));
+        iso_ms.push_back((now_us() - t0) / 1000.0);
+    }}
+    std::vector<int32_t> p(prefill_len, 888);
+    std::atomic<bool> pre_done{{false}};
+    double pre_sum = 0.0, wait_sum = 0.0;
+    std::thread pre_thr([&]() {{
+        for (int k = 0; k < 4; ++k) {{
+            double pre_c = 0.0, wait_c = 0.0; int32_t ft_c = 0;
+            timely_1p1d_prefill_and_transfer(h, p.data(), prefill_len, stream_g1, &pre_c, &wait_c, &ft_c);
+            pre_sum += pre_c; wait_sum += wait_c;
+        }}
+        pre_done.store(true);
+    }});
+    int step = 0;
+    while (!pre_done.load()) {{
+        double t0 = now_us();
+        h->node_d.run_decode_batch(batch_B, dec_ctx_len + (step % 32));
+        conc_ms.push_back((now_us() - t0) / 1000.0);
+        ++step;
+    }}
+    pre_thr.join();
+    std::sort(iso_ms.begin(), iso_ms.end());
+    std::sort(conc_ms.begin(), conc_ms.end());
+    *out_iso_p50 = iso_ms[iso_ms.size() / 2];
+    *out_iso_p95 = iso_ms[std::min(iso_ms.size() - 1, (size_t)(iso_ms.size() * 0.95))];
+    *out_iso_max = iso_ms.back();
+    *out_conc_p50 = conc_ms[conc_ms.size() / 2];
+    *out_conc_p95 = conc_ms[std::min(conc_ms.size() - 1, (size_t)(conc_ms.size() * 0.95))];
+    *out_conc_max = conc_ms.back();
+    *out_avg_pre_ms = pre_sum / 4.0;
+    *out_avg_wait_ms = wait_sum / 4.0;
     *out_conc_steps = (int)conc_ms.size();
 }}
 

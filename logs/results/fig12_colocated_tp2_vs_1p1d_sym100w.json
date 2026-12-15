@@ -1,0 +1,151 @@
+{
+  "benchmark": "Paper Fig. 12: Symmetric 100W (HCU 2 + HCU 3) Colocated TP=2 vs 1P1D Mixed Traffic (B=32 ctx=512 + 8K Prefill)",
+  "model": "Qwen3-8B (real BF16 weights, MMAC FlashAttention-2)",
+  "devices": [
+    2,
+    3
+  ],
+  "power_domain": "symmetric_100W_both_cards",
+  "colocated_tp2": {
+    "devs": [
+      2,
+      3
+    ],
+    "power_domain": "symmetric_100W",
+    "unchunked_8k": {
+      "chunk_size": 8192,
+      "isolated_b32_p50_tpot_ms": 63.73,
+      "isolated_b32_p95_tpot_ms": 65.5,
+      "isolated_b32_max_tpot_ms": 66.17,
+      "mixed_b32_p50_tpot_ms": 64.01,
+      "mixed_b32_p95_tpot_ms": 66.48,
+      "mixed_b32_max_tpot_ms": 2662.62,
+      "p95_tpot_inflation_x": 1.02,
+      "max_tpot_inflation_x": 40.24,
+      "prefill_8k_ttft_ms": 2596.08
+    },
+    "chunked_512": {
+      "chunk_size": 512,
+      "isolated_b32_p50_tpot_ms": 64.01,
+      "isolated_b32_p95_tpot_ms": 66.5,
+      "isolated_b32_max_tpot_ms": 66.77,
+      "mixed_b32_p50_tpot_ms": 270.12,
+      "mixed_b32_p95_tpot_ms": 384.32,
+      "mixed_b32_max_tpot_ms": 710.24,
+      "p95_tpot_inflation_x": 5.78,
+      "max_tpot_inflation_x": 10.64,
+      "prefill_8k_ttft_ms": 5175.21
+    }
+  },
+  "disaggregated_1p1d": {
+    "dev_p": 2,
+    "dev_d": 3,
+    "power_domain": "symmetric_100W",
+    "p2p_capable": true,
+    "prompts_sweep": [
+      {
+        "prompt_len": 4096,
+        "tok_match": true,
+        "bulk_g36": {
+          "prefill_ms": 1728.05,
+          "kv_wait_ms": 45.63,
+          "ttft_ms": 1773.68
+        },
+        "stream_g1": {
+          "prefill_ms": 1726.16,
+          "kv_wait_ms": 0.0,
+          "ttft_ms": 1726.16
+        },
+        "wait_reduction_pct": 100.0
+      },
+      {
+        "prompt_len": 8192,
+        "tok_match": true,
+        "bulk_g36": {
+          "prefill_ms": 3907.5,
+          "kv_wait_ms": 90.53,
+          "ttft_ms": 3998.03
+        },
+        "stream_g1": {
+          "prefill_ms": 3910.86,
+          "kv_wait_ms": 0.0,
+          "ttft_ms": 3910.86
+        },
+        "wait_reduction_pct": 100.0
+      },
+      {
+        "prompt_len": 16384,
+        "tok_match": true,
+        "bulk_g36": {
+          "prefill_ms": 9640.08,
+          "kv_wait_ms": 183.26,
+          "ttft_ms": 9823.34
+        },
+        "stream_g1": {
+          "prefill_ms": 9641.71,
+          "kv_wait_ms": 0.0,
+          "ttft_ms": 9641.71
+        },
+        "wait_reduction_pct": 100.0
+      }
+    ],
+    "mixed_b32_8k": {
+      "bulk_g36": {
+        "concurrent_decode_steps_measured": 177,
+        "isolated_b32_p50_tpot_ms": 90.38,
+        "isolated_b32_p95_tpot_ms": 90.87,
+        "isolated_b32_max_tpot_ms": 92.7,
+        "mixed_b32_p50_tpot_ms": 90.53,
+        "mixed_b32_p95_tpot_ms": 92.75,
+        "mixed_b32_max_tpot_ms": 93.67,
+        "p95_delta_pct": 2.07,
+        "prefill_8k_compute_ms": 3908.66,
+        "prefill_8k_kv_wait_ms": 90.7,
+        "prefill_8k_ttft_ms": 3999.35
+      },
+      "stream_g1": {
+        "concurrent_decode_steps_measured": 173,
+        "isolated_b32_p50_tpot_ms": 90.35,
+        "isolated_b32_p95_tpot_ms": 90.93,
+        "isolated_b32_max_tpot_ms": 92.74,
+        "mixed_b32_p50_tpot_ms": 90.58,
+        "mixed_b32_p95_tpot_ms": 92.57,
+        "mixed_b32_max_tpot_ms": 93.73,
+        "p95_delta_pct": 1.8,
+        "prefill_8k_compute_ms": 3910.8,
+        "prefill_8k_kv_wait_ms": 0.0,
+        "prefill_8k_ttft_ms": 3910.8
+      }
+    }
+  },
+  "side_by_side_summary": {
+    "colocated_tp2_unchunked": {
+      "b32_p50_tpot_ms": 64.01,
+      "b32_p95_tpot_ms": 66.48,
+      "b32_max_tpot_ms": 2662.62,
+      "prefill_8k_ttft_ms": 2596.08
+    },
+    "colocated_tp2_chunked_512": {
+      "b32_p50_tpot_ms": 270.12,
+      "b32_p95_tpot_ms": 384.32,
+      "b32_max_tpot_ms": 710.24,
+      "prefill_8k_ttft_ms": 5175.21
+    },
+    "1p1d_bulk_g36": {
+      "b32_p50_tpot_ms": 90.53,
+      "b32_p95_tpot_ms": 92.75,
+      "b32_max_tpot_ms": 93.67,
+      "prefill_8k_ttft_ms": 3999.35,
+      "prefill_8k_kv_wait_ms": 90.7
+    },
+    "1p1d_stream_g1": {
+      "b32_p50_tpot_ms": 90.58,
+      "b32_p95_tpot_ms": 92.57,
+      "b32_max_tpot_ms": 93.73,
+      "prefill_8k_ttft_ms": 3910.8,
+      "prefill_8k_kv_wait_ms": 0.0
+    },
+    "1p1d_stream_vs_colocated_chunked_p95_tpot_speedup_x": 4.15,
+    "1p1d_stream_vs_colocated_unchunked_max_tpot_speedup_x": 28.41
+  }
+}
