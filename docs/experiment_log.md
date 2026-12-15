@@ -173,3 +173,35 @@ Every iteration records: Git commit goal, what was implemented/changed, exact co
 ### Iteration 15 — Final Scorecard, Documentation Rewrite, & `--verify-docs` Gate
 - Upgraded `benchmarks/run_reproduction.py` with Round 2 forbidden-stale-claim checks and required JSON-grounded assertions across all 14 JSON artifacts.
 - Rewrote `docs/reproduction_report.md`, `README.md`, `docs/paper_audit.md`, and `docs/experiment_log.md`; verified `--verify-docs` **PASSED** and `49/49` compiler tests **PASSED**.
+
+
+---
+
+## Round 3 First-Principles Audit Closure (Iterations 16–21)
+
+### Iteration 16 (Commit `85abce4`) — Verified Hardware Calibration (`P0-2`) & `<50 ms` Deduped Natural 36-Layer Schedule Search (`P1-7`)
+- Aligned `src/specs/hardware/{k500sm_1x,k500sm_2x_pcie,k500sm_4x_pcie,k500sm_1p1d}.py` to exact `logs/results/k500sm_calibration.json` measurements (`746.43 GB/s`, `97.11 TFLOP/s`, `13.46 GB/s`, `59.4 µs`).
+- Removed synthetic `"deadlock_cycle"` and duplicate `NB=1` candidates in `src/timelyrt/passes/cost_model.py`; optimized `presburger.py`, `time_expr.py`, and `checker.py` + Paper §4.3 layer induction → **`468`** natural candidates / **`90`** unique skeletons / **`440` pruned (`94.02%`)** / **`28` unique valid** in **`42.61 ms`** static check + **`0.36 ms`** rank (`311.27 ms` unrolled 36L, 100% identical pruning mask).
+- Hardened `verify_docs()` in `benchmarks/run_reproduction.py` to enforce exact calibration numbers, ban stale claims, and verify disk existence of EVERY referenced repo file path.
+
+### Iteration 17 (Commit `2f1343e`) — Complete Full-128-Expert `MoE EP=2` with Independent CPU Reference Parity (`P0-1`)
+- Built AST-driven `src/timelyrt/backends/emit_moe_cpp.py` executing complete peer activation/output exchange across **all 128 experts** (zero dropped remote experts), race-free staggered `NB=2` microbatching (`permute → event → ncclSend`), and CU-masked `s_exp[0..3]` (`104/16` CUs).
+- Verified against an independent CPU FP32 Full-128-Expert Top-8 reference across both ranks (`serial_vs_ref128 = 0.000000`, `bucketed_vs_ref128 = 0.000000`, `nb2_vs_ref128 = 0.000216`).
+- Real `HCU 2 + HCU 3` 48-layer sweep (`M=64..1024`, shuffled Zipf skew `2.30×–2.75×`): `nb1_bucketed` achieves **`1.14×–1.43×`** over serial, while `NB=2` reads local expert weights twice (`0.76×–0.93×`), confirming why the analytical cost model picks `nb1_bucketed` at `M <= 1024`.
+
+### Iteration 18 (Commit `96e72dc`) — Single-Kernel On-Chip `gfx928` MMAC FlashAttention-2, Real `s_h2d` Overlap & `1P1D` `B=32` Interference (`P1-5` & `P1-6`)
+- Implemented single-kernel on-chip LDS/register fused causal GQA FlashAttention-2 using Hygon `gfx928` native `__builtin_amdgcn_mmac_f32_16x16x16bf16` (`0 MiB` global HBM scratch, 1 kernel launch/layer):
+  - `1P1D` 300W Prefill cut to **`4K: 897.8 ms`**, **`8K: 1,996.9 ms`**, **`16K: 4,818.2 ms`** (`29.5×` faster than un-tiled), `100.0%` KV wait hidden (`178.30 → 0.00 ms`), 5-granularity sweep `G ∈ {1, 4, 9, 18, 36}`, and sustained concurrent decode interference `+0.45%` p95 (`B=1`, `176` steps) & **`+0.44%`** p95 (`B=32, ctx=512`, `89` steps).
+  - Table 3 (`19.7 GiB`) physical working memory dropped from `116.0 → 98.0 MiB` (`0 MiB` FlashAttn scratch), raising KV capacity to **`28,896` tokens** (`+22.4%` vs SGLang `23,608`, `+31.3%` vs vLLM `22,000`).
+- Wired double-buffered `d_block_tables[2]` + `d_meta_ring[2]` onto dedicated `s_h2d` + `ev_h2d_done[slot]` (`P1-5`), dropping `LEAD=1` GPU bubble to **`12.01–12.30 µs`** across `B=1..64` (`9.3×–11.4×` reduction vs `LEAD=0`).
+
+### Iteration 19 (Commit `6bf9262`) — AST-Driven Hybrid `Qwen3.5-27B`, Auto 3-State Prefix Cache, `B=4` Batched Decode & Real External Baselines (`P1-4`)
+- Upgraded `emit_hybrid_cpp.py` to be 100% AST-driven from `host_ir.layer_blocks` (verified in `test_ast_to_codegen_fidelity.py`), templated single-kernel MMAC FlashAttention-2 to `DH=256`, added dynamic zero-leak paged KV allocator (`7,930 → 7,930`), automatic token-hash 3-state Prefix Cache, and batched `B=4` decode.
+- Real `50.10 GiB` `/models/Qwen3.8-27B` on 300W `HCU 0`: **`EXACT_VS_HF=True`**, **`126,880`** actual KV tokens (**`6.74×`** vLLM `0.18.1`'s `18,816` tokens, **`3.27×`** equal-pool uniform 64L), **`12.24×`** automatic Prefix-Agent TTFT speedup (`3,656.10 → 298.78 ms`, `0.52 ms` GPU snap clone — **`2.82×`** lower than vLLM's `841.99 ms`), `B=1` decode TPOT `115.89 ms` (`1.19×` faster than vLLM's `137.95 ms`), and `B=4` batched decode (`4/4` auto hits, exact parity vs `B=1`). SGLang `0.5.18` DTK 26.04 startup failure (`AttributeError: _C.rms_norm`) authentically captured in `logs/results/hybrid_27b_sglang_baseline.json`.
+
+### Iteration 20 (Commit `c7a8fd3`) — Symmetric 3-Way Online Poisson + 72-Req Parity (`P0-3`) & 5-Deployment 27-Candidate Fig. 14b Oracle (`P1-8`)
+- Enforced identical startup graph capture + identical 16-request mixed-length warmup across TimelyRT, SGLang `0.5.18`, and vLLM `0.18.1` (`online_poisson_{timelyrt,sglang,vllm}_8b.json`): eliminated cold Triton JIT spikes (`rate=2.0/4.0/8.0` monotonic), TimelyRT beats SGLang across all 3 rates (`141.9/185.8/271.2` vs `129.7/175.4/255.1 tok/s`; p95 TTFT `197.1/233.8/265.7` vs `258.7/253.8/287.9 ms`), **`100.0%` (`72/72`)** first-token parity vs SGLang (`95.83%` vs vLLM, identical to SGLang vs vLLM).
+- Expanded `bench_fig14b_oracle.py` to **5 real deployments / 27 hardware candidates** (`1×8B`, `1×0.6B`, `TP=2 8B` 5 CU masks, `1P1D 8B` 5 granularities, `MoE EP=2` 5 schedules) → **`99.88%`** mean real-GPU Oracle!
+
+### Iteration 21 — Final Hardened `--verify-docs` Gate, Full Documentation Alignment & Cluster Sync
+- Rewrote `README.md`, `docs/reproduction_report.md`, `docs/paper_audit.md`, and `docs/experiment_log.md` with exact `k500sm_calibration.json` numbers, verified file paths, transparent `static_check_ms` & `rank_ms`, and every Round 3 hardware result; verified `--verify-docs` **PASSED** and `49/49` tests **PASSED**.

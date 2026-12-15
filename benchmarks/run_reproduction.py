@@ -51,10 +51,13 @@ def build_scorecard() -> dict[str, Any]:
     tp2 = _load("tp2_pcie_overlap_k500sm.json") or {}
     p1d1 = _load("1p1d_streaming_k500sm.json") or {}
     hyb = _load("hybrid_27b_k500sm.json") or {}
+    hyb_vllm = _load("hybrid_27b_vllm_baseline.json") or {}
+    hyb_sgl = _load("hybrid_27b_sglang_baseline.json") or {}
     moe = _load("moe_ep2_k500sm.json") or {}
     pois_tr = _load("online_poisson_timelyrt_8b.json") or {}
     pois_sg = _load("online_poisson_sglang_8b.json") or {}
     pois_vl = _load("online_poisson_vllm_8b.json") or {}
+    pois_sum = _load("online_poisson_3way_summary.json") or {}
     fig14b = _load("fig14b_multi_deploy_oracle.json") or {}
 
     tr_06 = single.get("fig13d_qwen3_06b_regimes", {})
@@ -169,7 +172,9 @@ def build_scorecard() -> dict[str, Any]:
             "search_ms": search_36l["total_search_ms"],
         },
         "fig14b_multi_deploy_oracle": {
-            "mean_pct_gpu_oracle_across_4_deployments": fig14b.get("mean_pct_gpu_oracle_across_4_deployments"),
+            "num_deployments": fig14b.get("num_deployments", len(fig14b.get("deployments", []))),
+            "total_candidates_measured": fig14b.get("total_candidates_measured"),
+            "mean_pct_gpu_oracle_across_5_deployments": fig14b.get("mean_pct_gpu_oracle_across_5_deployments"),
             "deployments": [
                 {
                     "deployment": d["deployment"],
@@ -253,9 +258,11 @@ def build_scorecard() -> dict[str, Any]:
             "warm_c64_vllm": vllm_8b.get("warm_shared_prefix", {}).get("64", {}).get("output_tput_tok_s"),
         },
         "fig8_online_poisson_3way_41_6g": {
-            "timelyrt": pois_tr.get("rates", {}),
-            "sglang": pois_sg.get("rates", {}),
-            "vllm": pois_vl.get("rates", {}),
+            "symmetric_warmup": pois_tr.get("symmetric_warmup"),
+            "greedy_parity_across_72_requests": pois_sum.get("greedy_parity_across_72_requests", {}),
+            "timelyrt": {k: {fk: fv for fk, fv in v.items() if fk != "token_prefixes_16"} for k, v in pois_tr.get("rates", {}).items()},
+            "sglang": {k: {fk: fv for fk, fv in v.items() if fk != "token_prefixes_16"} for k, v in pois_sg.get("rates", {}).items()},
+            "vllm": {k: {fk: fv for fk, fv in v.items() if fk != "token_prefixes_16"} for k, v in pois_vl.get("rates", {}).items()},
         },
         "tp2_real_weights_hcu2_3": {
             "weights_gib_per_rank": tp2_hw.get("weights_gib_per_rank"),
@@ -289,10 +296,14 @@ def build_scorecard() -> dict[str, Any]:
                 None,
             ),
             "concurrent_decode_512": p1d1.get("concurrent_decode_512", {}),
+            "concurrent_decode_b32_512": p1d1.get("concurrent_decode_b32_512", {}),
+            "granularity_sweep_8k": p1d1.get("granularity_sweep_8k", {}),
         },
         "hybrid_27b_native_compiled_64layer": {
             "phys_weights_gib_measured": hyb.get("phys_weights_gib_measured"),
             "phys_working_mem_mib_measured": hyb.get("phys_working_mem_mib_measured"),
+            "allocated_kv_tokens_actual": hyb.get("allocated_kv_tokens_actual"),
+            "dynamic_kv_allocator_zero_leak": hyb.get("dynamic_kv_allocator_zero_leak"),
             "exact_token_match_vs_hf": hyb.get("parity_vs_huggingface_64layer", {}).get("exact_token_match_vs_hf"),
             "kv_capacity_gain_x": hyb.get("honest_capacity_k500sm_64g", {}).get("kv_capacity_gain_x"),
             "timely_kv_tokens": hyb.get("honest_capacity_k500sm_64g", {}).get("timely_kv_tokens"),
@@ -303,6 +314,17 @@ def build_scorecard() -> dict[str, Any]:
             "snap_clone_d2d_ms": hyb_pa.get("snap_clone_d2d_ms"),
             "snap_suffix_ttft_ms": hyb_pa.get("snap_restore_plus_64tok_suffix_ttft_ms"),
             "native_decode_tpot_ms": hyb_pa.get("native_64layer_decode_tpot_ms"),
+            "batched_decode_b4": hyb.get("batched_decode_b4", {}),
+            "vllm_baseline_27b": {
+                "supported": hyb_vllm.get("supported"),
+                "available_kv_cache_gib": hyb_vllm.get("available_kv_cache_gib"),
+                "kv_capacity_tokens": hyb_vllm.get("kv_capacity_tokens"),
+                "metrics": hyb_vllm.get("metrics", {}),
+            },
+            "sglang_baseline_27b": {
+                "supported": hyb_sgl.get("supported"),
+                "returncode": hyb_sgl.get("returncode"),
+            },
         },
         "moe_ep2_ragged_exact": {
             "weights_source": moe.get("weights_source"),
@@ -413,16 +435,20 @@ def verify_docs(scorecard: dict[str, Any]) -> Tuple[bool, List[str]]:
         (f"{tp2['avg_pct_gpu_oracle']:.2f}%", "TP=2 real-weight GPU oracle %"),
         (f"{tp2['adaptive_mean_ms']:.2f}", "TP=2 sync-free adaptive trace mean ms"),
         (f"{tp2['timelyrt_e2e_cold_unique']['64']['output_tput_tok_s']:.1f}", "TP=2 E2E C=64 TimelyRT tok/s"),
-        (f"{p1d1['prefill_4k_ms']:,.1f}", "1P1D 300W FlashAttn2 4K prefill ms"),
+        (f"{p1d1['prefill_4k_ms']:,.1f}", "1P1D 300W MMAC FlashAttn2 4K prefill ms"),
+        (f"{p1d1['prefill_16k_ms']:,.1f}", "1P1D 300W MMAC FlashAttn2 16K prefill ms"),
         (f"{p1d1['wait_16k_bulk_vs_stream_ms'][0]:.2f}", "1P1D 16K bulk wait ms"),
-        (f"{hyb['end_to_end_ttft_speedup_x']:.2f}", "Native Hybrid 27B 64-layer TTFT speedup"),
-        (f"{hyb['snap_suffix_ttft_ms']:.2f}", "Native Hybrid 27B 64-layer snap+suffix TTFT ms"),
+        (f"{p1d1['concurrent_decode_b32_512']['p95_delta_pct']:.2f}", "1P1D B=32 concurrent decode p95 delta %"),
+        (f"{hyb['end_to_end_ttft_speedup_x']:.2f}", "Native Hybrid 27B 64-layer auto-prefix TTFT speedup"),
+        (f"{hyb['snap_suffix_ttft_ms']:.2f}", "Native Hybrid 27B 64-layer auto-hit TTFT ms"),
         (f"{hyb['kv_capacity_gain_x']:.2f}", "Native Hybrid 27B honest KV capacity gain"),
+        (f"{hyb['vllm_baseline_27b']['kv_capacity_tokens']:,}", "Hybrid 27B vLLM 0.18.1 real KV tokens"),
         (f"{moe['bucketed_speedup_range'][1]:.2f}", "MoE exact ragged bucketed peak speedup"),
         (f"{moe['nb2_overlap_speedup_range'][1]:.2f}", "MoE exact NB=2 overlap speedup"),
         (f"{s36['total_candidates']}", "Full-depth 36-layer L1 schedule space count"),
         (f"{s36['pruned_pct']:.2f}", "Full-depth 36-layer static pruning pct"),
-        (f"{f14['mean_pct_gpu_oracle_across_4_deployments']:.2f}%", "Fig. 14b 4-deploy real GPU Oracle mean %"),
+        ("static_check_ms", "Transparent disclosure of static_check_ms and rank_ms"),
+        (f"{f14['mean_pct_gpu_oracle_across_5_deployments']:.2f}%", "Fig. 14b 5-deploy real GPU Oracle mean %"),
     ]
     for needle, desc in required_report:
         if not _has_num(report, needle):
@@ -434,7 +460,7 @@ def verify_docs(scorecard: dict[str, Any]) -> Tuple[bool, List[str]]:
         (f"{tp2['avg_pct_gpu_oracle']:.2f}%", "TP=2 real-weight GPU oracle %"),
         (f"{hyb['end_to_end_ttft_speedup_x']:.2f}", "Native Hybrid 27B real TTFT speedup"),
         (f"{s06['stop_c64_timelyrt']:,.1f}", "Qwen3-0.6B UTF-8 Stop-String C=64 TimelyRT tok/s"),
-        (f"{f14['mean_pct_gpu_oracle_across_4_deployments']:.2f}%", "Fig. 14b 4-deploy real GPU Oracle mean %"),
+        (f"{f14['mean_pct_gpu_oracle_across_5_deployments']:.2f}%", "Fig. 14b 5-deploy real GPU Oracle mean %"),
     ]
     for needle, desc in required_readme:
         if not _has_num(readme, needle):
