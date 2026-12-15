@@ -408,22 +408,48 @@ public:
         hipblasLtMatmulPreferenceCreate(&pref);
         hipblasLtMatmulPreferenceSetAttribute(pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
                                               &workspace_bytes, sizeof(workspace_bytes));
-        hipblasLtMatmulHeuristicResult_t heur[4];
+        hipblasLtMatmulHeuristicResult_t heur[16];
         int ret_cnt = 0;
         hipblasStatus_t st = hipblasLtMatmulAlgoGetHeuristic(
-            handle, pl.desc, pl.layA, pl.layB, pl.layC, pl.layC, pref, 4, heur, &ret_cnt);
+            handle, pl.desc, pl.layA, pl.layB, pl.layC, pl.layC, pref, 16, heur, &ret_cnt);
         hipblasLtMatmulPreferenceDestroy(pref);
 
         const float alpha = 1.0f, beta = 0.0f;
         if (st == HIPBLAS_STATUS_SUCCESS && ret_cnt > 0) {
-            for (int k = 0; k < ret_cnt; ++k) {
+            hipEvent_t ev0 = nullptr, ev1 = nullptr;
+            hipEventCreate(&ev0);
+            hipEventCreate(&ev1);
+            float best_ms = 1e9f;
+            int best_k = -1;
+            int lim = (ret_cnt < 16) ? ret_cnt : 16;
+            for (int k = 0; k < lim; ++k) {
+                // Warmup once to load code object, then time 1 execution
                 if (hipblasLtMatmul(handle, pl.desc, &alpha, B, pl.layA, A, pl.layB,
                                     &beta, C, pl.layC, C, pl.layC,
-                                    &heur[k].algo, workspace, workspace_bytes, stream) == HIPBLAS_STATUS_SUCCESS) {
-                    pl.algo = heur[k].algo;
-                    pl.use_lt = true;
-                    break;
+                                    &heur[k].algo, workspace, workspace_bytes, stream) != HIPBLAS_STATUS_SUCCESS) {
+                    continue;
                 }
+                hipEventRecord(ev0, stream);
+                hipblasStatus_t rst = hipblasLtMatmul(
+                    handle, pl.desc, &alpha, B, pl.layA, A, pl.layB,
+                    &beta, C, pl.layC, C, pl.layC,
+                    &heur[k].algo, workspace, workspace_bytes, stream);
+                hipEventRecord(ev1, stream);
+                hipEventSynchronize(ev1);
+                if (rst == HIPBLAS_STATUS_SUCCESS) {
+                    float ms = 1e9f;
+                    hipEventElapsedTime(&ms, ev0, ev1);
+                    if (ms < best_ms) {
+                        best_ms = ms;
+                        best_k = k;
+                    }
+                }
+            }
+            hipEventDestroy(ev0);
+            hipEventDestroy(ev1);
+            if (best_k >= 0) {
+                pl.algo = heur[best_k].algo;
+                pl.use_lt = true;
             }
         }
         if (pl.use_lt) {

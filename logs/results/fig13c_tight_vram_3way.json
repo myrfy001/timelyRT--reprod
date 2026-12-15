@@ -23,8 +23,8 @@
   },
   "first_token_greedy_parity": {
     "total_requests": 132,
-    "timely_vs_sglang_pct": 100.0,
-    "timely_vs_vllm_pct": 100.0
+    "timely_vs_sglang_pct": 99.24,
+    "timely_vs_vllm_pct": 99.24
   },
   "cases": {
     "32": {
@@ -34,17 +34,17 @@
         "concurrency": 32,
         "peak_kv_tokens_needed": 20480,
         "total_output_tokens": 4096,
-        "wall_s": 19.251,
-        "output_tput_tok_s": 212.8,
-        "p50_ttft_ms": 2278.01,
-        "p95_ttft_ms": 4080.99,
-        "max_ttft_ms": 4347.67,
-        "p50_tpot_ms": 128.82,
-        "p95_tpot_ms": 136.51,
+        "wall_s": 11.79,
+        "output_tput_tok_s": 347.4,
+        "p50_ttft_ms": 1897.5,
+        "p95_ttft_ms": 3397.27,
+        "max_ttft_ms": 3582.04,
+        "p50_tpot_ms": 74.53,
+        "p95_tpot_ms": 83.21,
         "preemptions": 0,
-        "step_heap_allocs": 133077,
+        "step_heap_allocs": 137137,
         "timelyrt_host_sched_allocs": 0,
-        "vendor_hip_runtime_allocs": 46802,
+        "vendor_hip_runtime_allocs": 50862,
         "vendor_blas_step_heap_allocs": 86275,
         "vendor_blas_lt_calls": 2465,
         "vendor_blas_fallback_calls": 0
@@ -73,10 +73,10 @@
         "p50_tpot_ms": 42.22,
         "p95_tpot_ms": 55.59
       },
-      "timely_vs_sglang_p95_ttft_x": 0.72,
-      "timely_vs_vllm_p95_ttft_x": 0.77,
-      "timely_vs_sglang_tput_x": 0.64,
-      "timely_vs_vllm_tput_x": 0.4
+      "timely_vs_sglang_p95_ttft_x": 0.86,
+      "timely_vs_vllm_p95_ttft_x": 0.92,
+      "timely_vs_sglang_tput_x": 1.04,
+      "timely_vs_vllm_tput_x": 0.65
     },
     "44": {
       "concurrency": 44,
@@ -85,17 +85,17 @@
         "concurrency": 44,
         "peak_kv_tokens_needed": 28160,
         "total_output_tokens": 5632,
-        "wall_s": 19.078,
-        "output_tput_tok_s": 295.2,
-        "p50_ttft_ms": 3055.8,
-        "p95_ttft_ms": 5651.39,
-        "max_ttft_ms": 5908.04,
-        "p50_tpot_ms": 118.15,
-        "p95_tpot_ms": 129.47,
+        "wall_s": 14.212,
+        "output_tput_tok_s": 396.3,
+        "p50_ttft_ms": 2538.42,
+        "p95_ttft_ms": 4707.18,
+        "max_ttft_ms": 4930.94,
+        "p50_tpot_ms": 87.1,
+        "p95_tpot_ms": 98.48,
         "preemptions": 0,
-        "step_heap_allocs": 167911,
+        "step_heap_allocs": 172187,
         "timelyrt_host_sched_allocs": 0,
-        "vendor_hip_runtime_allocs": 51186,
+        "vendor_hip_runtime_allocs": 55462,
         "vendor_blas_step_heap_allocs": 116725,
         "vendor_blas_lt_calls": 3335,
         "vendor_blas_fallback_calls": 0
@@ -124,10 +124,10 @@
         "p50_tpot_ms": 64.36,
         "p95_tpot_ms": 73.79
       },
-      "timely_vs_sglang_p95_ttft_x": 2.39,
-      "timely_vs_vllm_p95_ttft_x": 0.75,
-      "timely_vs_sglang_tput_x": 1.17,
-      "timely_vs_vllm_tput_x": 0.67
+      "timely_vs_sglang_p95_ttft_x": 2.87,
+      "timely_vs_vllm_p95_ttft_x": 0.9,
+      "timely_vs_sglang_tput_x": 1.56,
+      "timely_vs_vllm_tput_x": 0.9
     },
     "56": {
       "concurrency": 56,
@@ -136,18 +136,18 @@
         "concurrency": 56,
         "peak_kv_tokens_needed": 35840,
         "total_output_tokens": 7168,
-        "wall_s": 33.955,
-        "output_tput_tok_s": 211.1,
-        "p50_ttft_ms": 3835.12,
-        "p95_ttft_ms": 9357.79,
-        "max_ttft_ms": 15295.49,
-        "p50_tpot_ms": 158.22,
-        "p95_tpot_ms": 193.12,
+        "wall_s": 26.733,
+        "output_tput_tok_s": 268.1,
+        "p50_ttft_ms": 3184.22,
+        "p95_ttft_ms": 7834.29,
+        "max_ttft_ms": 13029.82,
+        "p50_tpot_ms": 135.4,
+        "p95_tpot_ms": 150.92,
         "preemptions": 97,
-        "step_heap_allocs": 700104,
+        "step_heap_allocs": 709394,
         "timelyrt_host_sched_allocs": 0,
-        "vendor_hip_runtime_allocs": 75879,
-        "vendor_blas_step_heap_allocs": 624225,
+        "vendor_hip_runtime_allocs": 80309,
+        "vendor_blas_step_heap_allocs": 629085,
         "vendor_blas_lt_calls": 17835,
         "vendor_blas_fallback_calls": 0
       },
@@ -175,10 +175,10 @@
         "p50_tpot_ms": 75.8,
         "p95_tpot_ms": 87.15
       },
-      "timely_vs_sglang_p95_ttft_x": 1.56,
-      "timely_vs_vllm_p95_ttft_x": 1.3,
-      "timely_vs_sglang_tput_x": 0.64,
-      "timely_vs_vllm_tput_x": 0.49
+      "timely_vs_sglang_p95_ttft_x": 1.86,
+      "timely_vs_vllm_p95_ttft_x": 1.55,
+      "timely_vs_sglang_tput_x": 0.81,
+      "timely_vs_vllm_tput_x": 0.62
     }
   }
 }
