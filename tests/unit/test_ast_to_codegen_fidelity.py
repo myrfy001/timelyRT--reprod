@@ -280,3 +280,55 @@ def test_round5_l2_backend_alignment_hybrid_memory_and_unfused_multi_dcu():
     pd_unf_cpp = emit_1p1d_engine_cpp(hir_pd_unf)
     assert "CFG_MERGED_QKV = 0" in pd_unf_cpp and "CFG_FUSE_RES_NORM = 0" in pd_unf_cpp
     assert "timely_residual_add_bf16" in pd_unf_cpp
+
+
+def test_round6_separate_kernel_bridge_prewarm_and_fig12_warmup() -> None:
+    """Round 6 regression checks:
+    - P0-1: emit_host_cpp prewarms FlatPlanCache in alloc_pools() and keeps g_in_steady_step unmasked on non-graph steps.
+    - P1-2: compile_specs emits separate kernel TU + API bridge; mutating CHUNK_SIZE changes engine_host.cpp SHA
+      while keeping timely_kernels.hip SHA identical.
+    - P1-3: TP=2 colocated mixed benchmark warms up exact (dec_B + chunk_size) shapes and outputs mean TPOT.
+    """
+    import hashlib
+    from pathlib import Path
+    import tempfile
+    from timelyrt.driver import compile_specs
+
+    with tempfile.TemporaryDirectory(prefix="timelyrt_r6_test_") as td:
+        tmp = Path(td)
+        cb_flow = (SPECS / "flows/continuous_batch.py").read_text(encoding="utf-8")
+        mut_flow = tmp / "cb_mut.py"
+        mut_flow.write_text(cb_flow.replace("CHUNK_SIZE = 1024", "CHUNK_SIZE = 512"), encoding="utf-8")
+
+        res1 = compile_specs(
+            [SPECS / "models/qwen3_dense.py", SPECS / "flows/continuous_batch.py", SPECS / "hardware/k500sm_1x.py"],
+            tmp / "b1",
+            build_native=False,
+        )
+        res2 = compile_specs(
+            [SPECS / "models/qwen3_dense.py", mut_flow, SPECS / "hardware/k500sm_1x.py"],
+            tmp / "b2",
+            build_native=False,
+        )
+        assert (tmp / "b1/timely_kernels_tu.hip").exists()
+        assert (tmp / "b1/timely_kernels_api.hpp").exists()
+        h1_cpp = (tmp / "b1/engine_host.cpp").read_text(encoding="utf-8")
+        h2_cpp = (tmp / "b2/engine_host.cpp").read_text(encoding="utf-8")
+        k1_hip = (tmp / "b1/timely_kernels.hip").read_text(encoding="utf-8")
+        k2_hip = (tmp / "b2/timely_kernels.hip").read_text(encoding="utf-8")
+        assert "#ifdef TIMELY_USE_SEPARATE_KERNELS" in h1_cpp
+        assert "prewarm_gemm_plans();" in h1_cpp
+        assert "CFG_CHUNK_DEFAULT = 1024" in h1_cpp and "CFG_CHUNK_DEFAULT = 512" in h2_cpp
+        assert hashlib.sha256(h1_cpp.encode()).hexdigest() != hashlib.sha256(h2_cpp.encode()).hexdigest()
+        assert hashlib.sha256(k1_hip.encode()).hexdigest() == hashlib.sha256(k2_hip.encode()).hexdigest()
+
+        compile_specs(
+            [SPECS / "models/qwen3_dense.py", SPECS / "flows/tp_overlap.py", SPECS / "hardware/k500sm_2x_pcie.py"],
+            tmp / "b_tp",
+            build_native=False,
+        )
+        tp_cpp = (tmp / "b_tp/engine_host.cpp").read_text(encoding="utf-8")
+        assert "double* out_iso_mean" in tp_cpp and "double* out_mix_mean" in tp_cpp
+        assert "for (int extra_s = 0; extra_s <= 1; ++extra_s)" in tp_cpp
+        assert (tmp / "b_tp/timely_kernels_api.hpp").exists()
+

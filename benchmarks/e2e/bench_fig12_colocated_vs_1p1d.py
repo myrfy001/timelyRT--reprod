@@ -54,8 +54,8 @@ def run_colocated_tp2(dev0: int, dev1: int) -> dict:
     lib.timely_tp2_destroy.argtypes = [ctypes.c_void_p]
     lib.timely_tp2_bench_mixed_colocated.argtypes = [
         ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
         ctypes.POINTER(ctypes.c_double),
     ]
 
@@ -63,32 +63,35 @@ def run_colocated_tp2(dev0: int, dev1: int) -> dict:
     out = {"devs": [dev0, dev1], "power_domain": "symmetric_100W"}
 
     for tag, chunk_sz in (("unchunked_8k", 8192), ("chunked_512", 512)):
-        ip50, ip95, imax = ctypes.c_double(), ctypes.c_double(), ctypes.c_double()
-        mp50, mp95, mmax = ctypes.c_double(), ctypes.c_double(), ctypes.c_double()
+        ip50, imean, ip95, imax = ctypes.c_double(), ctypes.c_double(), ctypes.c_double(), ctypes.c_double()
+        mp50, mmean, mp95, mmax = ctypes.c_double(), ctypes.c_double(), ctypes.c_double(), ctypes.c_double()
         ttft8k = ctypes.c_double()
         lib.timely_tp2_bench_mixed_colocated(
             h, 8192, 32, 512, chunk_sz,
-            ctypes.byref(ip50), ctypes.byref(ip95), ctypes.byref(imax),
-            ctypes.byref(mp50), ctypes.byref(mp95), ctypes.byref(mmax),
+            ctypes.byref(ip50), ctypes.byref(imean), ctypes.byref(ip95), ctypes.byref(imax),
+            ctypes.byref(mp50), ctypes.byref(mmean), ctypes.byref(mp95), ctypes.byref(mmax),
             ctypes.byref(ttft8k),
         )
         out[tag] = {
             "chunk_size": chunk_sz,
             "isolated_b32_p50_tpot_ms": round(ip50.value, 2),
+            "isolated_b32_mean_tpot_ms": round(imean.value, 2),
             "isolated_b32_p95_tpot_ms": round(ip95.value, 2),
             "isolated_b32_max_tpot_ms": round(imax.value, 2),
             "mixed_b32_p50_tpot_ms": round(mp50.value, 2),
+            "mixed_b32_mean_tpot_ms": round(mmean.value, 2),
             "mixed_b32_p95_tpot_ms": round(mp95.value, 2),
             "mixed_b32_max_tpot_ms": round(mmax.value, 2),
+            "mean_tpot_inflation_x": round(mmean.value / max(0.01, imean.value), 2),
             "p95_tpot_inflation_x": round(mp95.value / max(0.01, ip95.value), 2),
             "max_tpot_inflation_x": round(mmax.value / max(0.01, imax.value), 2),
             "prefill_8k_ttft_ms": round(ttft8k.value, 2),
         }
         print(
-            f"  [Colocated TP=2 {tag:12s}] B=32 Decode TPOT p50/p95/max = "
-            f"{mp50.value:.2f} / {mp95.value:.2f} / {mmax.value:.2f} ms "
-            f"(iso p95={ip95.value:.2f}ms, {out[tag]['p95_tpot_inflation_x']}x p95, "
-            f"{out[tag]['max_tpot_inflation_x']}x max) | 8K TTFT = {ttft8k.value:.2f} ms"
+            f"  [Colocated TP=2 {tag:12s}] B=32 Decode TPOT p50/mean/p95/max = "
+            f"{mp50.value:.2f} / {mmean.value:.2f} / {mp95.value:.2f} / {mmax.value:.2f} ms "
+            f"(iso mean/p95={imean.value:.2f}/{ip95.value:.2f}ms, {out[tag]['mean_tpot_inflation_x']}x mean, "
+            f"{out[tag]['p95_tpot_inflation_x']}x p95, {out[tag]['max_tpot_inflation_x']}x max) | 8K TTFT = {ttft8k.value:.2f} ms"
         )
 
     lib.timely_tp2_destroy(h)
@@ -121,8 +124,8 @@ def run_1p1d_sym(dev_p: int, dev_d: int) -> dict:
     lib.timely_1p1d_decode_step.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_int, ctypes.c_int, ctypes.c_int]
     lib.timely_1p1d_concurrent_interference_full.argtypes = [
         ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
-        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
-        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
         ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_int),
     ]
 
@@ -161,22 +164,24 @@ def run_1p1d_sym(dev_p: int, dev_d: int) -> dict:
     # 2. Sustained Mixed Traffic: B=32, ctx=512 Decode on HCU 3 during 4x8K Bulk G=36 vs Stream G=1 on HCU 2
     modes = {}
     for tag, sg1 in (("bulk_g36", 0), ("stream_g1", 1)):
-        ip50, ip95, imax = ctypes.c_double(), ctypes.c_double(), ctypes.c_double()
-        cp50, cp95, cmax = ctypes.c_double(), ctypes.c_double(), ctypes.c_double()
+        ip50, imean, ip95, imax = ctypes.c_double(), ctypes.c_double(), ctypes.c_double(), ctypes.c_double()
+        cp50, cmean, cp95, cmax = ctypes.c_double(), ctypes.c_double(), ctypes.c_double(), ctypes.c_double()
         apre, await_ms = ctypes.c_double(), ctypes.c_double()
         csteps = ctypes.c_int()
         lib.timely_1p1d_concurrent_interference_full(
             h, 8192, 512, 32, sg1,
-            ctypes.byref(ip50), ctypes.byref(ip95), ctypes.byref(imax),
-            ctypes.byref(cp50), ctypes.byref(cp95), ctypes.byref(cmax),
+            ctypes.byref(ip50), ctypes.byref(imean), ctypes.byref(ip95), ctypes.byref(imax),
+            ctypes.byref(cp50), ctypes.byref(cmean), ctypes.byref(cp95), ctypes.byref(cmax),
             ctypes.byref(apre), ctypes.byref(await_ms), ctypes.byref(csteps),
         )
         modes[tag] = {
             "concurrent_decode_steps_measured": int(csteps.value),
             "isolated_b32_p50_tpot_ms": round(ip50.value, 2),
+            "isolated_b32_mean_tpot_ms": round(imean.value, 2),
             "isolated_b32_p95_tpot_ms": round(ip95.value, 2),
             "isolated_b32_max_tpot_ms": round(imax.value, 2),
             "mixed_b32_p50_tpot_ms": round(cp50.value, 2),
+            "mixed_b32_mean_tpot_ms": round(cmean.value, 2),
             "mixed_b32_p95_tpot_ms": round(cp95.value, 2),
             "mixed_b32_max_tpot_ms": round(cmax.value, 2),
             "p95_delta_pct": round((cp95.value / max(0.01, ip95.value) - 1.0) * 100.0, 2),
@@ -185,9 +190,9 @@ def run_1p1d_sym(dev_p: int, dev_d: int) -> dict:
             "prefill_8k_ttft_ms": round(apre.value + await_ms.value, 2),
         }
         print(
-            f"  [1P1D Sym-100W {tag:9s}] B=32 Decode TPOT p50/p95/max = "
-            f"{cp50.value:.2f} / {cp95.value:.2f} / {cmax.value:.2f} ms "
-            f"(iso p95={ip95.value:.2f}ms, delta={modes[tag]['p95_delta_pct']:+.2f}%, steps={csteps.value}) | "
+            f"  [1P1D Sym-100W {tag:9s}] B=32 Decode TPOT p50/mean/p95/max = "
+            f"{cp50.value:.2f} / {cmean.value:.2f} / {cp95.value:.2f} / {cmax.value:.2f} ms "
+            f"(iso mean/p95={imean.value:.2f}/{ip95.value:.2f}ms, delta={modes[tag]['p95_delta_pct']:+.2f}%, steps={csteps.value}) | "
             f"8K TTFT = {apre.value+await_ms.value:.2f} ms (wait={await_ms.value:.2f}ms)"
         )
 
@@ -242,18 +247,21 @@ def main() -> None:
         "side_by_side_summary": {
             "colocated_tp2_unchunked": {
                 "b32_p50_tpot_ms": c_unch["mixed_b32_p50_tpot_ms"],
+                "b32_mean_tpot_ms": c_unch["mixed_b32_mean_tpot_ms"],
                 "b32_p95_tpot_ms": c_unch["mixed_b32_p95_tpot_ms"],
                 "b32_max_tpot_ms": c_unch["mixed_b32_max_tpot_ms"],
                 "prefill_8k_ttft_ms": c_unch["prefill_8k_ttft_ms"],
             },
             "colocated_tp2_chunked_512": {
                 "b32_p50_tpot_ms": c_chk["mixed_b32_p50_tpot_ms"],
+                "b32_mean_tpot_ms": c_chk["mixed_b32_mean_tpot_ms"],
                 "b32_p95_tpot_ms": c_chk["mixed_b32_p95_tpot_ms"],
                 "b32_max_tpot_ms": c_chk["mixed_b32_max_tpot_ms"],
                 "prefill_8k_ttft_ms": c_chk["prefill_8k_ttft_ms"],
             },
             "1p1d_bulk_g36": {
                 "b32_p50_tpot_ms": d_bulk["mixed_b32_p50_tpot_ms"],
+                "b32_mean_tpot_ms": d_bulk["mixed_b32_mean_tpot_ms"],
                 "b32_p95_tpot_ms": d_bulk["mixed_b32_p95_tpot_ms"],
                 "b32_max_tpot_ms": d_bulk["mixed_b32_max_tpot_ms"],
                 "prefill_8k_ttft_ms": d_bulk["prefill_8k_ttft_ms"],
@@ -261,11 +269,18 @@ def main() -> None:
             },
             "1p1d_stream_g1": {
                 "b32_p50_tpot_ms": d_str["mixed_b32_p50_tpot_ms"],
+                "b32_mean_tpot_ms": d_str["mixed_b32_mean_tpot_ms"],
                 "b32_p95_tpot_ms": d_str["mixed_b32_p95_tpot_ms"],
                 "b32_max_tpot_ms": d_str["mixed_b32_max_tpot_ms"],
                 "prefill_8k_ttft_ms": d_str["prefill_8k_ttft_ms"],
                 "prefill_8k_kv_wait_ms": d_str["prefill_8k_kv_wait_ms"],
             },
+            "1p1d_stream_vs_colocated_unchunked_mean_tpot_speedup_x": round(
+                c_unch["mixed_b32_mean_tpot_ms"] / max(0.01, d_str["mixed_b32_mean_tpot_ms"]), 2
+            ),
+            "1p1d_stream_vs_colocated_chunked_mean_tpot_speedup_x": round(
+                c_chk["mixed_b32_mean_tpot_ms"] / max(0.01, d_str["mixed_b32_mean_tpot_ms"]), 2
+            ),
             "1p1d_stream_vs_colocated_chunked_p95_tpot_speedup_x": round(
                 c_chk["mixed_b32_p95_tpot_ms"] / max(0.01, d_str["mixed_b32_p95_tpot_ms"]), 2
             ),

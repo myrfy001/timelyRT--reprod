@@ -877,8 +877,8 @@ int timely_tp2_generate_batch(
  */
 void timely_tp2_bench_mixed_colocated(
     TimelyTP2Handle* h, int prefill_len, int dec_B, int dec_ctx, int chunk_size,
-    double* out_iso_p50, double* out_iso_p95, double* out_iso_max,
-    double* out_mix_p50, double* out_mix_p95, double* out_mix_max,
+    double* out_iso_p50, double* out_iso_mean, double* out_iso_p95, double* out_iso_max,
+    double* out_mix_p50, double* out_mix_mean, double* out_mix_p95, double* out_mix_max,
     double* out_prefill_ttft_ms
 ) {{
     int mbpr = h->ranks[0].max_blocks_per_req;
@@ -953,13 +953,31 @@ void timely_tp2_bench_mixed_colocated(
     double pre_start_us = 0.0;
     bool chunked = (chunk_size > 0 && chunk_size < prefill_len);
 
-    // Warmup one mixed/prefill step shape
-    {{
-        int wc = chunked ? chunk_size : 1024;
-        std::vector<int32_t> wt(wc, 555), wp(wc), ws(wc), wr(wc, 0), wsr = {{wc - 1}}, wsq = {{0}};
-        for (int i = 0; i < wc; ++i) {{ wp[i] = i; ws[i] = i; }}
-        std::vector<TP2RankState::PrefillSeg> wseg = {{{{0, 0, wc, 0}}}};
-        (void)run_step(wt, wp, ws, wr, wsr, wsq, 0, wseg);
+    // Round 6 Audit P1-3: Warm up 100% of EXACT (M, n_dec, ns) shapes executed in the timed loop
+    // BEFORE timing begins so HipBlasLtCache 16-algo auto-tuning NEVER leaks into step timings!
+    if (chunked) {{
+        for (int extra_s = 0; extra_s <= 1; ++extra_s) {{
+            make_dec_only(0, dt, dp, ds, dr, dsr, dsq);
+            int off = (int)dt.size();
+            for (int i = 0; i < chunk_size; ++i) {{
+                dt.push_back(555); dp.push_back(i); ds.push_back(i); dr.push_back(0);
+            }}
+            if (extra_s == 1) {{
+                dsr.push_back(off + chunk_size - 1);
+                dsq.push_back(dec_B);
+            }}
+            std::vector<TP2RankState::PrefillSeg> wseg = {{{{0, off, chunk_size, 0}}}};
+            for (int w = 0; w < 2; ++w) (void)run_step(dt, dp, ds, dr, dsr, dsq, dec_B, wseg);
+        }}
+    }} else {{
+        for (int ns_w = 0; ns_w <= 1; ++ns_w) {{
+            int wc = std::min(1024, prefill_len);
+            std::vector<int32_t> wt(wc, 555), wp(wc), ws(wc), wr(wc, 0), wsr, wsq;
+            for (int i = 0; i < wc; ++i) {{ wp[i] = i; ws[i] = i; }}
+            if (ns_w == 1) {{ wsr.push_back(wc - 1); wsq.push_back(0); }}
+            std::vector<TP2RankState::PrefillSeg> wseg = {{{{0, 0, wc, 0}}}};
+            for (int w = 0; w < 2; ++w) (void)run_step(wt, wp, ws, wr, wsr, wsq, 0, wseg);
+        }}
     }}
 
     for (int step = 0; step < 48; ++step) {{
@@ -1014,12 +1032,17 @@ void timely_tp2_bench_mixed_colocated(
         }}
     }}
 
+    double iso_sum = 0.0, mix_sum = 0.0;
+    for (double x : iso_ms) iso_sum += x;
+    for (double x : mix_ms) mix_sum += x;
     std::sort(iso_ms.begin(), iso_ms.end());
     std::sort(mix_ms.begin(), mix_ms.end());
     *out_iso_p50 = iso_ms[iso_ms.size() / 2];
+    *out_iso_mean = iso_ms.empty() ? 0.0 : (iso_sum / iso_ms.size());
     *out_iso_p95 = iso_ms[std::min(iso_ms.size() - 1, (size_t)(iso_ms.size() * 0.95))];
     *out_iso_max = iso_ms.back();
     *out_mix_p50 = mix_ms[mix_ms.size() / 2];
+    *out_mix_mean = mix_ms.empty() ? 0.0 : (mix_sum / mix_ms.size());
     *out_mix_p95 = mix_ms[std::min(mix_ms.size() - 1, (size_t)(mix_ms.size() * 0.95))];
     *out_mix_max = mix_ms.back();
     double ttft_sum = 0.0;
@@ -1557,8 +1580,8 @@ void timely_1p1d_concurrent_interference_batched(
 
 void timely_1p1d_concurrent_interference_full(
     Timely1P1DHandle* h, int prefill_len, int dec_ctx_len, int batch_B, int stream_g1,
-    double* out_iso_p50, double* out_iso_p95, double* out_iso_max,
-    double* out_conc_p50, double* out_conc_p95, double* out_conc_max,
+    double* out_iso_p50, double* out_iso_mean, double* out_iso_p95, double* out_iso_max,
+    double* out_conc_p50, double* out_conc_mean, double* out_conc_p95, double* out_conc_max,
     double* out_avg_pre_ms, double* out_avg_wait_ms, int* out_conc_steps
 ) {{
     for (int w = 0; w < 4; ++w) h->node_d.run_decode_batch(batch_B, dec_ctx_len);
@@ -1587,12 +1610,17 @@ void timely_1p1d_concurrent_interference_full(
         ++step;
     }}
     pre_thr.join();
+    double iso_sum = 0.0, conc_sum = 0.0;
+    for (double x : iso_ms) iso_sum += x;
+    for (double x : conc_ms) conc_sum += x;
     std::sort(iso_ms.begin(), iso_ms.end());
     std::sort(conc_ms.begin(), conc_ms.end());
     *out_iso_p50 = iso_ms[iso_ms.size() / 2];
+    *out_iso_mean = iso_ms.empty() ? 0.0 : (iso_sum / iso_ms.size());
     *out_iso_p95 = iso_ms[std::min(iso_ms.size() - 1, (size_t)(iso_ms.size() * 0.95))];
     *out_iso_max = iso_ms.back();
     *out_conc_p50 = conc_ms[conc_ms.size() / 2];
+    *out_conc_mean = conc_ms.empty() ? 0.0 : (conc_sum / conc_ms.size());
     *out_conc_p95 = conc_ms[std::min(conc_ms.size() - 1, (size_t)(conc_ms.size() * 0.95))];
     *out_conc_max = conc_ms.back();
     *out_avg_pre_ms = pre_sum / 4.0;

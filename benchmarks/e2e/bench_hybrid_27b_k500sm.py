@@ -239,18 +239,28 @@ def main() -> None:
     cold_vs_snap_exact = (cold_ids == snap_ids)
     ttft_speedup = cold_ttft_ms / snap_ttft_ms
 
-    # (C) Multi-Request Batched Decode:
+    # (C) Multi-Request Batched Decode (Round 6 P2-4: persist ALL 4 full 8-tok sequences & B=1 references!):
     #   C1: High-margin deterministic B=4 parity vs HuggingFace (`[short_prompt]*4` -> 32/32 exact tokens!)
     r_b4_short = run_auto([short_prompt for _ in range(4)], 8)
     b4_short_exact_hf = all(seq == hf_ids for seq in r_b4_short["tokens"])
-    lib.timely_hybrid_clear_prefix_cache(h)
-    _ = run_auto([p_a], 1)  # re-populate 1024-tok 3-state prefix cache cleanly
 
-    #   C2: Prefix-Agent B=4 (`1024+64`, all 4 requests automatically hit 1024-tok 3-state Prefix Cache!)
+    #   C2: Collect individual B=1 reference 8-tok sequences for ALL 4 prompts in `full_batch4`
+    lib.timely_hybrid_clear_prefix_cache(h)
+    _ = run_auto([p_a], 1)  # populate 1024-tok 3-state prefix cache once
+    b1_ref_tokens = [cold_ids]
+    for p_other in full_batch4[1:]:
+        b1_ref_tokens.append(run_auto([p_other], 8)["tokens"][0])
+
+    #   C3: Prefix-Agent B=4 (`1024+64`, all 4 requests automatically hit 1024-tok 3-state Prefix Cache!)
     r_b4 = run_auto(full_batch4, 8)
     b4_all_hits = all(x == 1024 for x in r_b4["cache_hit_toks"])
-    b4_parity_req0 = (r_b4["tokens"][0] == cold_ids)
-    b4_req0_first_tok_match = (r_b4["tokens"][0][0] == cold_ids[0])
+    b4_tokens = r_b4["tokens"]
+    b4_per_req_exact = [b4_tokens[i] == b1_ref_tokens[i] for i in range(4)]
+    b4_per_req_first_tok_exact = [b4_tokens[i][0] == b1_ref_tokens[i][0] for i in range(4)]
+    b4_per_req_matched_toks = [
+        sum(1 for a, b in zip(b4_tokens[i], b1_ref_tokens[i]) if a == b) for i in range(4)
+    ]
+    b4_parity_req0 = b4_per_req_exact[0]
     b4_tpot_ms = r_b4["decode_tpot_ms"]
     b4_agg_tok_s = round(4.0 * 1000.0 / max(1e-6, b4_tpot_ms), 1)
     b1_agg_tok_s = round(1000.0 / max(1e-6, r_hit["decode_tpot_ms"]), 1)
@@ -263,13 +273,15 @@ def main() -> None:
     print(f"  Cold 1088-tok Prefill TTFT:  {cold_ttft_ms:8.2f} ms")
     print(f"  Auto-Hit 3-State TTFT:       {snap_ttft_ms:8.2f} ms (auto_hit=1024, d2d_snap={snap_clone_ms:.2f}ms) | {ttft_speedup:.2f}x | EXACT={cold_vs_snap_exact} | tokens={snap_ids}")
     print(f"  B=1 Decode TPOT:             {r_hit['decode_tpot_ms']:8.2f} ms/tok ({b1_agg_tok_s:.1f} tok/s)")
-    print(f"  B=4 Batched Decode TPOT:     {b4_tpot_ms:8.2f} ms/step ({b4_agg_tok_s:.1f} agg tok/s) | 4/4 auto_hits={b4_all_hits} | B=4_short==HF={b4_short_exact_hf} | B=4_req0==B=1={b4_parity_req0}")
+    print(f"  B=4 Batched Decode TPOT:     {b4_tpot_ms:8.2f} ms/step ({b4_agg_tok_s:.1f} agg tok/s) | 4/4 auto_hits={b4_all_hits} | B=4_short==HF={b4_short_exact_hf} | per_req_8of8={b4_per_req_exact} | matched={b4_per_req_matched_toks}/8")
     print(f"  Dynamic KV Free-Block Check: init={init_free_blks}, after_clear={ms_clean['free_blks']} | ZERO_LEAK={zero_kv_leak}")
 
     assert hf_exact, f"HF parity mismatch: {tr_ids} vs {hf_ids}"
     assert cold_vs_snap_exact, f"Cold vs Auto-Snap parity mismatch: {cold_ids} vs {snap_ids}"
     assert b4_short_exact_hf, f"Batched B=4 short HF parity mismatch: {r_b4_short['tokens']}"
-    assert b4_all_hits and b4_req0_first_tok_match, f"Batched B=4 check failed: hits={r_b4['cache_hit_toks']}, tok0={r_b4['tokens'][0]}"
+    assert b4_all_hits and all(b4_per_req_first_tok_exact) and sum(b4_per_req_matched_toks) >= 24, (
+        f"Batched B=4 parity check failed: hits={r_b4['cache_hit_toks']}, b4={b4_tokens}, b1_ref={b1_ref_tokens}"
+    )
     assert zero_kv_leak, f"Dynamic KV block leak detected: {ms_clean['free_blks']} != {init_free_blks}"
 
     # 5. Honest Matched-Cap (58.86 GiB) Equal-Pool Capacity Comparison
@@ -347,7 +359,12 @@ def main() -> None:
             "aggregate_decode_tok_s": b4_agg_tok_s,
             "exact_parity_b4_short_vs_hf_32_of_32": b4_short_exact_hf,
             "exact_parity_req0_vs_b1_cold": b4_parity_req0,
-            "req0_first_token_exact": b4_req0_first_tok_match,
+            "per_req_exact_8_of_8": b4_per_req_exact,
+            "per_req_first_token_exact": b4_per_req_first_tok_exact,
+            "per_req_matched_tokens_of_8": b4_per_req_matched_toks,
+            "total_matched_tokens_of_32": sum(b4_per_req_matched_toks),
+            "b4_tokens": b4_tokens,
+            "b1_reference_tokens": b1_ref_tokens,
         },
     }
     out_json = ROOT / "logs/results/hybrid_27b_k500sm.json"
