@@ -1,50 +1,52 @@
 {
-  "mean_pct_gpu_oracle_across_4_deployments": 99.94,
+  "num_deployments": 5,
+  "total_candidates_measured": 27,
+  "mean_pct_gpu_oracle_across_5_deployments": 99.88,
   "deployments": [
     {
       "deployment": "single_dcu_qwen3_8b_B32",
       "num_candidates_measured": 6,
       "compiler_chosen": "lead1_cs1024",
       "gpu_oracle_best": "lead0_cs1024",
-      "chosen_ms": 7646.92,
-      "oracle_ms": 7639.88,
-      "pct_gpu_oracle": 99.91,
+      "chosen_ms": 7484.98,
+      "oracle_ms": 7439.44,
+      "pct_gpu_oracle": 99.39,
       "candidates": {
         "lead0_cs256": {
           "lead": 0,
           "chunk_size": 256,
-          "total_ms": 17883.09,
-          "tput_tok_s": 114.5
+          "total_ms": 17550.75,
+          "tput_tok_s": 116.7
         },
         "lead0_cs512": {
           "lead": 0,
           "chunk_size": 512,
-          "total_ms": 10236.4,
-          "tput_tok_s": 200.1
+          "total_ms": 9971.79,
+          "tput_tok_s": 205.4
         },
         "lead0_cs1024": {
           "lead": 0,
           "chunk_size": 1024,
-          "total_ms": 7639.88,
-          "tput_tok_s": 268.1
+          "total_ms": 7439.44,
+          "tput_tok_s": 275.3
         },
         "lead1_cs256": {
           "lead": 1,
           "chunk_size": 256,
-          "total_ms": 17811.19,
-          "tput_tok_s": 115.0
+          "total_ms": 17517.82,
+          "tput_tok_s": 116.9
         },
         "lead1_cs512": {
           "lead": 1,
           "chunk_size": 512,
-          "total_ms": 10221.99,
-          "tput_tok_s": 200.4
+          "total_ms": 9992.59,
+          "tput_tok_s": 205.0
         },
         "lead1_cs1024": {
           "lead": 1,
           "chunk_size": 1024,
-          "total_ms": 7646.92,
-          "tput_tok_s": 267.8
+          "total_ms": 7484.98,
+          "tput_tok_s": 273.6
         }
       }
     },
@@ -53,74 +55,94 @@
       "num_candidates_measured": 6,
       "compiler_chosen": "lead1_cs1024",
       "gpu_oracle_best": "lead1_cs1024",
-      "chosen_ms": 3042.99,
-      "oracle_ms": 3042.99,
+      "chosen_ms": 2318.73,
+      "oracle_ms": 2318.73,
       "pct_gpu_oracle": 100.0,
       "candidates": {
         "lead0_cs256": {
           "lead": 0,
           "chunk_size": 256,
-          "total_ms": 8085.3,
-          "tput_tok_s": 506.6
+          "total_ms": 6566.89,
+          "tput_tok_s": 623.7
         },
         "lead0_cs512": {
           "lead": 0,
           "chunk_size": 512,
-          "total_ms": 5433.59,
-          "tput_tok_s": 753.8
+          "total_ms": 4279.64,
+          "tput_tok_s": 957.1
         },
         "lead0_cs1024": {
           "lead": 0,
           "chunk_size": 1024,
-          "total_ms": 3065.57,
-          "tput_tok_s": 1336.1
+          "total_ms": 2355.24,
+          "tput_tok_s": 1739.1
         },
         "lead1_cs256": {
           "lead": 1,
           "chunk_size": 256,
-          "total_ms": 8048.13,
-          "tput_tok_s": 508.9
+          "total_ms": 6526.89,
+          "tput_tok_s": 627.6
         },
         "lead1_cs512": {
           "lead": 1,
           "chunk_size": 512,
-          "total_ms": 5415.56,
-          "tput_tok_s": 756.3
+          "total_ms": 4221.93,
+          "tput_tok_s": 970.2
         },
         "lead1_cs1024": {
           "lead": 1,
           "chunk_size": 1024,
-          "total_ms": 3042.99,
-          "tput_tok_s": 1346.0
+          "total_ms": 2318.73,
+          "tput_tok_s": 1766.5
         }
       }
     },
     {
       "deployment": "tp2_pcie_qwen3_8b_M1024",
-      "num_candidates_measured": 3,
+      "num_candidates_measured": 5,
       "compiler_chosen": "nb2_cupart_100_20",
-      "gpu_oracle_best": "nb2_unpart",
-      "chosen_ms": 262.11,
-      "oracle_ms": 261.69,
-      "pct_gpu_oracle": 99.84,
-      "full_sweep_8_to_2048_pct_oracle": 100.0,
+      "gpu_oracle_best": "nb2_cupart_100_20",
+      "chosen_ms": 221.61,
+      "oracle_ms": 221.61,
+      "pct_gpu_oracle": 100.0,
       "candidates_ms": {
-        "nb1_120cu": 326.25,
-        "nb2_unpart": 261.69,
-        "nb2_cupart_100_20": 262.11
+        "nb1_120cu": 288.18,
+        "nb2_unpart": 224.03,
+        "nb2_cupart_112_8": 222.75,
+        "nb2_cupart_100_20": 221.61,
+        "nb2_cupart_88_32": 312.43
       }
     },
     {
       "deployment": "p1d1_pcie_qwen3_8b_S8192",
-      "num_candidates_measured": 2,
+      "num_candidates_measured": 5,
       "compiler_chosen": "stream_g1",
       "gpu_oracle_best": "stream_g1",
-      "chosen_ms": 11942.88,
-      "oracle_ms": 11942.88,
+      "chosen_ms": 1996.92,
+      "oracle_ms": 1996.92,
       "pct_gpu_oracle": 100.0,
       "candidates_ms": {
-        "bulk_g36": 12028.93,
-        "stream_g1": 11942.88
+        "stream_g1": 1996.92,
+        "stream_g4": 1998.37,
+        "stream_g9": 1997.11,
+        "stream_g18": 1999.73,
+        "stream_g36": 2084.9
+      }
+    },
+    {
+      "deployment": "moe_ep2_qwen3_30b_a3b_M1024",
+      "num_candidates_measured": 5,
+      "compiler_chosen": "nb1_bucketed",
+      "gpu_oracle_best": "nb1_bucketed",
+      "chosen_ms": 609.09,
+      "oracle_ms": 609.09,
+      "pct_gpu_oracle": 100.0,
+      "candidates_ms": {
+        "nb1_serial": 703.39,
+        "nb1_bucketed": 609.09,
+        "nb2_cupart_104_16": 739.98,
+        "nb2_cupart_112_8": 746.1,
+        "nb2_cupart_96_24": 729.84
       }
     }
   ]

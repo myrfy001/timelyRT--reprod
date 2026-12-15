@@ -473,6 +473,20 @@ void timely_tp2_destroy(TimelyTP2Handle* h) {{
     delete h;
 }}
 
+void timely_tp2_repartition_cus(TimelyTP2Handle* h, int comm_cus) {{
+    if (!h) return;
+    h->sync_all();
+    int cc = std::max(4, std::min(CFG_TOTAL_CUS - 8, comm_cus));
+    int comp_c = CFG_TOTAL_CUS - cc;
+    for (int r = 0; r < 2; ++r) {{
+        TIMELY_HIP_CHECK(hipSetDevice(h->devs[r]));
+        if (h->ranks[r].s_comp_part) hipStreamDestroy(h->ranks[r].s_comp_part);
+        if (h->ranks[r].s_comm_part) hipStreamDestroy(h->ranks[r].s_comm_part);
+        h->ranks[r].s_comp_part = create_stream_with_cu_fraction((double)comp_c / CFG_TOTAL_CUS, CFG_TOTAL_CUS, 0);
+        h->ranks[r].s_comm_part = create_stream_with_cu_fraction((double)cc / CFG_TOTAL_CUS, CFG_TOTAL_CUS, comp_c);
+    }}
+}}
+
 double timely_tp2_weights_gib(TimelyTP2Handle* h) {{
     return h ? (h->ranks[0].weights_bytes / (1024.0 * 1024.0 * 1024.0)) : 0.0;
 }}

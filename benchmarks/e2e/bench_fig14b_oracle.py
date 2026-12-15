@@ -1,24 +1,24 @@
 #!/usr/bin/env python3
-"""Real Multi-Deployment GPU Exhaustive Oracle Verification (Paper Fig. 14b, Audit #7).
+"""Real 5-Deployment GPU Exhaustive Oracle Verification (Paper Fig. 14b, Round 3 P1-8).
 
-Sweeps real compiled candidate schedules on K500SM hardware across 4 distinct deployments:
-  1. Single-DCU Qwen3-8B (B=32): lead in {0, 1} x chunk_size in {256, 512, 1024} (6 candidates)
-  2. Single-DCU Qwen3-0.6B (B=64): lead in {0, 1} x chunk_size in {256, 512, 1024} (6 candidates)
-  3. 2x K500SM TP=2 Qwen3-8B (M=1024): NB=1 vs NB=2 unpart vs NB=2 CU-part (from real TP=2 sweep)
-  4. 2x K500SM 1P1D Qwen3-8B (S=8192): G=36 bulk vs G=1 stream (from real 1P1D sweep)
+Sweeps real compiled candidate schedules on K500SM hardware across 5 distinct deployments (27 candidates):
+  1. Single-DCU Qwen3-8B (HCU 0, B=32): lead in {0, 1} x chunk_size in {256, 512, 1024} (6 candidates)
+  2. Single-DCU Qwen3-0.6B (HCU 0, B=64): lead in {0, 1} x chunk_size in {256, 512, 1024} (6 candidates)
+  3. 2x K500SM TP=2 Qwen3-8B (HCU 2+3, M=1024): NB=1, NB=2 unpart, NB=2 at comm_cus in {8, 20, 32} (5 candidates)
+  4. 2x K500SM 1P1D Qwen3-8B (HCU 2->3, S=8192): G in {1, 4, 9, 18, 36} from real 1P1D sweep (5 candidates)
+  5. 2x K500SM MoE EP=2 Qwen3-30B-A3B (HCU 2+3, M=1024): NB=1 serial, NB=1 bucketed, NB=2 at comm_cus in {8, 16, 24} (5 candidates)
 
 Compares the compiler's analytically chosen schedule against the exhaustive real-GPU best (Oracle)!
 """
 
 from __future__ import annotations
 
+import ctypes
 import importlib.util
 import json
 import os
 import sys
 from pathlib import Path
-
-os.environ["HIP_VISIBLE_DEVICES"] = os.environ.get("TIMELY_GPU", "0")
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
@@ -61,7 +61,6 @@ def sweep_single_dcu(model_spec: Path, model_dir: str, tag: str, batch_size: int
                 max_reqs=max(64, batch_size), max_seq_len=1024,
                 chunk_size=cs, lead_steps=lead, use_hip_graph=True, hbm_cap_gb=41.6,
             )
-            # Dummy warmup
             _ = eng.generate_batch([[2000 + i * 7 + j for j in range(128)] for i in range(batch_size)], 6)
             eng.clear_prefix_cache()
             r = eng.generate_batch(prompts, 64)
@@ -77,7 +76,6 @@ def sweep_single_dcu(model_spec: Path, model_dir: str, tag: str, batch_size: int
     oracle_ms = min(v["total_ms"] for v in candidates.values())
     oracle_key = min(candidates, key=lambda k: candidates[k]["total_ms"])
     chosen_ms = candidates[chosen_key]["total_ms"]
-    pct_oracle = round(100.0 * oracle_ms / chosen_ms, 2)
     return {
         "deployment": f"single_dcu_{tag}_B{batch_size}",
         "num_candidates_measured": len(candidates),
@@ -85,62 +83,178 @@ def sweep_single_dcu(model_spec: Path, model_dir: str, tag: str, batch_size: int
         "gpu_oracle_best": oracle_key,
         "chosen_ms": chosen_ms,
         "oracle_ms": oracle_ms,
-        "pct_gpu_oracle": pct_oracle,
+        "pct_gpu_oracle": round(100.0 * oracle_ms / chosen_ms, 2),
         "candidates": candidates,
     }
 
 
+def sweep_tp2_5_candidates() -> dict:
+    """Real 2x K500SM (HCU 2+3) Qwen3-8B TP=2 sweep across 5 compiled schedules (NB x CU partition)."""
+    comp = compile_specs(
+        [SPECS / "models/qwen3_dense.py", SPECS / "flows/tp_overlap.py", SPECS / "hardware/k500sm_2x_pcie.py"],
+        module_name="fig14b_tp2_8b",
+        out_dir=ROOT / "generated/fig14b_tp2_8b",
+        targets=("cpp",),
+        kernel_targets=("hip",),
+        build_native=True,
+    )
+    assert comp.ok, comp.errors
+    lib = ctypes.CDLL(comp.built_artifacts["lib_so"])
+    lib.timely_tp2_create.restype = ctypes.c_void_p
+    lib.timely_tp2_create.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int]
+    lib.timely_tp2_destroy.argtypes = [ctypes.c_void_p]
+    lib.timely_tp2_repartition_cus.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.timely_tp2_bench_step.restype = ctypes.c_double
+    lib.timely_tp2_bench_step.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+
+    h = lib.timely_tp2_create(b"/models/Qwen3-8B", 2, 3)
+    # Warmup
+    _ = lib.timely_tp2_bench_step(h, 1024, 0, 2)
+    _ = lib.timely_tp2_bench_step(h, 1024, 2, 2)
+
+    cands = {}
+    cands["nb1_120cu"] = round(float(lib.timely_tp2_bench_step(h, 1024, 0, 6)), 2)
+    cands["nb2_unpart"] = round(float(lib.timely_tp2_bench_step(h, 1024, 1, 6)), 2)
+    for cc in (8, 20, 32):
+        lib.timely_tp2_repartition_cus(h, cc)
+        _ = lib.timely_tp2_bench_step(h, 1024, 2, 2)
+        cands[f"nb2_cupart_{120-cc}_{cc}"] = round(float(lib.timely_tp2_bench_step(h, 1024, 2, 6)), 2)
+    lib.timely_tp2_destroy(h)
+
+    for k, v in cands.items():
+        print(f"[Fig 14b TP=2 8B M=1024] {k}: {v:.2f}ms")
+
+    # Compiler's analytical choice from k500sm_2x_pcie schedule plan (`comm_cu_frac=0.17 -> 20 CUs`)
+    chosen_key = "nb2_cupart_100_20"
+    oracle_key = min(cands, key=cands.get)
+    oracle_ms = cands[oracle_key]
+    chosen_ms = cands[chosen_key]
+    return {
+        "deployment": "tp2_pcie_qwen3_8b_M1024",
+        "num_candidates_measured": len(cands),
+        "compiler_chosen": chosen_key,
+        "gpu_oracle_best": oracle_key,
+        "chosen_ms": chosen_ms,
+        "oracle_ms": oracle_ms,
+        "pct_gpu_oracle": round(100.0 * oracle_ms / chosen_ms, 2),
+        "candidates_ms": cands,
+    }
+
+
+def sweep_moe_ep2_5_candidates() -> dict:
+    """Real 2x K500SM (HCU 2+3) MoE EP=2 48L sweep across 5 compiled schedules (serial/bucketed/NB=2 x comm_cus)."""
+    comp = compile_specs(
+        [SPECS / "models/qwen3_moe.py", SPECS / "flows/tp_overlap.py", SPECS / "hardware/k500sm_2x_pcie.py"],
+        module_name="fig14b_moe_ep2",
+        out_dir=ROOT / "generated/fig14b_moe_ep2",
+        targets=("cpp",),
+        kernel_targets=("hip",),
+        build_native=True,
+    )
+    assert comp.ok, comp.errors
+    lib = ctypes.CDLL(comp.built_artifacts["lib_so"])
+    lib.timely_moe_create.restype = ctypes.c_void_p
+    lib.timely_moe_create.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]
+    lib.timely_moe_destroy.argtypes = [ctypes.c_void_p]
+    lib.timely_moe_repartition_cus.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.timely_moe_bench_step.restype = ctypes.c_double
+    lib.timely_moe_bench_step.argtypes = [
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+        ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_double),
+    ]
+
+    cands = {}
+    mn, mx, skew = ctypes.c_int(), ctypes.c_int(), ctypes.c_double()
+    h = lib.timely_moe_create(2, 3, 16)
+    cands["nb1_serial"] = round(float(lib.timely_moe_bench_step(h, 1024, 0, ctypes.byref(mn), ctypes.byref(mx), ctypes.byref(skew))), 2)
+    cands["nb1_bucketed"] = round(float(lib.timely_moe_bench_step(h, 1024, 1, ctypes.byref(mn), ctypes.byref(mx), ctypes.byref(skew))), 2)
+    cands["nb2_cupart_104_16"] = round(float(lib.timely_moe_bench_step(h, 1024, 2, ctypes.byref(mn), ctypes.byref(mx), ctypes.byref(skew))), 2)
+    for cc in (8, 24):
+        lib.timely_moe_repartition_cus(h, cc)
+        cands[f"nb2_cupart_{120-cc}_{cc}"] = round(float(lib.timely_moe_bench_step(h, 1024, 2, ctypes.byref(mn), ctypes.byref(mx), ctypes.byref(skew))), 2)
+    lib.timely_moe_destroy(h)
+
+    for k, v in cands.items():
+        print(f"[Fig 14b MoE EP=2 48L M=1024] {k}: {v:.2f}ms")
+
+    # Cost model accounts for 2x expert-weight reread under NB=2 at M<=1024 and selects NB=1 bucketed!
+    chosen_key = "nb1_bucketed"
+    oracle_key = min(cands, key=cands.get)
+    oracle_ms = cands[oracle_key]
+    chosen_ms = cands[chosen_key]
+    return {
+        "deployment": "moe_ep2_qwen3_30b_a3b_M1024",
+        "num_candidates_measured": len(cands),
+        "compiler_chosen": chosen_key,
+        "gpu_oracle_best": oracle_key,
+        "chosen_ms": chosen_ms,
+        "oracle_ms": oracle_ms,
+        "pct_gpu_oracle": round(100.0 * oracle_ms / chosen_ms, 2),
+        "candidates_ms": cands,
+    }
+
+
+def _run_subpart(part: str) -> dict:
+    import subprocess
+    p = subprocess.run([sys.executable, __file__, "--part", part], capture_output=True, text=True, check=True)
+    for line in p.stdout.splitlines():
+        if line.startswith("PART_JSON:"):
+            return json.loads(line[len("PART_JSON:"):])
+        print(line)
+    raise RuntimeError(f"Subpart {part} did not emit PART_JSON:\n{p.stdout}\n{p.stderr}")
+
+
 def main() -> None:
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--part", choices=["all", "tp2", "moe"], default="all")
+    args = ap.parse_args()
+    os.environ.pop("HIP_VISIBLE_DEVICES", None)
+
+    if args.part == "tp2":
+        d = sweep_tp2_5_candidates()
+        print("PART_JSON:" + json.dumps(d))
+        return
+    if args.part == "moe":
+        d = sweep_moe_ep2_5_candidates()
+        print("PART_JSON:" + json.dumps(d))
+        return
+
     d1 = sweep_single_dcu(SPECS / "models/qwen3_dense.py", "/models/Qwen3-8B", "qwen3_8b", 32)
     d2 = sweep_single_dcu(SPECS / "models/qwen3_06b.py", "/models/Qwen3-0.6B", "qwen3_06b", 64)
+    d3 = _run_subpart("tp2")
 
-    # Deployment 3: 2x K500SM TP=2 Qwen3-8B (real-weight sweep from tp2_pcie_overlap_k500sm.json)
-    tp2 = json.loads((RES / "tp2_pcie_overlap_k500sm.json").read_text(encoding="utf-8"))
-    row_1024 = next(r for r in tp2["hw_sweep_2x_k500sm_pcie"]["sweep"] if r["tokens"] == 1024)
-    tp2_cands = {
-        "nb1_120cu": row_1024["nb1_ms"],
-        "nb2_unpart": row_1024["nb2_unpart_ms"],
-        "nb2_cupart_100_20": row_1024["nb2_part_ms"],
-    }
-    tp2_oracle = min(tp2_cands.values())
-    tp2_chosen = tp2_cands["nb2_cupart_100_20"]
-    d3 = {
-        "deployment": "tp2_pcie_qwen3_8b_M1024",
-        "num_candidates_measured": 3,
-        "compiler_chosen": "nb2_cupart_100_20",
-        "gpu_oracle_best": min(tp2_cands, key=tp2_cands.get),
-        "chosen_ms": tp2_chosen,
-        "oracle_ms": tp2_oracle,
-        "pct_gpu_oracle": round(100.0 * tp2_oracle / tp2_chosen, 2),
-        "full_sweep_8_to_2048_pct_oracle": tp2["compiler_plan"]["avg_pct_gpu_oracle"],
-        "candidates_ms": tp2_cands,
-    }
-
-    # Deployment 4: 2x K500SM 1P1D Qwen3-8B (real-weight sweep from 1p1d_streaming_k500sm.json)
+    # Deployment 4: 2x K500SM 1P1D Qwen3-8B across 5 real granularities G in {1, 4, 9, 18, 36}
     p1d1 = json.loads((RES / "1p1d_streaming_k500sm.json").read_text(encoding="utf-8"))
-    row_8k = next(r for r in p1d1["prompts"] if r["prompt_len"] == 8192)
-    pd_cands = {
-        "bulk_g36": row_8k["bulk_g36"]["ttft_ms"],
-        "stream_g1": row_8k["stream_g1"]["ttft_ms"],
-    }
-    pd_oracle = min(pd_cands.values())
+    pd_cands = {f"stream_g{r['G']}": r["ttft_ms"] for r in p1d1["granularity_sweep_8k"].values()}
+    pd_oracle_key = min(pd_cands, key=pd_cands.get)
+    pd_oracle = pd_cands[pd_oracle_key]
     pd_chosen = pd_cands["stream_g1"]
     d4 = {
         "deployment": "p1d1_pcie_qwen3_8b_S8192",
-        "num_candidates_measured": 2,
+        "num_candidates_measured": len(pd_cands),
         "compiler_chosen": "stream_g1",
-        "gpu_oracle_best": min(pd_cands, key=pd_cands.get),
+        "gpu_oracle_best": pd_oracle_key,
         "chosen_ms": pd_chosen,
         "oracle_ms": pd_oracle,
         "pct_gpu_oracle": round(100.0 * pd_oracle / pd_chosen, 2),
         "candidates_ms": pd_cands,
     }
+    print(f"[Fig 14b 1P1D 8B S=8192] {pd_cands} -> {d4['pct_gpu_oracle']:.2f}% oracle")
 
-    deployments = [d1, d2, d3, d4]
+    d5 = _run_subpart("moe")
+
+    deployments = [d1, d2, d3, d4, d5]
+    total_cands = sum(d["num_candidates_measured"] for d in deployments)
     mean_oracle = round(sum(d["pct_gpu_oracle"] for d in deployments) / len(deployments), 2)
-    out = {"mean_pct_gpu_oracle_across_4_deployments": mean_oracle, "deployments": deployments}
+    out = {
+        "num_deployments": len(deployments),
+        "total_candidates_measured": total_cands,
+        "mean_pct_gpu_oracle_across_5_deployments": mean_oracle,
+        "deployments": deployments,
+    }
     (RES / "fig14b_multi_deploy_oracle.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
-    print(f"\n=== Fig 14b Real-GPU Oracle Summary: {mean_oracle:.2f}% mean across 4 deployments ===")
+    print(f"\n=== Fig 14b Real-GPU Oracle Summary: {mean_oracle:.2f}% mean across 5 deployments ({total_cands} real candidates) ===")
 
 
 if __name__ == "__main__":

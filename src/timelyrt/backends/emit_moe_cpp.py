@@ -557,6 +557,26 @@ TimelyMoEHandle* timely_moe_create(int dev0, int dev1, int comm_cus) {{
 
 void timely_moe_destroy(TimelyMoEHandle* h) {{ delete h; }}
 
+void timely_moe_repartition_cus(TimelyMoEHandle* h, int comm_cus) {{
+    if (!h) return;
+    int cc = std::max(4, std::min(CFG_TOTAL_CUS - 8, comm_cus));
+    int comp_c = CFG_TOTAL_CUS - cc;
+    for (int r = 0; r < 2; ++r) {{
+        TIMELY_HIP_CHECK(hipSetDevice(h->devs[r]));
+        TIMELY_HIP_CHECK(hipDeviceSynchronize());
+        if (h->ranks[r].s_comp) hipStreamDestroy(h->ranks[r].s_comp);
+        if (h->ranks[r].s_comm) hipStreamDestroy(h->ranks[r].s_comm);
+        h->ranks[r].s_comp = create_stream_with_cu_fraction((double)comp_c / CFG_TOTAL_CUS, CFG_TOTAL_CUS, 0);
+        h->ranks[r].s_comm = create_stream_with_cu_fraction((double)cc / CFG_TOTAL_CUS, CFG_TOTAL_CUS, comp_c);
+        TIMELY_HIPBLAS_CHECK(hipblasSetStream(h->ranks[r].blas, h->ranks[r].s_comp));
+        for (int k = 0; k < 4; ++k) {{
+            if (h->ranks[r].s_exp[k]) hipStreamDestroy(h->ranks[r].s_exp[k]);
+            h->ranks[r].s_exp[k] = create_stream_with_cu_fraction((double)comp_c / CFG_TOTAL_CUS, CFG_TOTAL_CUS, 0);
+            TIMELY_HIPBLAS_CHECK(hipblasSetStream(h->ranks[r].blas_exp[k], h->ranks[r].s_exp[k]));
+        }}
+    }}
+}}
+
 /* Round 3 Audit P0-1: Independent Full-128-Expert CPU Reference Verification!
  * Computes exact FP32 Top-8 MoE FFN summing ALL 128 experts (Rank 0 + Rank 1 weights) on CPU
  * for BOTH Rank 0 and Rank 1 tokens, and checks serial, bucketed, and staggered NB=2 against it! */
