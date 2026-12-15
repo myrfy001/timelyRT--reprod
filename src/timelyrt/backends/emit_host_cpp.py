@@ -310,7 +310,11 @@ def emit_host_cpp(host_ir: L3HostIR, kernel_ir: Optional[L3KernelIR] = None) -> 
 
 #include "timely_ffi.h"
 #include "timely_hip_rt.hpp"
+#ifdef TIMELY_USE_SEPARATE_KERNELS
+#include "timely_kernels_api.hpp"
+#else
 #include "timely_kernels.hip"
+#endif
 
 using namespace timelyrt;
 using namespace timelyrt_kernels;

@@ -15,14 +15,17 @@ Pipeline:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
+import re
 import shutil
 import subprocess
 import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Union
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
 from timely.ast_parser import parse_files
 from timelyrt.backends.emit_host_cpp import emit_host_cpp
@@ -30,7 +33,7 @@ from timelyrt.backends.emit_host_python import emit_host_python
 from timelyrt.backends.emit_host_rust import emit_host_rust
 from timelyrt.backends.emit_kernel_hip import emit_hip_kernels
 from timelyrt.backends.emit_kernel_triton import emit_triton_kernels
-from timelyrt.backends.emit_hybrid_cpp import emit_hybrid_engine_cpp
+from timelyrt.backends.emit_hybrid_cpp import emit_hybrid_engine_cpp, emit_hybrid_kernels_hip
 from timelyrt.backends.emit_multi_dcu_cpp import (
     emit_1p1d_engine_cpp,
     emit_moe_ep2_engine_cpp,
@@ -66,6 +69,128 @@ def _loc(text: str) -> int:
     return sum(1 for ln in text.splitlines() if ln.strip())
 
 
+def _emit_separate_kernel_bridge(hip_src: str) -> Tuple[str, str]:
+    """Generate `(timely_kernels_tu.hip, timely_kernels_api.hpp)` for genuine Kernel/Host
+    separate native compilation & SHA-256 kernel caching (Round 6 Audit P1-2).
+
+    `timely_kernels_tu.hip` is compiled ONCE by `hipcc --offload-arch=gfx928` into a cached
+    `libtimely_kernels_<sha16>.so`. `engine_host.cpp` includes `timely_kernels_api.hpp` and
+    compiles via plain `g++ -O3 -std=c++20` (~1s) whenever only schedule/flow changes!
+    """
+    lines = hip_src.splitlines()
+    kernels: List[Tuple[str, str, str]] = []
+    # Match every non-template `__global__ void <name>(<params>)`
+    pat = re.compile(r"(?m)^__global__\s+void\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)")
+    for m in pat.finditer(hip_src):
+        # Skip template kernels (preceded by `template<...>` on previous non-blank line)
+        prefix_lines = [ln.strip() for ln in hip_src[:m.start()].splitlines() if ln.strip()]
+        if prefix_lines and prefix_lines[-1].startswith("template"):
+            continue
+        kname = m.group(1)
+        raw_params = m.group(2)
+        # Strip inline // and /* */ comments
+        clean = re.sub(r"/\*.*?\*/", "", raw_params, flags=re.S)
+        clean = re.sub(r"//[^\n]*", "", clean)
+        parts = [p.strip() for p in clean.split(",") if p.strip()]
+        decl_parts: List[str] = []
+        arg_names: List[str] = []
+        for p in parts:
+            p_no_res = re.sub(r"\b__restrict__\b", "", p)
+            p_no_res = " ".join(p_no_res.split())
+            nm = re.search(r"([A-Za-z_][A-Za-z0-9_]*)$", p_no_res)
+            if not nm:
+                continue
+            decl_parts.append(p_no_res)
+            arg_names.append(nm.group(1))
+        kernels.append((kname, ", ".join(decl_parts), ", ".join(arg_names)))
+
+    has_flash = "timely_run_flash_prefill_gqa_bf16" in hip_src
+
+    tu_lines = [
+        '// Auto-generated separate GPU kernel compilation unit (cached by SHA-256)',
+        '#include <hip/hip_runtime.h>',
+        '#include <hip/hip_bfloat16.h>',
+        '#include <hipblas/hipblas.h>',
+        '#include <cstdint>',
+        '#include "timely_hip_rt.hpp"',
+        '#include "timely_kernels.hip"',
+        '',
+        'namespace timelyrt_kernels {',
+    ]
+    api_lines = [
+        '// Auto-generated pure-C++20 host kernel launcher bridge (zero AMDGPU device code!)',
+        '#pragma once',
+        '#include <hip/hip_runtime.h>',
+        '#include <hip/hip_bfloat16.h>',
+        '#include <hipblas/hipblas.h>',
+        '#include <cstdint>',
+        '#include "timely_hip_rt.hpp"',
+        '',
+        'namespace timelyrt_kernels {',
+        'static constexpr int WF_SIZE = 64;',
+        'static constexpr int BLOCK_THREADS = 256;',
+    ]
+
+    if has_flash:
+        flash_sig = (
+            "hipStream_t stream, hipblasHandle_t blas, timelyrt::FlashPrefillScratch& sc, "
+            "const hip_bfloat16* q_in, const hip_bfloat16* k_cache_layer, "
+            "const hip_bfloat16* v_cache_layer, const int32_t* block_table_r, "
+            "hip_bfloat16* o_out, int q_off, int M_q, int q_pos_start, "
+            "int Hq, int Hk, int Dh, int block_size, float sm_scale"
+        )
+        tu_lines.append(f'void timely_run_flash_prefill_gqa_bf16_api({flash_sig}) {{')
+        tu_lines.append(
+            '    timely_run_flash_prefill_gqa_bf16('
+            'stream, blas, sc, q_in, k_cache_layer, v_cache_layer, block_table_r, '
+            'o_out, q_off, M_q, q_pos_start, Hq, Hk, Dh, block_size, sm_scale);'
+        )
+        tu_lines.append('}')
+        api_lines.append(f'void timely_run_flash_prefill_gqa_bf16_api({flash_sig});')
+        api_lines.append(f'inline void timely_run_flash_prefill_gqa_bf16({flash_sig}) {{')
+        api_lines.append(
+            '    timely_run_flash_prefill_gqa_bf16_api('
+            'stream, blas, sc, q_in, k_cache_layer, v_cache_layer, block_table_r, '
+            'o_out, q_off, M_q, q_pos_start, Hq, Hk, Dh, block_size, sm_scale);'
+        )
+        api_lines.append('}')
+
+    tu_lines.append('extern "C" {')
+    api_lines.append('extern "C" {')
+    for kname, decls, args in kernels:
+        comma_d = (", " + decls) if decls else ""
+        comma_a = (", " + args) if args else ""
+        sig = (
+            f"void timely_launch_{kname}("
+            f"unsigned _gx, unsigned _gy, unsigned _gz, "
+            f"unsigned _bx, unsigned _by, unsigned _bz, "
+            f"size_t _sm, hipStream_t _st{comma_d})"
+        )
+        api_lines.append(sig + ";")
+        tu_lines.append(sig + " {")
+        tu_lines.append(
+            f"    hipLaunchKernelGGL({kname}, dim3(_gx, _gy, _gz), dim3(_bx, _by, _bz), _sm, _st{comma_a});"
+        )
+        tu_lines.append("}")
+    tu_lines.append('} // extern "C"')
+    tu_lines.append('} // namespace timelyrt_kernels')
+    api_lines.append('} // extern "C"')
+    api_lines.append('} // namespace timelyrt_kernels')
+    api_lines.extend([
+        '',
+        '#ifdef hipLaunchKernelGGL',
+        '#undef hipLaunchKernelGGL',
+        '#endif',
+        '#define hipLaunchKernelGGL(K, g, b, sm, st, ...) \\',
+        '    do { \\',
+        '        dim3 _tg = (g); dim3 _tb = (b); \\',
+        '        ::timelyrt_kernels::timely_launch_##K( \\',
+        '            _tg.x, _tg.y, _tg.z, _tb.x, _tb.y, _tb.z, (size_t)(sm), (st), ##__VA_ARGS__); \\',
+        '    } while (0)',
+    ])
+    return "\n".join(tu_lines) + "\n", "\n".join(api_lines) + "\n"
+
+
 def compile_specs(
     spec_paths: Sequence[Union[str, Path]],
     out_dir: Union[str, Path],
@@ -76,6 +201,7 @@ def compile_specs(
     timeof_policy: str = "full_fusion",
     hbm_cap_bytes: Optional[int] = None,
     build_native: bool = False,
+    kernel_cache_dir: Optional[Union[str, Path]] = None,
 ) -> CompileResult:
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
@@ -112,12 +238,20 @@ def compile_specs(
     for hdr in ("timely_ffi.h", "timely_hip_rt.hpp"):
         shutil.copy2(RUNTIME_DIR / hdr, out_path / hdr)
 
+    hip_src = ""
+    tu_src = ""
     if "hip" in kernel_targets:
         hip_src = emit_hip_kernels(kernel_ir)
+        if host_ir.model_arch == "qwen35_hybrid":
+            hip_src = hip_src + "\n" + emit_hybrid_kernels_hip(host_ir)
         hip_file = out_path / "timely_kernels.hip"
         hip_file.write_text(hip_src, encoding="utf-8")
         res.emitted_files["kernel_hip"] = str(hip_file)
         res.generated_kernel_loc += _loc(hip_src)
+
+        tu_src, api_src = _emit_separate_kernel_bridge(hip_src)
+        (out_path / "timely_kernels_tu.hip").write_text(tu_src, encoding="utf-8")
+        (out_path / "timely_kernels_api.hpp").write_text(api_src, encoding="utf-8")
 
     if "triton" in kernel_targets:
         tri_src = emit_triton_kernels(kernel_ir)
@@ -156,49 +290,115 @@ def compile_specs(
 
     res.emit_ms = (time.perf_counter() - t_em0) * 1000.0
 
-    # 5. Optional Native Compilation on Hygon DCU K500SM (`hipcc` + `rustc`)
+    # 5. Optional Native Compilation on Hygon DCU K500SM (Separate Kernel Cache + Host g++ + rustc!)
+    kernel_cache_hit = False
+    kernel_sha16 = ""
+    kernel_build_ms = 0.0
+    host_build_ms = 0.0
+    rust_build_ms = 0.0
     if build_native:
         t_b0 = time.perf_counter()
         arch = kernel_ir.target_arch
         hipcc = shutil.which("hipcc") or "/opt/dtk/bin/hipcc"
+        gxx = shutil.which("g++")
         if "cpp" in targets and Path(hipcc).exists():
             so_path = out_path / "libtimely_engine.so"
             needs_rccl = (host_ir.deployment_mode == "tp_overlap") or (host_ir.model_arch == "qwen3_moe")
             libs = ["-lhipblaslt", "-lhipblas", "-lamdhip64", "-lpthread"]
             if needs_rccl:
                 libs.insert(0, "-lrccl")
-            cmd = [
-                hipcc, "-O3", "-std=c++20", "-shared", "-fPIC",
-                f"--offload-arch={arch}",
-                "-x", "hip", str(out_path / "engine_host.cpp"),
-                "-I", str(out_path),
-                "-I", "/opt/dtk/include",
-                "-L", "/opt/dtk/lib",
-                *libs,
-                "-o", str(so_path),
-            ]
-            proc = subprocess.run(cmd, capture_output=True, text=True)
+
+            # 5a. Content-addressed GPU kernel shared library (`libtimely_kernels_<sha16>.so`)
+            kcache = Path(
+                kernel_cache_dir
+                if kernel_cache_dir is not None
+                else os.environ.get("TIMELY_KERNEL_CACHE_DIR", str(Path.home() / ".cache" / "timelyrt" / "kernels"))
+            )
+            kcache.mkdir(parents=True, exist_ok=True)
+            kernel_sha16 = hashlib.sha256((arch + "\n" + hip_src + "\n" + tu_src).encode("utf-8")).hexdigest()[:16]
+            k_so_name = f"libtimely_kernels_{kernel_sha16}.so"
+            cached_k_so = kcache / k_so_name
+
+            if cached_k_so.exists():
+                kernel_cache_hit = True
+            else:
+                t_k0 = time.perf_counter()
+                tmp_k_so = kcache / f".tmp_{k_so_name}.{os.getpid()}"
+                kcmd = [
+                    hipcc, "-O3", "-std=c++20", "-shared", "-fPIC",
+                    f"--offload-arch={arch}",
+                    "-x", "hip", str(out_path / "timely_kernels_tu.hip"),
+                    "-I", str(out_path),
+                    "-I", "/opt/dtk/include",
+                    "-L", "/opt/dtk/lib",
+                    "-lamdhip64",
+                    "-o", str(tmp_k_so),
+                ]
+                kproc = subprocess.run(kcmd, capture_output=True, text=True)
+                if kproc.returncode != 0:
+                    tmp_k_so.unlink(missing_ok=True)
+                    res.errors.append(f"hipcc kernel build failed:\n{kproc.stderr}\n{kproc.stdout}")
+                    return res
+                tmp_k_so.replace(cached_k_so)
+                kernel_build_ms = (time.perf_counter() - t_k0) * 1000.0
+            res.built_artifacts["kernel_so"] = str(cached_k_so)
+
+            # 5b. Pure-C++20 host compilation via `g++` (zero AMDGPU device compile on schedule changes!)
+            t_h0 = time.perf_counter()
+            if gxx:
+                hcmd = [
+                    gxx, "-O3", "-std=c++20", "-D__HIP_PLATFORM_AMD__", "-DTIMELY_USE_SEPARATE_KERNELS",
+                    "-shared", "-fPIC",
+                    str(out_path / "engine_host.cpp"),
+                    "-I", str(out_path),
+                    "-I", "/opt/dtk/include",
+                    "-L", str(kcache),
+                    "-L", "/opt/dtk/lib",
+                    f"-Wl,-rpath,{kcache}",
+                    f"-ltimely_kernels_{kernel_sha16}",
+                    *libs,
+                    "-o", str(so_path),
+                ]
+            else:
+                hcmd = [
+                    hipcc, "-O3", "-std=c++20", "-DTIMELY_USE_SEPARATE_KERNELS", "-shared", "-fPIC",
+                    f"--offload-arch={arch}",
+                    str(out_path / "engine_host.cpp"),
+                    "-I", str(out_path),
+                    "-I", "/opt/dtk/include",
+                    "-L", str(kcache),
+                    "-L", "/opt/dtk/lib",
+                    f"-Wl,-rpath,{kcache}",
+                    f"-ltimely_kernels_{kernel_sha16}",
+                    *libs,
+                    "-o", str(so_path),
+                ]
+            proc = subprocess.run(hcmd, capture_output=True, text=True)
             if proc.returncode != 0:
-                res.errors.append(f"hipcc build failed:\n{proc.stderr}\n{proc.stdout}")
+                res.errors.append(f"host build failed:\n{proc.stderr}\n{proc.stdout}")
                 return res
+            host_build_ms = (time.perf_counter() - t_h0) * 1000.0
             res.built_artifacts["lib_so"] = str(so_path)
 
             if host_ir.deployment_mode not in ("tp_overlap", "pd_stream") and host_ir.model_arch not in ("qwen3_moe", "qwen35_hybrid"):
                 # Build Rust host binary linking against libtimely_engine.so if rustc is present
                 rustc = shutil.which("rustc")
                 if "rust" in targets and rustc:
+                    t_r0 = time.perf_counter()
                     rs_bin = out_path / "timely_engine_rust"
                     rcmd = [
                         rustc, "-O", str(out_path / "engine_host.rs"),
                         "-L", f"native={out_path}",
                         "-l", "dylib=timely_engine",
                         "-C", f"link-arg=-Wl,-rpath,{out_path}",
+                        "-C", f"link-arg=-Wl,-rpath,{kcache}",
                         "-o", str(rs_bin),
                     ]
                     rproc = subprocess.run(rcmd, capture_output=True, text=True)
                     if rproc.returncode != 0:
                         res.errors.append(f"rustc build failed:\n{rproc.stderr}")
                         return res
+                    rust_build_ms = (time.perf_counter() - t_r0) * 1000.0
                     res.built_artifacts["rust_bin"] = str(rs_bin)
         else:
             res.errors.append(f"Native build requested but hipcc not found at {hipcc}")
@@ -216,6 +416,11 @@ def compile_specs(
         "optimize_ms": round(res.optimize_ms, 2),
         "emit_ms": round(res.emit_ms, 2),
         "native_build_ms": round(res.native_build_ms, 2),
+        "kernel_cache_hit": kernel_cache_hit,
+        "kernel_sha16": kernel_sha16,
+        "kernel_build_ms": round(kernel_build_ms, 2),
+        "host_build_ms": round(host_build_ms, 2),
+        "rust_build_ms": round(rust_build_ms, 2),
         "fusion_stats": l2.fusion_stats,
         "schedule_plan": {
             "nb_small": sp.nb_small,

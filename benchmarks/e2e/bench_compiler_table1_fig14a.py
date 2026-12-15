@@ -204,6 +204,7 @@ def benchmark_table1_porting_effort(build_native: bool) -> dict:
     ]
 
     hipcc = shutil.which("hipcc") or "/opt/dtk/bin/hipcc"
+    gxx = shutil.which("g++")
     rustc = shutil.which("rustc")
     has_native = build_native and Path(hipcc).exists()
 
@@ -214,59 +215,76 @@ def benchmark_table1_porting_effort(build_native: bool) -> dict:
             l1 = parse_files(dep["specs"], module_name=dep["id"])
             locs = list(l1.source_loc.values())
             model_loc, flow_loc, hw_loc = locs[0], locs[1], locs[2]
-            out_dir = tmp_root / dep["id"]
+            out_cold = tmp_root / f"{dep['id']}_cold"
+            out_warm = tmp_root / f"{dep['id']}_warm"
+            dep_cache = tmp_root / f"{dep['id']}_kcache"
 
-            # Cold compile (clean directory, full native hipcc [+ rustc] if available)
+            # 1. Cold compile: fresh empty kernel cache -> full hipcc GPU kernels + g++ host [+ rustc]
             comp_cold = compile_specs(
                 dep["specs"],
-                out_dir=out_dir,
+                out_dir=out_cold,
                 module_name=dep["id"],
                 targets=dep["targets"],
                 kernel_targets=dep["kernels"],
                 hbm_cap_bytes=dep["hbm_cap_bytes"],
                 build_native=has_native,
+                kernel_cache_dir=dep_cache,
             )
             assert comp_cold.ok, f"{dep['id']} cold compile failed: {comp_cold.errors}"
+            assert not comp_cold.summary.get("kernel_cache_hit", False)
             cold_build_s = round(comp_cold.native_build_ms / 1000.0, 2) if has_native else None
 
-            # Warm incremental build:
-            # 1) Re-run compiler frontend+opt+emit (simulating schedule/config tweak where HIP kernels hash-match)
-            kernel_hash_before = _file_sha256(out_dir / "timely_kernels.hip")
-            t_w0 = time.perf_counter()
+            # 2. Genuine Warm Incremental Build (Round 6 Audit P1-2):
+            #    Mutate a real schedule/flow knob (`CHUNK_SIZE = 1024 -> 512` or `512 -> 1024`)
+            #    in a temporary copy of the flow spec, assert `engine_host.cpp` SHA-256 CHANGED
+            #    while `timely_kernels.hip` SHA-256 is UNCHANGED, and run FULL `build_native=True`
+            #    (g++ host recompile + link against cached `libtimely_kernels_<sha16>.so` [+ rustc])!
+            flow_orig = dep["specs"][1].read_text(encoding="utf-8")
+            if "CHUNK_SIZE = 1024" in flow_orig:
+                flow_mut = flow_orig.replace("CHUNK_SIZE = 1024", "CHUNK_SIZE = 512")
+                mut_desc = "CHUNK_SIZE 1024->512"
+            elif "CHUNK_SIZE = 512" in flow_orig:
+                flow_mut = flow_orig.replace("CHUNK_SIZE = 512", "CHUNK_SIZE = 1024")
+                mut_desc = "CHUNK_SIZE 512->1024"
+            else:
+                raise AssertionError(f"Unexpected flow spec format in {dep['specs'][1]}")
+            mut_flow_path = tmp_root / f"{dep['id']}_mut_flow.py"
+            mut_flow_path.write_text(flow_mut, encoding="utf-8")
+            warm_specs = [dep["specs"][0], mut_flow_path, dep["specs"][2]]
+
             comp_warm = compile_specs(
-                dep["specs"],
-                out_dir=out_dir,
+                warm_specs,
+                out_dir=out_warm,
                 module_name=dep["id"],
                 targets=dep["targets"],
                 kernel_targets=dep["kernels"],
                 hbm_cap_bytes=dep["hbm_cap_bytes"],
-                build_native=False,
+                build_native=has_native,
+                kernel_cache_dir=dep_cache,
             )
-            assert comp_warm.ok
-            kernel_unchanged = (_file_sha256(out_dir / "timely_kernels.hip") == kernel_hash_before)
+            assert comp_warm.ok, f"{dep['id']} warm incremental build failed: {comp_warm.errors}"
 
-            warm_method = "frontend_emit_only"
+            cold_host_sha = _file_sha256(out_cold / "engine_host.cpp")
+            warm_host_sha = _file_sha256(out_warm / "engine_host.cpp")
+            cold_krn_sha = _file_sha256(out_cold / "timely_kernels.hip")
+            warm_krn_sha = _file_sha256(out_warm / "timely_kernels.hip")
+            assert warm_host_sha != cold_host_sha, f"{dep['id']} schedule mutation did NOT change engine_host.cpp!"
+            assert warm_krn_sha == cold_krn_sha, f"{dep['id']} schedule mutation unexpectedly changed timely_kernels.hip!"
+
             warm_build_s = None
+            warm_method = "frontend_emit_only"
             if has_native:
-                if "rust_bin" in comp_cold.built_artifacts and rustc and kernel_unchanged:
-                    # Genuine host-only incremental rebuild: rustc recompiles engine_host.rs linking cached libtimely_engine.so!
-                    rs_bin = out_dir / "timely_engine_rust_warm"
-                    rcmd = [
-                        rustc, "-O", str(out_dir / "engine_host.rs"),
-                        "-L", f"native={out_dir}", "-l", "dylib=timely_engine",
-                        "-C", f"link-arg=-Wl,-rpath,{out_dir}",
-                        "-o", str(rs_bin),
-                    ]
-                    rproc = subprocess.run(rcmd, capture_output=True, text=True)
-                    assert rproc.returncode == 0, rproc.stderr
-                    warm_build_s = round(time.perf_counter() - t_w0, 2)
-                    warm_method = "timelyc_reemit_plus_rustc_host_only_link_cached_hip_so"
-                else:
-                    # Content-hash kernel cache hit: timely_kernels.hip & engine_host.cpp hash-verified unchanged,
-                    # reusing cached libtimely_engine.so (plus optional second hipcc warm-filesystem rebuild time recorded separately)
-                    warm_cache_hit_s = round(time.perf_counter() - t_w0, 3)
-                    warm_build_s = warm_cache_hit_s
-                    warm_method = "timelyc_reemit_plus_sha256_artifact_cache_hit"
+                assert comp_warm.summary.get("kernel_cache_hit") is True, f"{dep['id']} missed kernel cache!"
+                # Verify the newly linked shared library loads cleanly via dlopen!
+                import ctypes
+                ctypes.CDLL(comp_warm.built_artifacts["lib_so"])
+                warm_build_s = round(comp_warm.native_build_ms / 1000.0, 2)
+                has_rs = "rust_bin" in comp_warm.built_artifacts
+                warm_method = (
+                    f"real_native_gxx_host_plus_rustc_link_cached_kernel_so ({mut_desc})"
+                    if has_rs
+                    else f"real_native_gxx_host_link_cached_kernel_so ({mut_desc})"
+                )
 
             row = {
                 "id": dep["id"],
@@ -283,7 +301,12 @@ def benchmark_table1_porting_effort(build_native: bool) -> dict:
                 "emit_ms": round(comp_cold.emit_ms, 2),
                 "frontend_total_ms": round(comp_cold.check_ms + comp_cold.optimize_ms + comp_cold.emit_ms, 2),
                 "cold_build_s": cold_build_s,
+                "cold_kernel_build_s": round(comp_cold.summary.get("kernel_build_ms", 0.0) / 1000.0, 2) if has_native else None,
+                "cold_host_build_s": round(comp_cold.summary.get("host_build_ms", 0.0) / 1000.0, 2) if has_native else None,
                 "warm_incremental_build_s": warm_build_s,
+                "warm_kernel_cache_hit": bool(comp_warm.summary.get("kernel_cache_hit", False)) if has_native else None,
+                "warm_host_sha_changed": True,
+                "warm_kernel_sha_unchanged": True,
                 "warm_build_method": warm_method,
             }
             rows.append(row)
@@ -295,9 +318,10 @@ def benchmark_table1_porting_effort(build_native: bool) -> dict:
             )
 
     return {
-        "benchmark": "Paper Table 1: Modular Spec LoC, Generated Engine LoC, and Cold/Warm Build Time",
+        "benchmark": "Paper Table 1: Modular Spec LoC, Generated Engine LoC, and Real Cold/Warm Incremental Native Build Time",
         "native_toolchain_measured": has_native,
         "hipcc_path": hipcc if has_native else None,
+        "gxx_path": gxx if has_native else None,
         "rustc_path": rustc if has_native else None,
         "deployments": rows,
     }

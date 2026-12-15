@@ -124,7 +124,11 @@ def emit_tp2_engine_cpp(host_ir: L3HostIR) -> str:
 #include <vector>
 
 #include "timely_hip_rt.hpp"
+#ifdef TIMELY_USE_SEPARATE_KERNELS
+#include "timely_kernels_api.hpp"
+#else
 #include "timely_kernels.hip"
+#endif
 
 using namespace timelyrt;
 using namespace timelyrt_kernels;
@@ -141,9 +145,12 @@ static constexpr int CFG_HQ_SHARD = CFG_HQ / CFG_TP;
 static constexpr int CFG_HK_SHARD = CFG_HK / CFG_TP;
 static constexpr int CFG_I_SHARD = CFG_I / CFG_TP;
 static constexpr int CFG_BLOCK_SIZE = 16;
+static constexpr int CFG_CHUNK_SIZE = {int(host_ir.schedule_config.get("chunk_size", 1024))};
+static constexpr int CFG_DEFAULT_G = {int(host_ir.schedule_config.get("pd_stream_granularity", 1))};
 static constexpr float CFG_RMS_EPS = {rms_eps}f;
 static constexpr float CFG_ROPE_THETA = {rope_theta}f;
 static constexpr int CFG_NB_SWITCH = {nb_switch};
+static constexpr int CFG_CHUNK_SIZE = {int(sc.get("chunk_size", 512))};
 static constexpr int CFG_TOTAL_CUS = 120;
 static constexpr int CFG_COMP_CUS = {comp_cus};
 static constexpr int CFG_COMM_CUS = {comm_cus};
@@ -1094,7 +1101,11 @@ def emit_1p1d_engine_cpp(host_ir: L3HostIR) -> str:
 #include <vector>
 
 #include "timely_hip_rt.hpp"
+#ifdef TIMELY_USE_SEPARATE_KERNELS
+#include "timely_kernels_api.hpp"
+#else
 #include "timely_kernels.hip"
+#endif
 
 using namespace timelyrt;
 using namespace timelyrt_kernels;
@@ -1107,6 +1118,8 @@ static constexpr int CFG_HQ = {Hq};
 static constexpr int CFG_HK = {Hk};
 static constexpr int CFG_DH = {Dh};
 static constexpr int CFG_BLOCK_SIZE = 16;
+static constexpr int CFG_CHUNK_SIZE = {int(host_ir.schedule_config.get("chunk_size", 1024))};
+static constexpr int CFG_DEFAULT_G = {int(host_ir.schedule_config.get("pd_stream_granularity", 1))};
 static constexpr float CFG_RMS_EPS = {rms_eps}f;
 static constexpr float CFG_ROPE_THETA = {rope_theta}f;
 static constexpr int CFG_HAS_QKNORM = {1 if ir["has_qknorm"] else 0};

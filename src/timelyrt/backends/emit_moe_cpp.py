@@ -69,7 +69,11 @@ def emit_moe_ep2_engine_cpp(host_ir: L3HostIR) -> str:
 #include <vector>
 
 #include "timely_hip_rt.hpp"
+#ifdef TIMELY_USE_SEPARATE_KERNELS
+#include "timely_kernels_api.hpp"
+#else
 #include "timely_kernels.hip"
+#endif
 
 using namespace timelyrt;
 using namespace timelyrt_kernels;
@@ -85,6 +89,7 @@ static constexpr int CFG_LOCAL_E = CFG_E / 2;
 static constexpr int CFG_TOPK = {K};
 static constexpr int CFG_W_SLABS = 12; // 12 distinct slabs (~2.25 GiB/rank > L2 cache)
 static constexpr int CFG_TOTAL_CUS = 120;
+static constexpr int CFG_CHUNK_SIZE = {int(host_ir.schedule_config.get("chunk_size", 512))};
 static constexpr int CFG_USE_GELU = {use_gelu_int};
 
 #define NCCL_CHK(c) do {{ ncclResult_t r=(c); if(r!=ncclSuccess){{fprintf(stderr,"RCCL err %d\\n",(int)r);exit(1);}} }} while(0)

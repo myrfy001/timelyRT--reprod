@@ -84,6 +84,466 @@ def _inspect_hybrid_ir(host_ir: L3HostIR) -> Dict[str, Any]:
     }
 
 
+def emit_hybrid_kernels_hip(host_ir: L3HostIR) -> str:
+    """Emit all Qwen3.5-27B Hybrid __global__ GPU kernels separately from host scheduling logic
+    so schedule/flow edits reuse the compiled gfx928 kernel cache (Round 6 Audit P1-2)."""
+    mc = host_ir.model_config
+    spec = _inspect_hybrid_ir(host_ir)
+    D = int(mc.get("D", 5120))
+    Hq = int(mc.get("Hq", 24))
+    Hk = int(mc.get("Hk", 4))
+    Dh = int(mc.get("Dh", 256))
+    rotary_dim = 64
+    rope_theta = 10000000.0
+    hk_lin = int(mc.get("Hk_lin", 16))
+    hv_lin = int(mc.get("Hv_lin", 48))
+    dk_lin = int(mc.get("Dk_lin", 128))
+    dv_lin = int(mc.get("Dv_lin", 128))
+    conv_k = int(mc.get("conv_k", 4))
+    rms_eps = float(mc.get("RMS_EPS", 1e-6))
+    has_qk_norm_int = 1 if spec["has_qk_norm"] else 0
+
+    return f'''
+// --- Qwen3.5 Native Hybrid HIP Kernels (emitted into timely_kernels.hip for separate kernel caching) ---
+namespace timelyrt_kernels {{
+
+static constexpr int HKRN_D = {D};
+static constexpr int HKRN_HQ = {Hq};
+static constexpr int HKRN_HK = {Hk};
+static constexpr int HKRN_DH = {Dh};
+static constexpr int HKRN_ROT_DIM = {rotary_dim};
+static constexpr float HKRN_ROPE_THETA = {rope_theta}f;
+static constexpr int HKRN_HK_LIN = {hk_lin};
+static constexpr int HKRN_HV_LIN = {hv_lin};
+static constexpr int HKRN_DK_LIN = {dk_lin};
+static constexpr int HKRN_DV_LIN = {dv_lin};
+static constexpr int HKRN_CONV_K = {conv_k};
+static constexpr int HKRN_BLOCK_SIZE = 16;
+static constexpr float HKRN_RMS_EPS = {rms_eps}f;
+static constexpr int HKRN_HAS_QK_NORM = {has_qk_norm_int};
+
+__global__ void timely_hybrid_split_act_mul_bf16(
+    const hip_bfloat16* __restrict__ gate,
+    const hip_bfloat16* __restrict__ up,
+    hip_bfloat16* __restrict__ out,
+    int M, int I, int use_gelu
+) {{
+    int tok = blockIdx.x;
+    if (tok >= M) return;
+    const hip_bfloat16* g = gate + (int64_t)tok * I;
+    const hip_bfloat16* u = up + (int64_t)tok * I;
+    hip_bfloat16* o = out + (int64_t)tok * I;
+    for (int i = threadIdx.x; i < I; i += blockDim.x) {{
+        float gv = bf16_to_f32(g[i]);
+        float uv = bf16_to_f32(u[i]);
+        float act = use_gelu
+            ? (0.5f * gv * (1.0f + tanhf(0.7978845608f * (gv + 0.044715f * gv * gv * gv))))
+            : (gv / (1.0f + expf(-gv)));
+        o[i] = f32_to_bf16(act * uv);
+    }}
+}}
+
+__global__ void timely_hybrid_rms_norm_1p_bf16(
+    const hip_bfloat16* __restrict__ x,
+    const hip_bfloat16* __restrict__ w,
+    hip_bfloat16* __restrict__ out,
+    int M, int D, float eps
+) {{
+    __shared__ float smem[8];
+    int tok = blockIdx.x;
+    if (tok >= M) return;
+    const bf16x8* x8 = reinterpret_cast<const bf16x8*>(x + (int64_t)tok * D);
+    const bf16x8* w8 = reinterpret_cast<const bf16x8*>(w);
+    bf16x8* o8 = reinterpret_cast<bf16x8*>(out + (int64_t)tok * D);
+    int n8 = D / 8;
+    float sq = 0.0f;
+    for (int i = threadIdx.x; i < n8; i += blockDim.x) {{
+        bf16x8 vx = x8[i];
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {{ float v = bf16_to_f32(vx.v[k]); sq = fmaf(v, v, sq); }}
+    }}
+    float tot = block_reduce_sum(sq, smem);
+    __shared__ float inv;
+    if (threadIdx.x == 0) inv = rsqrtf(tot / (float)D + eps);
+    __syncthreads();
+    for (int i = threadIdx.x; i < n8; i += blockDim.x) {{
+        bf16x8 vx = x8[i], vw = w8[i], vo;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) vo.v[k] = f32_to_bf16(bf16_to_f32(vx.v[k]) * inv * (1.0f + bf16_to_f32(vw.v[k])));
+        o8[i] = vo;
+    }}
+}}
+
+__global__ void timely_hybrid_res_rms_norm_1p_bf16(
+    hip_bfloat16* __restrict__ residual,
+    const hip_bfloat16* __restrict__ delta,
+    const hip_bfloat16* __restrict__ w,
+    hip_bfloat16* __restrict__ out,
+    int M, int D, float eps
+) {{
+    __shared__ float smem[8];
+    int tok = blockIdx.x;
+    if (tok >= M) return;
+    bf16x8* r8 = reinterpret_cast<bf16x8*>(residual + (int64_t)tok * D);
+    const bf16x8* d8 = reinterpret_cast<const bf16x8*>(delta + (int64_t)tok * D);
+    const bf16x8* w8 = reinterpret_cast<const bf16x8*>(w);
+    bf16x8* o8 = reinterpret_cast<bf16x8*>(out + (int64_t)tok * D);
+    int n8 = D / 8;
+    float sq = 0.0f;
+    for (int i = threadIdx.x; i < n8; i += blockDim.x) {{
+        bf16x8 vr = r8[i], vd = d8[i], vs;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {{
+            float v = bf16_to_f32(vr.v[k]) + bf16_to_f32(vd.v[k]);
+            vs.v[k] = f32_to_bf16(v);
+            sq = fmaf(v, v, sq);
+        }}
+        r8[i] = vs;
+    }}
+    float tot = block_reduce_sum(sq, smem);
+    __shared__ float inv;
+    if (threadIdx.x == 0) inv = rsqrtf(tot / (float)D + eps);
+    __syncthreads();
+    for (int i = threadIdx.x; i < n8; i += blockDim.x) {{
+        bf16x8 vs = r8[i], vw = w8[i], vo;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) vo.v[k] = f32_to_bf16(bf16_to_f32(vs.v[k]) * inv * (1.0f + bf16_to_f32(vw.v[k])));
+        o8[i] = vo;
+    }}
+}}
+
+__global__ void timely_hybrid_full_qk_rope_kv_bf16(
+    const hip_bfloat16* __restrict__ qg_in,
+    const hip_bfloat16* __restrict__ k_in,
+    const hip_bfloat16* __restrict__ v_in,
+    int qg_stride, int k_stride, int v_stride,
+    const hip_bfloat16* __restrict__ q_norm_w,
+    const hip_bfloat16* __restrict__ k_norm_w,
+    const int32_t* __restrict__ positions,
+    const int32_t* __restrict__ slots,
+    hip_bfloat16* __restrict__ q_out,
+    hip_bfloat16* __restrict__ gate_out,
+    hip_bfloat16* __restrict__ k_cache_layer,
+    hip_bfloat16* __restrict__ v_cache_layer,
+    int M
+) {{
+    __shared__ float buf[HKRN_DH];
+    __shared__ float smem[8];
+    int tok = blockIdx.x, h = blockIdx.y;
+    if (tok >= M) return;
+    int tid = threadIdx.x;
+    int pos = positions[tok];
+    constexpr int HALF_ROT = HKRN_ROT_DIM / 2;
+
+    if (h < HKRN_HQ) {{
+        const hip_bfloat16* src_q = qg_in + (int64_t)tok * qg_stride + (int64_t)h * (2 * HKRN_DH);
+        const hip_bfloat16* src_g = src_q + HKRN_DH;
+        hip_bfloat16* dst_g = gate_out + ((int64_t)tok * HKRN_HQ + h) * HKRN_DH;
+        float sq = 0.0f;
+        for (int d = tid; d < HKRN_DH; d += blockDim.x) {{
+            float v = bf16_to_f32(src_q[d]);
+            buf[d] = v;
+            sq = fmaf(v, v, sq);
+            dst_g[d] = src_g[d];
+        }}
+        if constexpr (HKRN_HAS_QK_NORM != 0) {{
+            float tot = block_reduce_sum(sq, smem);
+            __shared__ float inv;
+            if (tid == 0) inv = rsqrtf(tot / (float)HKRN_DH + HKRN_RMS_EPS);
+            __syncthreads();
+            for (int d = tid; d < HKRN_DH; d += blockDim.x) {{
+                buf[d] = buf[d] * inv * (1.0f + bf16_to_f32(q_norm_w[d]));
+            }}
+        }}
+        __syncthreads();
+        hip_bfloat16* dst_q = q_out + ((int64_t)tok * HKRN_HQ + h) * HKRN_DH;
+        for (int d = tid; d < HALF_ROT; d += blockDim.x) {{
+            float freq = 1.0f / powf(HKRN_ROPE_THETA, (2.0f * (float)d) / (float)HKRN_ROT_DIM);
+            float cs, sn; sincosf((float)pos * freq, &sn, &cs);
+            float x0 = buf[d], x1 = buf[d + HALF_ROT];
+            dst_q[d] = f32_to_bf16(x0 * cs - x1 * sn);
+            dst_q[d + HALF_ROT] = f32_to_bf16(x1 * cs + x0 * sn);
+        }}
+        for (int d = HKRN_ROT_DIM + tid; d < HKRN_DH; d += blockDim.x) {{
+            dst_q[d] = f32_to_bf16(buf[d]);
+        }}
+    }} else {{
+        int kh = h - HKRN_HQ;
+        const hip_bfloat16* src_k = k_in + (int64_t)tok * k_stride + (int64_t)kh * HKRN_DH;
+        const hip_bfloat16* src_v = v_in + (int64_t)tok * v_stride + (int64_t)kh * HKRN_DH;
+        float sq = 0.0f;
+        for (int d = tid; d < HKRN_DH; d += blockDim.x) {{
+            float v = bf16_to_f32(src_k[d]);
+            buf[d] = v;
+            sq = fmaf(v, v, sq);
+        }}
+        if constexpr (HKRN_HAS_QK_NORM != 0) {{
+            float tot = block_reduce_sum(sq, smem);
+            __shared__ float inv;
+            if (tid == 0) inv = rsqrtf(tot / (float)HKRN_DH + HKRN_RMS_EPS);
+            __syncthreads();
+            for (int d = tid; d < HKRN_DH; d += blockDim.x) {{
+                buf[d] = buf[d] * inv * (1.0f + bf16_to_f32(k_norm_w[d]));
+            }}
+        }}
+        __syncthreads();
+        int slot = slots[tok];
+        int64_t kv_base = (((int64_t)(slot / HKRN_BLOCK_SIZE) * HKRN_BLOCK_SIZE + (slot % HKRN_BLOCK_SIZE)) * HKRN_HK + kh) * HKRN_DH;
+        hip_bfloat16* dst_k = k_cache_layer + kv_base;
+        hip_bfloat16* dst_v = v_cache_layer + kv_base;
+        for (int d = tid; d < HALF_ROT; d += blockDim.x) {{
+            float freq = 1.0f / powf(HKRN_ROPE_THETA, (2.0f * (float)d) / (float)HKRN_ROT_DIM);
+            float cs, sn; sincosf((float)pos * freq, &sn, &cs);
+            float x0 = buf[d], x1 = buf[d + HALF_ROT];
+            dst_k[d] = f32_to_bf16(x0 * cs - x1 * sn);
+            dst_k[d + HALF_ROT] = f32_to_bf16(x1 * cs + x0 * sn);
+        }}
+        for (int d = HKRN_ROT_DIM + tid; d < HKRN_DH; d += blockDim.x) {{
+            dst_k[d] = f32_to_bf16(buf[d]);
+        }}
+        for (int d = tid; d < HKRN_DH; d += blockDim.x) dst_v[d] = src_v[d];
+    }}
+}}
+
+__global__ void timely_hybrid_attn_gate_bf16(
+    hip_bfloat16* __restrict__ attn_out,
+    const hip_bfloat16* __restrict__ gate,
+    int total_elems
+) {{
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total_elems) return;
+    float a = bf16_to_f32(attn_out[idx]);
+    float g = bf16_to_f32(gate[idx]);
+    attn_out[idx] = f32_to_bf16(a / (1.0f + expf(-g)));
+}}
+
+__global__ void timely_hybrid_causal_conv1d_silu_bf16(
+    hip_bfloat16* __restrict__ qkv,
+    hip_bfloat16* __restrict__ conv_state,
+    const hip_bfloat16* __restrict__ conv_w,
+    int M, int C, int qkv_stride
+) {{
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    float w0 = bf16_to_f32(conv_w[c * 4 + 0]);
+    float w1 = bf16_to_f32(conv_w[c * 4 + 1]);
+    float w2 = bf16_to_f32(conv_w[c * 4 + 2]);
+    float w3 = bf16_to_f32(conv_w[c * 4 + 3]);
+    float s0 = bf16_to_f32(conv_state[c * 4 + 0]);
+    float s1 = bf16_to_f32(conv_state[c * 4 + 1]);
+    float s2 = bf16_to_f32(conv_state[c * 4 + 2]);
+    float s3 = bf16_to_f32(conv_state[c * 4 + 3]);
+    for (int t = 0; t < M; ++t) {{
+        float x = bf16_to_f32(qkv[(int64_t)t * qkv_stride + c]);
+        s0 = s1; s1 = s2; s2 = s3; s3 = x;
+        float y = s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3;
+        y = y / (1.0f + expf(-y));
+        qkv[(int64_t)t * qkv_stride + c] = f32_to_bf16(y);
+    }}
+    conv_state[c * 4 + 0] = f32_to_bf16(s0);
+    conv_state[c * 4 + 1] = f32_to_bf16(s1);
+    conv_state[c * 4 + 2] = f32_to_bf16(s2);
+    conv_state[c * 4 + 3] = f32_to_bf16(s3);
+}}
+
+__global__ void timely_hybrid_causal_conv1d_silu_batched_bf16(
+    hip_bfloat16* __restrict__ qkv,
+    hip_bfloat16* __restrict__ conv_pool,
+    const int32_t* __restrict__ slot_ids,
+    const hip_bfloat16* __restrict__ conv_w,
+    size_t conv_slot_elems, int lin_idx, int B, int C, int qkv_stride
+) {{
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    int b = blockIdx.y;
+    if (c >= C || b >= B) return;
+    int sid = slot_ids[b];
+    hip_bfloat16* cs = conv_pool + (size_t)sid * conv_slot_elems + (size_t)lin_idx * C * 4;
+    float w0 = bf16_to_f32(conv_w[c * 4 + 0]);
+    float w1 = bf16_to_f32(conv_w[c * 4 + 1]);
+    float w2 = bf16_to_f32(conv_w[c * 4 + 2]);
+    float w3 = bf16_to_f32(conv_w[c * 4 + 3]);
+    float s0 = bf16_to_f32(cs[c * 4 + 1]);
+    float s1 = bf16_to_f32(cs[c * 4 + 2]);
+    float s2 = bf16_to_f32(cs[c * 4 + 3]);
+    float s3 = bf16_to_f32(qkv[(int64_t)b * qkv_stride + c]);
+    float y = s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3;
+    y = y / (1.0f + expf(-y));
+    qkv[(int64_t)b * qkv_stride + c] = f32_to_bf16(y);
+    cs[c * 4 + 0] = f32_to_bf16(s0);
+    cs[c * 4 + 1] = f32_to_bf16(s1);
+    cs[c * 4 + 2] = f32_to_bf16(s2);
+    cs[c * 4 + 3] = f32_to_bf16(s3);
+}}
+
+__global__ void timely_hybrid_gated_deltanet_bf16(
+    const hip_bfloat16* __restrict__ qkv,
+    const hip_bfloat16* __restrict__ z_in,
+    const hip_bfloat16* __restrict__ a_in,
+    const hip_bfloat16* __restrict__ b_in,
+    int qkv_stride, int z_stride, int a_stride, int b_stride,
+    const hip_bfloat16* __restrict__ A_log,
+    const hip_bfloat16* __restrict__ dt_bias,
+    const hip_bfloat16* __restrict__ norm_w,
+    float* __restrict__ rec_state,
+    hip_bfloat16* __restrict__ out,
+    int M
+) {{
+    int hv = blockIdx.x;
+    int dv = threadIdx.x;
+    if (hv >= HKRN_HV_LIN || dv >= HKRN_DV_LIN) return;
+    int hk = hv / (HKRN_HV_LIN / HKRN_HK_LIN);
+
+    __shared__ float sq[128], sk[128], smem[4], s_gexp, s_beta;
+    float* state_hv = rec_state + (int64_t)hv * 128 * 128;
+
+    float s_col[128];
+    for (int dk = 0; dk < 128; ++dk) s_col[dk] = state_hv[dk * 128 + dv];
+
+    float neg_exp_A = -expf(bf16_to_f32(A_log[hv]));
+    float dt_b = bf16_to_f32(dt_bias[hv]);
+    float nw = bf16_to_f32(norm_w[dv]);
+    constexpr float Q_SCALE = 0.08838834764831845f;
+
+    for (int t = 0; t < M; ++t) {{
+        const hip_bfloat16* row = qkv + (int64_t)t * qkv_stride;
+        float qv = bf16_to_f32(row[hk * 128 + dv]);
+        float kv = bf16_to_f32(row[2048 + hk * 128 + dv]);
+        float vv = bf16_to_f32(row[4096 + hv * 128 + dv]);
+
+        float q_sq = block_reduce_sum(qv * qv, smem);
+        __syncthreads();
+        if (dv == 0) smem[2] = rsqrtf(q_sq + 1e-6f) * Q_SCALE;
+        __syncthreads();
+        sq[dv] = qv * smem[2];
+
+        float k_sq = block_reduce_sum(kv * kv, smem);
+        __syncthreads();
+        if (dv == 0) {{
+            smem[3] = rsqrtf(k_sq + 1e-6f);
+            float x = bf16_to_f32(a_in[(int64_t)t * a_stride + hv]) + dt_b;
+            float sp = (x > 20.0f) ? x : log1pf(expf(x));
+            s_gexp = expf(neg_exp_A * sp);
+            float bv = bf16_to_f32(b_in[(int64_t)t * b_stride + hv]);
+            s_beta = 1.0f / (1.0f + expf(-bv));
+        }}
+        __syncthreads();
+        sk[dv] = kv * smem[3];
+        __syncthreads();
+
+        float gexp = s_gexp, beta = s_beta;
+        float kv_mem = 0.0f;
+        #pragma unroll 4
+        for (int dk = 0; dk < 128; ++dk) {{
+            s_col[dk] *= gexp;
+            kv_mem = fmaf(s_col[dk], sk[dk], kv_mem);
+        }}
+        float delta = (vv - kv_mem) * beta;
+        float yv = 0.0f;
+        #pragma unroll 4
+        for (int dk = 0; dk < 128; ++dk) {{
+            s_col[dk] = fmaf(sk[dk], delta, s_col[dk]);
+            yv = fmaf(s_col[dk], sq[dk], yv);
+        }}
+
+        float y_sq = block_reduce_sum(yv * yv, smem);
+        __syncthreads();
+        if (dv == 0) smem[2] = rsqrtf(y_sq / 128.0f + HKRN_RMS_EPS);
+        __syncthreads();
+        float yn = bf16_to_f32(f32_to_bf16(yv * smem[2])) * nw;
+        float zv = bf16_to_f32(z_in[(int64_t)t * z_stride + hv * 128 + dv]);
+        float z_silu = zv / (1.0f + expf(-zv));
+        out[(int64_t)t * HKRN_HV_LIN * 128 + hv * 128 + dv] = f32_to_bf16(yn * z_silu);
+        __syncthreads();
+    }}
+
+    for (int dk = 0; dk < 128; ++dk) state_hv[dk * 128 + dv] = s_col[dk];
+}}
+
+__global__ void timely_hybrid_gated_deltanet_batched_bf16(
+    const hip_bfloat16* __restrict__ qkv,
+    const hip_bfloat16* __restrict__ z_in,
+    const hip_bfloat16* __restrict__ a_in,
+    const hip_bfloat16* __restrict__ b_in,
+    int qkv_stride, int z_stride, int a_stride, int b_stride,
+    const hip_bfloat16* __restrict__ A_log,
+    const hip_bfloat16* __restrict__ dt_bias,
+    const hip_bfloat16* __restrict__ norm_w,
+    float* __restrict__ rec_pool,
+    const int32_t* __restrict__ slot_ids,
+    size_t rec_slot_elems, int lin_idx,
+    hip_bfloat16* __restrict__ out,
+    int B
+) {{
+    int hv = blockIdx.x;
+    int b = blockIdx.y;
+    int dv = threadIdx.x;
+    if (hv >= HKRN_HV_LIN || b >= B || dv >= HKRN_DV_LIN) return;
+    int hk = hv / (HKRN_HV_LIN / HKRN_HK_LIN);
+    int sid = slot_ids[b];
+
+    __shared__ float sq[128], sk[128], smem[4], s_gexp, s_beta;
+    float* state_hv = rec_pool + (size_t)sid * rec_slot_elems
+        + ((size_t)lin_idx * HKRN_HV_LIN + hv) * 128 * 128;
+
+    const hip_bfloat16* row = qkv + (int64_t)b * qkv_stride;
+    float qv = bf16_to_f32(row[hk * 128 + dv]);
+    float kv = bf16_to_f32(row[2048 + hk * 128 + dv]);
+    float vv = bf16_to_f32(row[4096 + hv * 128 + dv]);
+
+    constexpr float Q_SCALE = 0.08838834764831845f;
+    float q_sq = block_reduce_sum(qv * qv, smem);
+    __syncthreads();
+    if (dv == 0) smem[2] = rsqrtf(q_sq + 1e-6f) * Q_SCALE;
+    __syncthreads();
+    sq[dv] = qv * smem[2];
+
+    float k_sq = block_reduce_sum(kv * kv, smem);
+    __syncthreads();
+    if (dv == 0) {{
+        smem[3] = rsqrtf(k_sq + 1e-6f);
+        float neg_exp_A = -expf(bf16_to_f32(A_log[hv]));
+        float x = bf16_to_f32(a_in[(int64_t)b * a_stride + hv]) + bf16_to_f32(dt_bias[hv]);
+        float sp = (x > 20.0f) ? x : log1pf(expf(x));
+        s_gexp = expf(neg_exp_A * sp);
+        float bv = bf16_to_f32(b_in[(int64_t)b * b_stride + hv]);
+        s_beta = 1.0f / (1.0f + expf(-bv));
+    }}
+    __syncthreads();
+    sk[dv] = kv * smem[3];
+    __syncthreads();
+
+    float gexp = s_gexp, beta = s_beta;
+    float s_col[128];
+    float kv_mem = 0.0f;
+    #pragma unroll 4
+    for (int dk = 0; dk < 128; ++dk) {{
+        float sv = state_hv[dk * 128 + dv] * gexp;
+        s_col[dk] = sv;
+        kv_mem = fmaf(sv, sk[dk], kv_mem);
+    }}
+    float delta = (vv - kv_mem) * beta;
+    float yv = 0.0f;
+    #pragma unroll 4
+    for (int dk = 0; dk < 128; ++dk) {{
+        float sv = fmaf(sk[dk], delta, s_col[dk]);
+        state_hv[dk * 128 + dv] = sv;
+        yv = fmaf(sv, sq[dk], yv);
+    }}
+
+    float y_sq = block_reduce_sum(yv * yv, smem);
+    __syncthreads();
+    if (dv == 0) smem[2] = rsqrtf(y_sq / 128.0f + HKRN_RMS_EPS);
+    __syncthreads();
+    float yn = bf16_to_f32(f32_to_bf16(yv * smem[2])) * bf16_to_f32(norm_w[dv]);
+    float zv = bf16_to_f32(z_in[(int64_t)b * z_stride + hv * 128 + dv]);
+    float z_silu = zv / (1.0f + expf(-zv));
+    out[(int64_t)b * HKRN_HV_LIN * 128 + hv * 128 + dv] = f32_to_bf16(yn * z_silu);
+}}
+
+}} // namespace timelyrt_kernels
+'''
+
+
 def emit_hybrid_engine_cpp(host_ir: L3HostIR) -> str:
     mc = host_ir.model_config
     spec = _inspect_hybrid_ir(host_ir)
@@ -263,7 +723,11 @@ def emit_hybrid_engine_cpp(host_ir: L3HostIR) -> str:
 #include <vector>
 
 #include "timely_hip_rt.hpp"
+#ifdef TIMELY_USE_SEPARATE_KERNELS
+#include "timely_kernels_api.hpp"
+#else
 #include "timely_kernels.hip"
+#endif
 
 using namespace timelyrt;
 using namespace timelyrt_kernels;
@@ -299,435 +763,8 @@ static constexpr int HCFG_MERGE_LIN_IN = {merge_lin_in_int};
 static constexpr int HCFG_HAS_QK_NORM = {has_qk_norm_int};
 static constexpr int HCFG_HAS_CONV1D = {has_conv1d_int};
 static constexpr int HCFG_MAX_BATCH = 16;
+static constexpr int HCFG_CHUNK_SIZE = {int(host_ir.schedule_config.get("chunk_size", 1024))};
 static constexpr int HCFG_MAX_PREFIX_ENTRIES = 64;
-
-// --- Qwen3.5 Native Hybrid HIP Kernels ---
-
-__global__ void timely_hybrid_split_act_mul_bf16(
-    const hip_bfloat16* __restrict__ gate,
-    const hip_bfloat16* __restrict__ up,
-    hip_bfloat16* __restrict__ out,
-    int M, int I, int use_gelu
-) {{
-    int tok = blockIdx.x;
-    if (tok >= M) return;
-    const hip_bfloat16* g = gate + (int64_t)tok * I;
-    const hip_bfloat16* u = up + (int64_t)tok * I;
-    hip_bfloat16* o = out + (int64_t)tok * I;
-    for (int i = threadIdx.x; i < I; i += blockDim.x) {{
-        float gv = bf16_to_f32(g[i]);
-        float uv = bf16_to_f32(u[i]);
-        float act = use_gelu
-            ? (0.5f * gv * (1.0f + tanhf(0.7978845608f * (gv + 0.044715f * gv * gv * gv))))
-            : (gv / (1.0f + expf(-gv)));
-        o[i] = f32_to_bf16(act * uv);
-    }}
-}}
-
-/* Gemma-style (1 + w) RMSNorm used by Qwen3_5RMSNorm */
-__global__ void timely_hybrid_rms_norm_1p_bf16(
-    const hip_bfloat16* __restrict__ x,
-    const hip_bfloat16* __restrict__ w,
-    hip_bfloat16* __restrict__ out,
-    int M, int D, float eps
-) {{
-    __shared__ float smem[8];
-    int tok = blockIdx.x;
-    if (tok >= M) return;
-    const bf16x8* x8 = reinterpret_cast<const bf16x8*>(x + (int64_t)tok * D);
-    const bf16x8* w8 = reinterpret_cast<const bf16x8*>(w);
-    bf16x8* o8 = reinterpret_cast<bf16x8*>(out + (int64_t)tok * D);
-    int n8 = D / 8;
-    float sq = 0.0f;
-    for (int i = threadIdx.x; i < n8; i += blockDim.x) {{
-        bf16x8 vx = x8[i];
-        #pragma unroll
-        for (int k = 0; k < 8; ++k) {{ float v = bf16_to_f32(vx.v[k]); sq = fmaf(v, v, sq); }}
-    }}
-    float tot = block_reduce_sum(sq, smem);
-    __shared__ float inv;
-    if (threadIdx.x == 0) inv = rsqrtf(tot / (float)D + eps);
-    __syncthreads();
-    for (int i = threadIdx.x; i < n8; i += blockDim.x) {{
-        bf16x8 vx = x8[i], vw = w8[i], vo;
-        #pragma unroll
-        for (int k = 0; k < 8; ++k) vo.v[k] = f32_to_bf16(bf16_to_f32(vx.v[k]) * inv * (1.0f + bf16_to_f32(vw.v[k])));
-        o8[i] = vo;
-    }}
-}}
-
-/* Fused ResidualAdd + (1 + w) RMSNorm */
-__global__ void timely_hybrid_res_rms_norm_1p_bf16(
-    hip_bfloat16* __restrict__ residual,
-    const hip_bfloat16* __restrict__ delta,
-    const hip_bfloat16* __restrict__ w,
-    hip_bfloat16* __restrict__ out,
-    int M, int D, float eps
-) {{
-    __shared__ float smem[8];
-    int tok = blockIdx.x;
-    if (tok >= M) return;
-    bf16x8* r8 = reinterpret_cast<bf16x8*>(residual + (int64_t)tok * D);
-    const bf16x8* d8 = reinterpret_cast<const bf16x8*>(delta + (int64_t)tok * D);
-    const bf16x8* w8 = reinterpret_cast<const bf16x8*>(w);
-    bf16x8* o8 = reinterpret_cast<bf16x8*>(out + (int64_t)tok * D);
-    int n8 = D / 8;
-    float sq = 0.0f;
-    for (int i = threadIdx.x; i < n8; i += blockDim.x) {{
-        bf16x8 vr = r8[i], vd = d8[i], vs;
-        #pragma unroll
-        for (int k = 0; k < 8; ++k) {{
-            float v = bf16_to_f32(vr.v[k]) + bf16_to_f32(vd.v[k]);
-            vs.v[k] = f32_to_bf16(v);
-            sq = fmaf(v, v, sq);
-        }}
-        r8[i] = vs;
-    }}
-    float tot = block_reduce_sum(sq, smem);
-    __shared__ float inv;
-    if (threadIdx.x == 0) inv = rsqrtf(tot / (float)D + eps);
-    __syncthreads();
-    for (int i = threadIdx.x; i < n8; i += blockDim.x) {{
-        bf16x8 vs = r8[i], vw = w8[i], vo;
-        #pragma unroll
-        for (int k = 0; k < 8; ++k) vo.v[k] = f32_to_bf16(bf16_to_f32(vs.v[k]) * inv * (1.0f + bf16_to_f32(vw.v[k])));
-        o8[i] = vo;
-    }}
-}}
-
-/* Qwen3.5 Full-Attn: split strided q/k/v -> q + gate, optional (1+w) q_norm/k_norm + Partial NeoX RoPE + KV store */
-__global__ void timely_hybrid_full_qk_rope_kv_bf16(
-    const hip_bfloat16* __restrict__ qg_in,
-    const hip_bfloat16* __restrict__ k_in,
-    const hip_bfloat16* __restrict__ v_in,
-    int qg_stride, int k_stride, int v_stride,
-    const hip_bfloat16* __restrict__ q_norm_w,
-    const hip_bfloat16* __restrict__ k_norm_w,
-    const int32_t* __restrict__ positions,
-    const int32_t* __restrict__ slots,
-    hip_bfloat16* __restrict__ q_out,
-    hip_bfloat16* __restrict__ gate_out,
-    hip_bfloat16* __restrict__ k_cache_layer,
-    hip_bfloat16* __restrict__ v_cache_layer,
-    int M
-) {{
-    __shared__ float buf[HCFG_DH];
-    __shared__ float smem[8];
-    int tok = blockIdx.x, h = blockIdx.y;
-    if (tok >= M) return;
-    int tid = threadIdx.x;
-    int pos = positions[tok];
-    constexpr int HALF_ROT = HCFG_ROT_DIM / 2;
-
-    if (h < HCFG_HQ) {{
-        const hip_bfloat16* src_q = qg_in + (int64_t)tok * qg_stride + (int64_t)h * (2 * HCFG_DH);
-        const hip_bfloat16* src_g = src_q + HCFG_DH;
-        hip_bfloat16* dst_g = gate_out + ((int64_t)tok * HCFG_HQ + h) * HCFG_DH;
-        float sq = 0.0f;
-        for (int d = tid; d < HCFG_DH; d += blockDim.x) {{
-            float v = bf16_to_f32(src_q[d]);
-            buf[d] = v;
-            sq = fmaf(v, v, sq);
-            dst_g[d] = src_g[d];
-        }}
-        if constexpr (HCFG_HAS_QK_NORM != 0) {{
-            float tot = block_reduce_sum(sq, smem);
-            __shared__ float inv;
-            if (tid == 0) inv = rsqrtf(tot / (float)HCFG_DH + HCFG_RMS_EPS);
-            __syncthreads();
-            for (int d = tid; d < HCFG_DH; d += blockDim.x) {{
-                buf[d] = buf[d] * inv * (1.0f + bf16_to_f32(q_norm_w[d]));
-            }}
-        }}
-        __syncthreads();
-        hip_bfloat16* dst_q = q_out + ((int64_t)tok * HCFG_HQ + h) * HCFG_DH;
-        for (int d = tid; d < HALF_ROT; d += blockDim.x) {{
-            float freq = 1.0f / powf(HCFG_ROPE_THETA, (2.0f * (float)d) / (float)HCFG_ROT_DIM);
-            float cs, sn; sincosf((float)pos * freq, &sn, &cs);
-            float x0 = buf[d], x1 = buf[d + HALF_ROT];
-            dst_q[d] = f32_to_bf16(x0 * cs - x1 * sn);
-            dst_q[d + HALF_ROT] = f32_to_bf16(x1 * cs + x0 * sn);
-        }}
-        for (int d = HCFG_ROT_DIM + tid; d < HCFG_DH; d += blockDim.x) {{
-            dst_q[d] = f32_to_bf16(buf[d]);
-        }}
-    }} else {{
-        int kh = h - HCFG_HQ;
-        const hip_bfloat16* src_k = k_in + (int64_t)tok * k_stride + (int64_t)kh * HCFG_DH;
-        const hip_bfloat16* src_v = v_in + (int64_t)tok * v_stride + (int64_t)kh * HCFG_DH;
-        float sq = 0.0f;
-        for (int d = tid; d < HCFG_DH; d += blockDim.x) {{
-            float v = bf16_to_f32(src_k[d]);
-            buf[d] = v;
-            sq = fmaf(v, v, sq);
-        }}
-        if constexpr (HCFG_HAS_QK_NORM != 0) {{
-            float tot = block_reduce_sum(sq, smem);
-            __shared__ float inv;
-            if (tid == 0) inv = rsqrtf(tot / (float)HCFG_DH + HCFG_RMS_EPS);
-            __syncthreads();
-            for (int d = tid; d < HCFG_DH; d += blockDim.x) {{
-                buf[d] = buf[d] * inv * (1.0f + bf16_to_f32(k_norm_w[d]));
-            }}
-        }}
-        __syncthreads();
-        int slot = slots[tok];
-        int64_t kv_base = (((int64_t)(slot / HCFG_BLOCK_SIZE) * HCFG_BLOCK_SIZE + (slot % HCFG_BLOCK_SIZE)) * HCFG_HK + kh) * HCFG_DH;
-        hip_bfloat16* dst_k = k_cache_layer + kv_base;
-        hip_bfloat16* dst_v = v_cache_layer + kv_base;
-        for (int d = tid; d < HALF_ROT; d += blockDim.x) {{
-            float freq = 1.0f / powf(HCFG_ROPE_THETA, (2.0f * (float)d) / (float)HCFG_ROT_DIM);
-            float cs, sn; sincosf((float)pos * freq, &sn, &cs);
-            float x0 = buf[d], x1 = buf[d + HALF_ROT];
-            dst_k[d] = f32_to_bf16(x0 * cs - x1 * sn);
-            dst_k[d + HALF_ROT] = f32_to_bf16(x1 * cs + x0 * sn);
-        }}
-        for (int d = HCFG_ROT_DIM + tid; d < HCFG_DH; d += blockDim.x) {{
-            dst_k[d] = f32_to_bf16(buf[d]);
-        }}
-        for (int d = tid; d < HCFG_DH; d += blockDim.x) dst_v[d] = src_v[d];
-    }}
-}}
-
-/* Apply sigmoid output gate to Full-Attention output */
-__global__ void timely_hybrid_attn_gate_bf16(
-    hip_bfloat16* __restrict__ attn_out,
-    const hip_bfloat16* __restrict__ gate,
-    int total_elems
-) {{
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= total_elems) return;
-    float a = bf16_to_f32(attn_out[idx]);
-    float g = bf16_to_f32(gate[idx]);
-    attn_out[idx] = f32_to_bf16(a / (1.0f + expf(-g)));
-}}
-
-/* Ring(4) Causal Depthwise Conv1D + SiLU for sequential M-token prefill of a single slot */
-__global__ void timely_hybrid_causal_conv1d_silu_bf16(
-    hip_bfloat16* __restrict__ qkv,
-    hip_bfloat16* __restrict__ conv_state,
-    const hip_bfloat16* __restrict__ conv_w,
-    int M, int C, int qkv_stride
-) {{
-    int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= C) return;
-    float w0 = bf16_to_f32(conv_w[c * 4 + 0]);
-    float w1 = bf16_to_f32(conv_w[c * 4 + 1]);
-    float w2 = bf16_to_f32(conv_w[c * 4 + 2]);
-    float w3 = bf16_to_f32(conv_w[c * 4 + 3]);
-    float s0 = bf16_to_f32(conv_state[c * 4 + 0]);
-    float s1 = bf16_to_f32(conv_state[c * 4 + 1]);
-    float s2 = bf16_to_f32(conv_state[c * 4 + 2]);
-    float s3 = bf16_to_f32(conv_state[c * 4 + 3]);
-    for (int t = 0; t < M; ++t) {{
-        float x = bf16_to_f32(qkv[(int64_t)t * qkv_stride + c]);
-        s0 = s1; s1 = s2; s2 = s3; s3 = x;
-        float y = s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3;
-        y = y / (1.0f + expf(-y));
-        qkv[(int64_t)t * qkv_stride + c] = f32_to_bf16(y);
-    }}
-    conv_state[c * 4 + 0] = f32_to_bf16(s0);
-    conv_state[c * 4 + 1] = f32_to_bf16(s1);
-    conv_state[c * 4 + 2] = f32_to_bf16(s2);
-    conv_state[c * 4 + 3] = f32_to_bf16(s3);
-}}
-
-/* Batched Ring(4) Causal Conv1D + SiLU across B concurrent decode requests (1 step each) */
-__global__ void timely_hybrid_causal_conv1d_silu_batched_bf16(
-    hip_bfloat16* __restrict__ qkv,         // [B, qkv_stride]
-    hip_bfloat16* __restrict__ conv_pool,   // [num_slots, L_lin, C, 4]
-    const int32_t* __restrict__ slot_ids,   // [B]
-    const hip_bfloat16* __restrict__ conv_w,// [C, 4]
-    size_t conv_slot_elems, int lin_idx, int B, int C, int qkv_stride
-) {{
-    int c = blockIdx.x * blockDim.x + threadIdx.x;
-    int b = blockIdx.y;
-    if (c >= C || b >= B) return;
-    int sid = slot_ids[b];
-    hip_bfloat16* cs = conv_pool + (size_t)sid * conv_slot_elems + (size_t)lin_idx * C * 4;
-    float w0 = bf16_to_f32(conv_w[c * 4 + 0]);
-    float w1 = bf16_to_f32(conv_w[c * 4 + 1]);
-    float w2 = bf16_to_f32(conv_w[c * 4 + 2]);
-    float w3 = bf16_to_f32(conv_w[c * 4 + 3]);
-    float s0 = bf16_to_f32(cs[c * 4 + 1]);
-    float s1 = bf16_to_f32(cs[c * 4 + 2]);
-    float s2 = bf16_to_f32(cs[c * 4 + 3]);
-    float s3 = bf16_to_f32(qkv[(int64_t)b * qkv_stride + c]);
-    float y = s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3;
-    y = y / (1.0f + expf(-y));
-    qkv[(int64_t)b * qkv_stride + c] = f32_to_bf16(y);
-    cs[c * 4 + 0] = f32_to_bf16(s0);
-    cs[c * 4 + 1] = f32_to_bf16(s1);
-    cs[c * 4 + 2] = f32_to_bf16(s2);
-    cs[c * 4 + 3] = f32_to_bf16(s3);
-}}
-
-/* Register-Resident GatedDeltaNet Recurrence for sequential M-token prefill (1 block per v-head) */
-__global__ void timely_hybrid_gated_deltanet_bf16(
-    const hip_bfloat16* __restrict__ qkv,
-    const hip_bfloat16* __restrict__ z_in,
-    const hip_bfloat16* __restrict__ a_in,
-    const hip_bfloat16* __restrict__ b_in,
-    int qkv_stride, int z_stride, int a_stride, int b_stride,
-    const hip_bfloat16* __restrict__ A_log,
-    const hip_bfloat16* __restrict__ dt_bias,
-    const hip_bfloat16* __restrict__ norm_w,
-    float* __restrict__ rec_state,
-    hip_bfloat16* __restrict__ out,
-    int M
-) {{
-    int hv = blockIdx.x;
-    int dv = threadIdx.x;
-    if (hv >= HCFG_HV_LIN || dv >= HCFG_DV_LIN) return;
-    int hk = hv / (HCFG_HV_LIN / HCFG_HK_LIN);
-
-    __shared__ float sq[128], sk[128], smem[4], s_gexp, s_beta;
-    float* state_hv = rec_state + (int64_t)hv * 128 * 128;
-
-    float s_col[128];
-    for (int dk = 0; dk < 128; ++dk) s_col[dk] = state_hv[dk * 128 + dv];
-
-    float neg_exp_A = -expf(bf16_to_f32(A_log[hv]));
-    float dt_b = bf16_to_f32(dt_bias[hv]);
-    float nw = bf16_to_f32(norm_w[dv]);
-    constexpr float Q_SCALE = 0.08838834764831845f;
-
-    for (int t = 0; t < M; ++t) {{
-        const hip_bfloat16* row = qkv + (int64_t)t * qkv_stride;
-        float qv = bf16_to_f32(row[hk * 128 + dv]);
-        float kv = bf16_to_f32(row[2048 + hk * 128 + dv]);
-        float vv = bf16_to_f32(row[4096 + hv * 128 + dv]);
-
-        float q_sq = block_reduce_sum(qv * qv, smem);
-        __syncthreads();
-        if (dv == 0) smem[2] = rsqrtf(q_sq + 1e-6f) * Q_SCALE;
-        __syncthreads();
-        sq[dv] = qv * smem[2];
-
-        float k_sq = block_reduce_sum(kv * kv, smem);
-        __syncthreads();
-        if (dv == 0) {{
-            smem[3] = rsqrtf(k_sq + 1e-6f);
-            float x = bf16_to_f32(a_in[(int64_t)t * a_stride + hv]) + dt_b;
-            float sp = (x > 20.0f) ? x : log1pf(expf(x));
-            s_gexp = expf(neg_exp_A * sp);
-            float bv = bf16_to_f32(b_in[(int64_t)t * b_stride + hv]);
-            s_beta = 1.0f / (1.0f + expf(-bv));
-        }}
-        __syncthreads();
-        sk[dv] = kv * smem[3];
-        __syncthreads();
-
-        float gexp = s_gexp, beta = s_beta;
-        float kv_mem = 0.0f;
-        #pragma unroll 4
-        for (int dk = 0; dk < 128; ++dk) {{
-            s_col[dk] *= gexp;
-            kv_mem = fmaf(s_col[dk], sk[dk], kv_mem);
-        }}
-        float delta = (vv - kv_mem) * beta;
-        float yv = 0.0f;
-        #pragma unroll 4
-        for (int dk = 0; dk < 128; ++dk) {{
-            s_col[dk] = fmaf(sk[dk], delta, s_col[dk]);
-            yv = fmaf(s_col[dk], sq[dk], yv);
-        }}
-
-        float y_sq = block_reduce_sum(yv * yv, smem);
-        __syncthreads();
-        if (dv == 0) smem[2] = rsqrtf(y_sq / 128.0f + HCFG_RMS_EPS);
-        __syncthreads();
-        float yn = bf16_to_f32(f32_to_bf16(yv * smem[2])) * nw;
-        float zv = bf16_to_f32(z_in[(int64_t)t * z_stride + hv * 128 + dv]);
-        float z_silu = zv / (1.0f + expf(-zv));
-        out[(int64_t)t * HCFG_HV_LIN * 128 + hv * 128 + dv] = f32_to_bf16(yn * z_silu);
-        __syncthreads();
-    }}
-
-    for (int dk = 0; dk < 128; ++dk) state_hv[dk * 128 + dv] = s_col[dk];
-}}
-
-/* Batched GatedDeltaNet Decode Step across B concurrent requests: grid=(HCFG_HV_LIN, B), block=(128) */
-__global__ void timely_hybrid_gated_deltanet_batched_bf16(
-    const hip_bfloat16* __restrict__ qkv,
-    const hip_bfloat16* __restrict__ z_in,
-    const hip_bfloat16* __restrict__ a_in,
-    const hip_bfloat16* __restrict__ b_in,
-    int qkv_stride, int z_stride, int a_stride, int b_stride,
-    const hip_bfloat16* __restrict__ A_log,
-    const hip_bfloat16* __restrict__ dt_bias,
-    const hip_bfloat16* __restrict__ norm_w,
-    float* __restrict__ rec_pool,
-    const int32_t* __restrict__ slot_ids,
-    size_t rec_slot_elems, int lin_idx,
-    hip_bfloat16* __restrict__ out,
-    int B
-) {{
-    int hv = blockIdx.x;
-    int b = blockIdx.y;
-    int dv = threadIdx.x;
-    if (hv >= HCFG_HV_LIN || b >= B || dv >= HCFG_DV_LIN) return;
-    int hk = hv / (HCFG_HV_LIN / HCFG_HK_LIN);
-    int sid = slot_ids[b];
-
-    __shared__ float sq[128], sk[128], smem[4], s_gexp, s_beta;
-    float* state_hv = rec_pool + (size_t)sid * rec_slot_elems
-        + ((size_t)lin_idx * HCFG_HV_LIN + hv) * 128 * 128;
-
-    const hip_bfloat16* row = qkv + (int64_t)b * qkv_stride;
-    float qv = bf16_to_f32(row[hk * 128 + dv]);
-    float kv = bf16_to_f32(row[2048 + hk * 128 + dv]);
-    float vv = bf16_to_f32(row[4096 + hv * 128 + dv]);
-
-    constexpr float Q_SCALE = 0.08838834764831845f;
-    float q_sq = block_reduce_sum(qv * qv, smem);
-    __syncthreads();
-    if (dv == 0) smem[2] = rsqrtf(q_sq + 1e-6f) * Q_SCALE;
-    __syncthreads();
-    sq[dv] = qv * smem[2];
-
-    float k_sq = block_reduce_sum(kv * kv, smem);
-    __syncthreads();
-    if (dv == 0) {{
-        smem[3] = rsqrtf(k_sq + 1e-6f);
-        float neg_exp_A = -expf(bf16_to_f32(A_log[hv]));
-        float x = bf16_to_f32(a_in[(int64_t)b * a_stride + hv]) + bf16_to_f32(dt_bias[hv]);
-        float sp = (x > 20.0f) ? x : log1pf(expf(x));
-        s_gexp = expf(neg_exp_A * sp);
-        float bv = bf16_to_f32(b_in[(int64_t)b * b_stride + hv]);
-        s_beta = 1.0f / (1.0f + expf(-bv));
-    }}
-    __syncthreads();
-    sk[dv] = kv * smem[3];
-    __syncthreads();
-
-    float gexp = s_gexp, beta = s_beta;
-    float s_col[128];
-    float kv_mem = 0.0f;
-    #pragma unroll 4
-    for (int dk = 0; dk < 128; ++dk) {{
-        float sv = state_hv[dk * 128 + dv] * gexp;
-        s_col[dk] = sv;
-        kv_mem = fmaf(sv, sk[dk], kv_mem);
-    }}
-    float delta = (vv - kv_mem) * beta;
-    float yv = 0.0f;
-    #pragma unroll 4
-    for (int dk = 0; dk < 128; ++dk) {{
-        float sv = fmaf(sk[dk], delta, s_col[dk]);
-        state_hv[dk * 128 + dv] = sv;
-        yv = fmaf(sv, sq[dk], yv);
-    }}
-
-    float y_sq = block_reduce_sum(yv * yv, smem);
-    __syncthreads();
-    if (dv == 0) smem[2] = rsqrtf(y_sq / 128.0f + HCFG_RMS_EPS);
-    __syncthreads();
-    float yn = bf16_to_f32(f32_to_bf16(yv * smem[2])) * bf16_to_f32(norm_w[dv]);
-    float zv = bf16_to_f32(z_in[(int64_t)b * z_stride + hv * 128 + dv]);
-    float z_silu = zv / (1.0f + expf(-zv));
-    out[(int64_t)b * HCFG_HV_LIN * 128 + hv * 128 + dv] = f32_to_bf16(yn * z_silu);
-}}
 
 struct HybridLayerWeights {{
     bool is_full = false;
@@ -770,7 +807,7 @@ struct TimelyHybridHandle {{
     hip_bfloat16 *w_embed = nullptr, *w_final_norm = nullptr, *w_lm_head = nullptr;
     HybridLayerWeights layers[HCFG_L];
 
-    int max_toks = 1024;
+    int max_toks = HCFG_CHUNK_SIZE;
     int num_linear_slots = 12;
     int num_kv_blocks = 2048;
     int max_blocks_per_req = 256;
