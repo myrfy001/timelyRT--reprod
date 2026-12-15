@@ -1,7 +1,7 @@
 {
   "model": "Qwen3-8B_1P1D_real_weights_FlashAttn2",
-  "dev_p": 2,
-  "dev_d": 3,
+  "dev_p": 0,
+  "dev_d": 2,
   "p2p_capable": true,
   "parity_g1_vs_g36_exact": true,
   "decoded_tokens": [
@@ -28,14 +28,14 @@
       "kv_total_mb": 576.0,
       "tok_match": true,
       "bulk_g36": {
-        "prefill_ms": 3806.32,
-        "kv_wait_ms": 46.22,
-        "ttft_ms": 3852.54
+        "prefill_ms": 1903.42,
+        "kv_wait_ms": 45.57,
+        "ttft_ms": 1948.99
       },
       "stream_g1": {
-        "prefill_ms": 3809.24,
+        "prefill_ms": 1904.32,
         "kv_wait_ms": 0.0,
-        "ttft_ms": 3809.24
+        "ttft_ms": 1904.32
       },
       "wait_reduction_pct": 100.0
     },
@@ -44,14 +44,14 @@
       "kv_total_mb": 1152.0,
       "tok_match": true,
       "bulk_g36": {
-        "prefill_ms": 11937.37,
-        "kv_wait_ms": 91.56,
-        "ttft_ms": 12028.93
+        "prefill_ms": 5895.76,
+        "kv_wait_ms": 89.52,
+        "ttft_ms": 5985.28
       },
       "stream_g1": {
-        "prefill_ms": 11942.88,
+        "prefill_ms": 5899.91,
         "kv_wait_ms": 0.0,
-        "ttft_ms": 11942.88
+        "ttft_ms": 5899.91
       },
       "wait_reduction_pct": 100.0
     },
@@ -60,35 +60,35 @@
       "kv_total_mb": 2304.0,
       "tok_match": true,
       "bulk_g36": {
-        "prefill_ms": 41180.66,
-        "kv_wait_ms": 179.6,
-        "ttft_ms": 41360.26
+        "prefill_ms": 20152.39,
+        "kv_wait_ms": 181.19,
+        "ttft_ms": 20333.58
       },
       "stream_g1": {
-        "prefill_ms": 41198.64,
+        "prefill_ms": 20164.76,
         "kv_wait_ms": 0.0,
-        "ttft_ms": 41198.64
+        "ttft_ms": 20164.76
       },
       "wait_reduction_pct": 100.0
     }
   ],
   "concurrent_decode_512": {
     "prefill_stream_len": 8192,
-    "concurrent_decode_steps_measured": 547,
-    "isolated_p50_ms": 43.26,
-    "isolated_p95_ms": 44.19,
-    "concurrent_p50_ms": 43.62,
-    "concurrent_p95_ms": 44.99
+    "concurrent_decode_steps_measured": 260,
+    "isolated_p50_ms": 44.12,
+    "isolated_p95_ms": 44.87,
+    "concurrent_p50_ms": 44.48,
+    "concurrent_p95_ms": 45.75
   },
   "build_summary": {
     "module_name": "qwen3_8b_1p1d",
     "spec_loc": 72,
     "generated_host_loc": 338,
     "generated_kernel_loc": 723,
-    "check_ms": 100.88,
-    "optimize_ms": 1.46,
-    "emit_ms": 2.79,
-    "native_build_ms": 10255.06,
+    "check_ms": 99.08,
+    "optimize_ms": 1.5,
+    "emit_ms": 3.32,
+    "native_build_ms": 10273.73,
     "fusion_stats": {
       "unfused_custom_launches": 362,
       "fused_custom_launches": 182,

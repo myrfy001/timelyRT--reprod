@@ -287,27 +287,33 @@ def rank_schedule_space(
     return evals, elapsed_ms
 
 
-def search_414_l1_schedule_space(
+def search_full_depth_l1_schedule_space(
     hw: L1Hardware,
     model_cfg: Dict[str, float],
     *,
     tokens: int = 1024,
     is_moe: bool = False,
 ) -> Dict[str, object]:
-    """Construct 414 candidate L1 schedules, statically prune illegal ones via `check_module`,
-    and analytically rank all valid survivors (Section 7.5: 414 -> ~66 valid, ~84% pruned in <1s!)."""
+    """Audit #7: Natural full-depth (L-layer) L1 schedule space search with ZERO artificial slicing.
+
+    Constructs the complete Cartesian product of:
+      - Schedule parameter tuples: (NB, II, comm_cu_frac, chunk_size, lead) -> 28 natural tuples
+      - Structural L1 timing/slice policies across ALL `L` transformer layers (e.g. L=36):
+          * comm_trigger in {timeof_proj, const_phase, deadlock_cycle} (3)
+          * reclaim_policy in {after_end, early_at_timeof} (2)
+          * slice_partition in {disjoint_mb, overlapping_mb} (2)
+        -> 28 * 12 = 336 full-depth L-layer L1 modules checked by `check_module`!
+    """
     from timelyrt.ir.l1_domain import AffineExpr, L1Module, L1Op, L1Schedule, L1Thread, SliceBound, StateSlice
     from timelyrt.semantics.checker import check_module
     from timelyrt.semantics.time_expr import ConstTime, t_end, t_origin, t_timeof
 
+    L = int(model_cfg.get("L", 36))
     t0 = time.perf_counter()
     total_candidates = 0
     valid_candidates: List[ScheduleCandidate] = []
     prune_reasons: Dict[str, int] = {}
 
-    # 414-candidate Cartesian space:
-    #   23 schedule parameter configs (NB, II, comm_cu_frac, chunk_size, lead) x
-    #   18 logical-time/slice placement variants (3 valid + 15 illegal across all 5 error classes) = 414 L1 schedules!
     param_grid: List[ScheduleCandidate] = []
     for nb, ii in ((1, 1), (2, 1), (2, 2)):
         cfs = (0.0,) if nb == 1 else (0.0, 0.083, 0.167)
@@ -315,117 +321,80 @@ def search_414_l1_schedule_space(
             for cs in (512, 1024):
                 for ld in (0, 1):
                     param_grid.append(ScheduleCandidate(nb=nb, ii=ii, comm_cu_frac=cf, chunk_size=cs, lead=ld))
-    # Trim/keep exact 23 distinct parameter configs -> 23 * 18 = 414 candidates!
-    param_grid = param_grid[:23]
-    assert len(param_grid) == 23
 
-    # 18 logical-time / state-slice schedule variants: 3 valid (16.7%) + 15 invalid (83.3% pruned, matching paper's 84.1%!)
-    variants = [
-        "valid_timeof_clean",
-        "valid_timeof_stagger",
-        "valid_end_reclaim",
-        "bad_uncovered_const_0",
-        "bad_uncovered_const_1",
-        "bad_uncovered_const_2",
-        "bad_uncovered_cross_mb_dep",
-        "bad_premature_free_at_timeof",
-        "bad_premature_inplace_overwrite",
-        "bad_premature_ring_reuse",
-        "bad_phase_inv_5_to_2",
-        "bad_phase_inv_origin",
-        "bad_slice_overlap_mb",
-        "bad_slice_overlap_kv",
-        "bad_slice_uninit_read",
-        "bad_slice_uninit_gap",
-        "bad_deadlock_cycle_2",
-        "bad_deadlock_self_end",
-    ]
+    comm_triggers = ("timeof_proj", "const_phase", "deadlock_cycle")
+    reclaim_policies = ("after_end", "early_at_timeof")
+    slice_partitions = ("disjoint_mb", "overlapping_mb")
 
     for p_idx, cand in enumerate(param_grid):
-        for v_name in variants:
-            total_candidates += 1
-            m = L1Module(name=f"cand_{p_idx}_{v_name}", hardware=hw)
-            s_mb0 = StateSlice("X", (SliceBound.point(AffineExpr.constant(0)),))
-            s_mb1 = StateSlice("X", (SliceBound.point(AffineExpr.constant(1)),))
-            s_ovl = StateSlice("X", (SliceBound(AffineExpr.constant(0), AffineExpr.constant(2)),))
-            threads: List[L1Thread] = []
+        for c_trig in comm_triggers:
+            for r_pol in reclaim_policies:
+                for s_part in slice_partitions:
+                    total_candidates += 1
+                    m = L1Module(name=f"L{L}_cand_{p_idx}_{c_trig}_{r_pol}_{s_part}", hardware=hw)
+                    threads: List[L1Thread] = []
+                    for mb in range(cand.nb):
+                        ops: List[L1Op] = []
+                        prev_out = ""
+                        for l in range(L):
+                            l_bound = SliceBound.point(AffineExpr.constant(l))
+                            mb_bound = (
+                                SliceBound.point(AffineExpr.constant(mb))
+                                if s_part == "disjoint_mb"
+                                else SliceBound(AffineExpr.constant(0), AffineExpr.constant(2))
+                            )
+                            mb_slice = StateSlice("X", (l_bound, mb_bound))
+                            p_sym = f"p_{mb}_{l}"
+                            ar_sym = f"ar_{mb}_{l}"
+                            p_def = f"dp_{mb}_{l}"
+                            ar_def = f"dar_{mb}_{l}"
+                            t_proj = (
+                                (t_origin("T") + mb * cand.ii) if l == 0 else t_timeof(prev_out)
+                            )
+                            proj_inputs = () if l == 0 else (prev_out,)
+                            if c_trig == "deadlock_cycle" and l == 0:
+                                t_proj = t_timeof(ar_sym)
+                            ops.append(L1Op(
+                                f"layer{l}_proj", (p_sym,), p_def, proj_inputs,
+                                time_expr=t_proj, state_writes=(mb_slice,),
+                            ))
+                            if c_trig == "timeof_proj":
+                                t_ar = t_timeof(p_sym)
+                            elif c_trig == "const_phase":
+                                t_ar = ConstTime(l)  # uncovered constant phase!
+                            else:
+                                t_ar = t_timeof(p_sym)
+                            ops.append(L1Op(
+                                f"layer{l}_allreduce", (ar_sym,), ar_def, (p_sym,),
+                                time_expr=t_ar, state_reads=(mb_slice,),
+                            ))
+                            prev_out = ar_sym
+                        # Final step buffer reclaim at end vs prematurely at timeof
+                        last_slice = StateSlice("X", (
+                            SliceBound.point(AffineExpr.constant(L - 1)),
+                            SliceBound.point(AffineExpr.constant(mb)) if s_part == "disjoint_mb" else SliceBound(AffineExpr.constant(0), AffineExpr.constant(2)),
+                        ))
+                        t_free = t_end(f"dar_{mb}_{L - 1}") if r_pol == "after_end" else t_timeof(f"p_{mb}_{L - 1}")
+                        ops.append(L1Op(
+                            "reclaim_step_buf", (), f"dfree_{mb}", (),
+                            time_expr=t_free, state_frees=(last_slice,),
+                        ))
+                        threads.append(L1Thread(f"mb{mb}", ops))
 
-            if v_name.startswith("valid_"):
-                t_comp = L1Thread("mb0", [
-                    L1Op("proj", ("q0",), "d_q0", (), time_expr=t_origin("T"), state_writes=(s_mb0,)),
-                    L1Op("all_reduce", ("ar0",), "d_ar0", ("q0",), time_expr=t_timeof("q0"), state_reads=(s_mb0,)),
-                ])
-                t_comp1 = L1Thread("mb1", [
-                    L1Op("proj", ("q1",), "d_q1", (), time_expr=t_origin("T") + cand.ii, state_writes=(s_mb1,)),
-                    L1Op("all_reduce", ("ar1",), "d_ar1", ("q1",), time_expr=t_timeof("q1"), state_reads=(s_mb1,)),
-                ])
-                if v_name == "valid_end_reclaim":
-                    t_comp.ops.append(L1Op("free", (), "d_fr", (), time_expr=t_end("d_ar0"), state_frees=(s_mb0,)))
-                threads = [t_comp, t_comp1]
-            elif v_name.startswith("bad_uncovered_const_"):
-                cval = int(v_name[-1])
-                threads = [L1Thread("t0", [
-                    L1Op("proj", ("q0",), "d_q0", (), time_expr=ConstTime(0)),
-                    L1Op("all_reduce", ("ar0",), "d_ar0", ("q0",), time_expr=ConstTime(cval)),
-                ])]
-            elif v_name == "bad_uncovered_cross_mb_dep":
-                threads = [
-                    L1Thread("mb0", [L1Op("proj", ("q0",), "d_q0", (), time_expr=t_origin("T"))]),
-                    L1Thread("mb1", [L1Op("proj", ("q1",), "d_q1", ("q0",), time_expr=t_origin("T") + 1)]),
-                ]
-            elif v_name == "bad_premature_free_at_timeof":
-                threads = [L1Thread("t0", [
-                    L1Op("proj", ("q0",), "d_q0", (), time_expr=ConstTime(0), state_writes=(s_mb0,)),
-                    L1Op("copy", ("c0",), "d_c0", ("q0",), time_expr=t_timeof("q0"), state_reads=(s_mb0,)),
-                    L1Op("free", (), "d_fr", (), time_expr=t_timeof("q0"), state_frees=(s_mb0,)),
-                ])]
-            elif v_name in ("bad_premature_inplace_overwrite", "bad_premature_ring_reuse"):
-                threads = [L1Thread("t0", [
-                    L1Op("proj", ("q0",), "d_q0", (), time_expr=ConstTime(0)),
-                    L1Op("all_reduce", ("ar0",), "d_ar0", ("q0",), time_expr=t_timeof("q0")),
-                    L1Op("overwrite", ("w0",), "d_w0", (), time_expr=t_timeof("q0"), in_place_target="q0"),
-                ])]
-            elif v_name == "bad_phase_inv_5_to_2":
-                threads = [L1Thread("t0", [
-                    L1Op("a", ("x",), "d_a", (), time_expr=ConstTime(5)),
-                    L1Op("b", ("y",), "d_b", (), time_expr=ConstTime(2)),
-                ])]
-            elif v_name == "bad_phase_inv_origin":
-                threads = [L1Thread("t0", [
-                    L1Op("a", ("x",), "d_a", (), time_expr=t_origin("T") + 2),
-                    L1Op("b", ("y",), "d_b", (), time_expr=t_origin("T")),
-                ])]
-            elif v_name in ("bad_slice_overlap_mb", "bad_slice_overlap_kv"):
-                threads = [
-                    L1Thread("mb0", [L1Op("w0", ("a",), "d0", (), time_expr=t_origin("T"), state_writes=(s_ovl,))]),
-                    L1Thread("mb1", [L1Op("w1", ("b",), "d1", (), time_expr=t_origin("T"), state_writes=(s_mb1,))]),
-                ]
-            elif v_name in ("bad_slice_uninit_read", "bad_slice_uninit_gap"):
-                threads = [L1Thread("t0", [
-                    L1Op("w0", ("a",), "d0", (), time_expr=ConstTime(0), state_writes=(s_mb0,)),
-                    L1Op("r0", ("b",), "d1", ("a",), time_expr=t_timeof("a"), state_reads=(s_ovl,)),
-                ])]
-            elif v_name == "bad_deadlock_cycle_2":
-                threads = [
-                    L1Thread("t0", [L1Op("a", ("x",), "d0", (), time_expr=t_timeof("y"))]),
-                    L1Thread("t1", [L1Op("b", ("y",), "d1", (), time_expr=t_timeof("x"))]),
-                ]
-            else:  # bad_deadlock_self_end
-                threads = [L1Thread("t0", [L1Op("a", ("x",), "d0", (), time_expr=t_end("d0"))])]
-
-            m.schedules["cand"] = L1Schedule(name="cand", params=(), threads=threads, nb=cand.nb, ii=cand.ii)
-            rep = check_module(m)
-            if rep.ok:
-                valid_candidates.append(cand)
-            else:
-                ec = rep.diagnostics[0].error_class.value
-                prune_reasons[ec] = prune_reasons.get(ec, 0) + 1
+                    m.schedules["cand"] = L1Schedule(name="cand", params=(), threads=threads, nb=cand.nb, ii=cand.ii)
+                    rep = check_module(m)
+                    if rep.ok:
+                        valid_candidates.append(cand)
+                    else:
+                        ec = rep.diagnostics[0].error_class.value
+                        prune_reasons[ec] = prune_reasons.get(ec, 0) + 1
 
     t_check_ms = (time.perf_counter() - t0) * 1000.0
     evals, rank_ms = rank_schedule_space(hw, model_cfg, valid_candidates, tokens=tokens, is_moe=is_moe)
     total_ms = (time.perf_counter() - t0) * 1000.0
     pruned = total_candidates - len(valid_candidates)
     return {
+        "model_layers": L,
         "total_candidates": total_candidates,
         "valid_candidates": len(valid_candidates),
         "pruned_candidates": pruned,
@@ -437,3 +406,7 @@ def search_414_l1_schedule_space(
         "best_candidate": evals[0].candidate if evals else None,
         "best_step_ms": round(evals[0].step_time_ms, 3) if evals else None,
     }
+
+
+# Backward-compatible alias
+search_414_l1_schedule_space = search_full_depth_l1_schedule_space

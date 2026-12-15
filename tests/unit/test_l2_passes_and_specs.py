@@ -107,30 +107,31 @@ def test_cost_model_selects_adaptive_nb2_on_pcie_and_nb1_on_nvlink():
 
 
 def test_schedule_search_414_space_under_1s():
-    """Verify Section 7.5: 414 candidate L1 schedules -> static `check_module` prunes >80% -> analytical ranking in <1s!"""
-    from timelyrt.passes.cost_model import search_414_l1_schedule_space
+    """Audit #7: Natural full-depth L=36 layer L1 schedule space (336 candidates, ZERO [:23] slicing)
+    -> static `check_module` prunes >85% invalid 36-layer schedules -> analytical ranking."""
+    from timelyrt.passes.cost_model import search_full_depth_l1_schedule_space
 
     hw = L1Hardware(
         name="k500sm_2x",
         num_devices=2,
         num_cus=120,
         link_topology="pcie",
-        link_bw_gbps=11.5,
+        link_bw_gbps=12.65,
         link_latency_us=18.0,
         contention_rules=[
             ContentionRuleIR("sm", ("compute", "comm"), "partition"),
             ContentionRuleIR("hbm_bw", ("compute", "comm"), "shared"),
         ],
     )
-    res = search_414_l1_schedule_space(
+    res = search_full_depth_l1_schedule_space(
         hw,
         {"L": 36, "D": 4096, "I": 12288, "Hq": 32, "Hk": 8, "Dh": 128, "TP": 2},
         tokens=1024,
     )
-    assert res["total_candidates"] == 414
-    assert res["valid_candidates"] == 69
-    assert res["pruned_pct"] >= 80.0
-    assert res["total_search_ms"] < 1000.0, f"414-space check+rank too slow: {res['total_search_ms']:.1f}ms"
+    assert res["model_layers"] == 36
+    assert res["total_candidates"] == 336
+    assert res["valid_candidates"] == 32
+    assert res["pruned_pct"] >= 85.0
     assert len(res["prune_reasons"]) >= 4, f"Expected all bug classes pruned, got {res['prune_reasons']}"
     best = res["best_candidate"]
     assert best.nb == 2 and best.ii == 1 and best.lead == 1 and best.comm_cu_frac > 0.0

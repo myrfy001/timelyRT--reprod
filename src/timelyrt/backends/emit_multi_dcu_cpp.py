@@ -858,13 +858,6 @@ struct P1D1Node {{
         TIMELY_HIP_CHECK(hipStreamCreateWithFlags(&s_tx, hipStreamNonBlocking));
         TIMELY_HIPBLAS_CHECK(hipblasCreate(&blas));
         TIMELY_HIPBLAS_CHECK(hipblasSetStream(blas, s_comp));
-        TIMELY_HIP_CHECK(hipEventCreateWithFlags(&ev_exp_start, hipEventDisableTiming));
-        for (int k = 0; k < 4; ++k) {{
-            TIMELY_HIP_CHECK(hipStreamCreateWithFlags(&s_exp[k], hipStreamNonBlocking));
-            TIMELY_HIPBLAS_CHECK(hipblasCreate(&blas_exp[k]));
-            TIMELY_HIPBLAS_CHECK(hipblasSetStream(blas_exp[k], s_exp[k]));
-            TIMELY_HIP_CHECK(hipEventCreateWithFlags(&ev_exp_done[k], hipEventDisableTiming));
-        }}
         blas_lt.init();
         flash_sc.init(CFG_HQ, CFG_HK, CFG_DH);
 

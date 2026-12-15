@@ -1,0 +1,36 @@
+{
+  "engine": "SGLang 0.5.18 (Triton, 41.6 GiB cap)",
+  "gpu": "node11-cf HCU 0",
+  "rates": {
+    "2.0": {
+      "num_requests": 24,
+      "total_output_tokens": 2388,
+      "wall_s": 18.62,
+      "output_tput_tok_s": 128.2,
+      "p50_ttft_ms": 204.6,
+      "p95_ttft_ms": 807.82,
+      "p50_tpot_ms": 65.44,
+      "p95_tpot_ms": 81.8
+    },
+    "4.0": {
+      "num_requests": 24,
+      "total_output_tokens": 2274,
+      "wall_s": 12.98,
+      "output_tput_tok_s": 175.2,
+      "p50_ttft_ms": 220.76,
+      "p95_ttft_ms": 288.84,
+      "p50_tpot_ms": 65.46,
+      "p95_tpot_ms": 94.94
+    },
+    "8.0": {
+      "num_requests": 24,
+      "total_output_tokens": 2492,
+      "wall_s": 9.92,
+      "output_tput_tok_s": 251.1,
+      "p50_ttft_ms": 269.88,
+      "p95_ttft_ms": 303.36,
+      "p50_tpot_ms": 64.33,
+      "p95_tpot_ms": 72.68
+    }
+  }
+}

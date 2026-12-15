@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -65,8 +66,10 @@ def main() -> None:
         ctypes.POINTER(ctypes.c_int),
     ]
 
-    print("\n=== Executing Compiler-Generated FlashAttention-2 Real-Weight 1P1D (HCU 2 -> HCU 3) ===")
-    h = lib.timely_1p1d_create(MODEL_8B.encode("utf-8"), 2, 3)
+    dev_p = int(os.environ.get("TIMELY_DEV_P", "2"))
+    dev_d = int(os.environ.get("TIMELY_DEV_D", "3"))
+    print(f"\n=== Executing Compiler-Generated FlashAttention-2 Real-Weight 1P1D (HCU {dev_p} -> HCU {dev_d}) ===")
+    h = lib.timely_1p1d_create(MODEL_8B.encode("utf-8"), dev_p, dev_d)
     p2p_ok = bool(lib.timely_1p1d_p2p_capable(h))
 
     # 1. Greedy Parity Check: G=1 Streaming vs G=36 Bulk
@@ -143,8 +146,8 @@ def main() -> None:
 
     res = {
         "model": "Qwen3-8B_1P1D_real_weights_FlashAttn2",
-        "dev_p": 2,
-        "dev_d": 3,
+        "dev_p": dev_p,
+        "dev_d": dev_d,
         "p2p_capable": p2p_ok,
         "parity_g1_vs_g36_exact": parity_ok,
         "decoded_tokens": dec_g1,

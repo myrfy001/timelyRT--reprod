@@ -1,0 +1,36 @@
+{
+  "engine": "vLLM 0.18.1 (vllm_hcu, 41.6 GiB cap)",
+  "gpu": "node12-cf HCU 0",
+  "rates": {
+    "2.0": {
+      "num_requests": 24,
+      "total_output_tokens": 2388,
+      "wall_s": 14.52,
+      "output_tput_tok_s": 164.5,
+      "p50_ttft_ms": 116.95,
+      "p95_ttft_ms": 161.01,
+      "p50_tpot_ms": 33.03,
+      "p95_tpot_ms": 34.17
+    },
+    "4.0": {
+      "num_requests": 24,
+      "total_output_tokens": 2274,
+      "wall_s": 9.13,
+      "output_tput_tok_s": 248.9,
+      "p50_ttft_ms": 135.58,
+      "p95_ttft_ms": 236.48,
+      "p50_tpot_ms": 36.13,
+      "p95_tpot_ms": 40.58
+    },
+    "8.0": {
+      "num_requests": 24,
+      "total_output_tokens": 2492,
+      "wall_s": 6.32,
+      "output_tput_tok_s": 394.5,
+      "p50_ttft_ms": 151.92,
+      "p95_ttft_ms": 207.76,
+      "p50_tpot_ms": 38.96,
+      "p95_tpot_ms": 41.84
+    }
+  }
+}

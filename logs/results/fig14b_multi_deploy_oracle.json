@@ -1,0 +1,127 @@
+{
+  "mean_pct_gpu_oracle_across_4_deployments": 99.94,
+  "deployments": [
+    {
+      "deployment": "single_dcu_qwen3_8b_B32",
+      "num_candidates_measured": 6,
+      "compiler_chosen": "lead1_cs1024",
+      "gpu_oracle_best": "lead0_cs1024",
+      "chosen_ms": 7646.92,
+      "oracle_ms": 7639.88,
+      "pct_gpu_oracle": 99.91,
+      "candidates": {
+        "lead0_cs256": {
+          "lead": 0,
+          "chunk_size": 256,
+          "total_ms": 17883.09,
+          "tput_tok_s": 114.5
+        },
+        "lead0_cs512": {
+          "lead": 0,
+          "chunk_size": 512,
+          "total_ms": 10236.4,
+          "tput_tok_s": 200.1
+        },
+        "lead0_cs1024": {
+          "lead": 0,
+          "chunk_size": 1024,
+          "total_ms": 7639.88,
+          "tput_tok_s": 268.1
+        },
+        "lead1_cs256": {
+          "lead": 1,
+          "chunk_size": 256,
+          "total_ms": 17811.19,
+          "tput_tok_s": 115.0
+        },
+        "lead1_cs512": {
+          "lead": 1,
+          "chunk_size": 512,
+          "total_ms": 10221.99,
+          "tput_tok_s": 200.4
+        },
+        "lead1_cs1024": {
+          "lead": 1,
+          "chunk_size": 1024,
+          "total_ms": 7646.92,
+          "tput_tok_s": 267.8
+        }
+      }
+    },
+    {
+      "deployment": "single_dcu_qwen3_06b_B64",
+      "num_candidates_measured": 6,
+      "compiler_chosen": "lead1_cs1024",
+      "gpu_oracle_best": "lead1_cs1024",
+      "chosen_ms": 3042.99,
+      "oracle_ms": 3042.99,
+      "pct_gpu_oracle": 100.0,
+      "candidates": {
+        "lead0_cs256": {
+          "lead": 0,
+          "chunk_size": 256,
+          "total_ms": 8085.3,
+          "tput_tok_s": 506.6
+        },
+        "lead0_cs512": {
+          "lead": 0,
+          "chunk_size": 512,
+          "total_ms": 5433.59,
+          "tput_tok_s": 753.8
+        },
+        "lead0_cs1024": {
+          "lead": 0,
+          "chunk_size": 1024,
+          "total_ms": 3065.57,
+          "tput_tok_s": 1336.1
+        },
+        "lead1_cs256": {
+          "lead": 1,
+          "chunk_size": 256,
+          "total_ms": 8048.13,
+          "tput_tok_s": 508.9
+        },
+        "lead1_cs512": {
+          "lead": 1,
+          "chunk_size": 512,
+          "total_ms": 5415.56,
+          "tput_tok_s": 756.3
+        },
+        "lead1_cs1024": {
+          "lead": 1,
+          "chunk_size": 1024,
+          "total_ms": 3042.99,
+          "tput_tok_s": 1346.0
+        }
+      }
+    },
+    {
+      "deployment": "tp2_pcie_qwen3_8b_M1024",
+      "num_candidates_measured": 3,
+      "compiler_chosen": "nb2_cupart_100_20",
+      "gpu_oracle_best": "nb2_unpart",
+      "chosen_ms": 262.11,
+      "oracle_ms": 261.69,
+      "pct_gpu_oracle": 99.84,
+      "full_sweep_8_to_2048_pct_oracle": 100.0,
+      "candidates_ms": {
+        "nb1_120cu": 326.25,
+        "nb2_unpart": 261.69,
+        "nb2_cupart_100_20": 262.11
+      }
+    },
+    {
+      "deployment": "p1d1_pcie_qwen3_8b_S8192",
+      "num_candidates_measured": 2,
+      "compiler_chosen": "stream_g1",
+      "gpu_oracle_best": "stream_g1",
+      "chosen_ms": 11942.88,
+      "oracle_ms": 11942.88,
+      "pct_gpu_oracle": 100.0,
+      "candidates_ms": {
+        "bulk_g36": 12028.93,
+        "stream_g1": 11942.88
+      }
+    }
+  ]
+}

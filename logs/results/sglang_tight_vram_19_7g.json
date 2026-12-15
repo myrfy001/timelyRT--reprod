@@ -1,0 +1,10 @@
+{
+  "engine": "SGLang 0.5.18 (Triton)",
+  "model": "/models/Qwen3-8B",
+  "gpu": "node11-cf HCU 0 (K500SM_AI, 300W, 63.98 GiB)",
+  "hbm_cap_gb": 19.7,
+  "mem_fraction_static": 0.308,
+  "available_kv_cache_gib": null,
+  "kv_capacity_tokens": 23608,
+  "returncode": 0
+}

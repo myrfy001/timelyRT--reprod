@@ -1093,7 +1093,12 @@ struct TimelyEngineHandle {{
             dim3 grid((N + 3) / 4, 1);
             hipLaunchKernelGGL(timely_gemv_bf16_nt, grid, dim3(BLOCK_THREADS), 0, s_compute, A, B, C, M, N, K);
         }} else {{
-            blas_lt.gemm_bf16_nt(s_compute, blas, M, N, K, A, B, C);
+            int eff_M = M;
+            if (N != CFG_V && M > 32) {{
+                int pad = ((M + 63) / 64) * 64;
+                if (pad <= chunk_size) eff_M = pad;
+            }}
+            blas_lt.gemm_bf16_nt(s_compute, blas, eff_M, N, K, A, B, C);
         }}
     }}
 
