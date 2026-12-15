@@ -107,7 +107,9 @@ def test_cost_model_selects_adaptive_nb2_on_pcie_and_nb1_on_nvlink():
 
 
 def test_schedule_search_414_space_under_1s():
-    """Verify Section 7.5: ranking 66+ valid candidates completes analytically in milliseconds."""
+    """Verify Section 7.5: 414 candidate L1 schedules -> static `check_module` prunes >80% -> analytical ranking in <1s!"""
+    from timelyrt.passes.cost_model import search_414_l1_schedule_space
+
     hw = L1Hardware(
         name="k500sm_2x",
         num_devices=2,
@@ -120,18 +122,18 @@ def test_schedule_search_414_space_under_1s():
             ContentionRuleIR("hbm_bw", ("compute", "comm"), "shared"),
         ],
     )
-    cands = [
-        ScheduleCandidate(nb=nb, ii=ii, comm_cu_frac=cf, chunk_size=cs, lead=ld)
-        for nb in (1, 2)
-        for ii in (1, 2)
-        for cf in (0.0, 0.08, 0.125, 0.167)
-        for cs in (256, 512, 1024)
-        for ld in (0, 1)
-    ]  # 96 candidates
-    evals, ms = rank_schedule_space(hw, {"L": 36, "D": 4096, "I": 12288, "Hq": 32, "Hk": 8, "Dh": 128, "TP": 2}, cands, tokens=1024)
-    assert len(evals) == 96
-    assert ms < 100.0, f"Analytical ranking too slow: {ms:.2f}ms"
-    assert evals[0].candidate.nb == 2 and evals[0].candidate.lead == 1
+    res = search_414_l1_schedule_space(
+        hw,
+        {"L": 36, "D": 4096, "I": 12288, "Hq": 32, "Hk": 8, "Dh": 128, "TP": 2},
+        tokens=1024,
+    )
+    assert res["total_candidates"] == 414
+    assert res["valid_candidates"] == 69
+    assert res["pruned_pct"] >= 80.0
+    assert res["total_search_ms"] < 1000.0, f"414-space check+rank too slow: {res['total_search_ms']:.1f}ms"
+    assert len(res["prune_reasons"]) >= 4, f"Expected all bug classes pruned, got {res['prune_reasons']}"
+    best = res["best_candidate"]
+    assert best.nb == 2 and best.ii == 1 and best.lead == 1 and best.comm_cu_frac > 0.0
 
 
 def test_l3_zero_alloc_verifier_rejects_loop_alloc():

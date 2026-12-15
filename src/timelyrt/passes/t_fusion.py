@@ -145,6 +145,12 @@ def run_t_preserving_fusion(l2: L2Module, *, enable_cross_layer_res_norm: bool =
             and not lb.ops[0].exposes_timeof
             and any(o.op_name == "residual_add" and not o.exposes_timeof for o in lb.ops[-2:])
         ):
+            # Mark cross-layer fusion directly on the trailing residual_add & leading rms_norm
+            lb.ops[0].attrs["fused_with_prev_residual"] = True
+            for o in reversed(lb.ops[-2:]):
+                if o.op_name == "residual_add" and not o.exposes_timeof:
+                    o.attrs["fuse_with_next_norm"] = True
+                    break
             # Each boundary between layer l and l+1 saves 1 custom kernel launch
             cross_layer_saved += n_layers - 1
 
@@ -157,6 +163,7 @@ def run_t_preserving_fusion(l2: L2Module, *, enable_cross_layer_res_norm: bool =
         and l2.tail_nodes[0].op_name == "rms_norm"
         and not l2.tail_nodes[0].exposes_timeof
     ):
+        l2.tail_nodes[0].attrs["fused_with_prev_residual"] = True
         cross_layer_saved += 1
 
     total_unfused_custom += tail_unfused

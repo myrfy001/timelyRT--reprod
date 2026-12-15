@@ -1,0 +1,127 @@
+"""End-to-End AST -> L1 -> L2 -> L3 -> C++/HIP/Rust/Triton Fidelity Tests (Audit #1, #2, #3).
+
+Proves that modifying the user's `@timely.func` AST or `@timely.schedule` `timeof`
+annotations genuinely transforms L2 IR, L3 IR, emitted HIP kernels, emitted Triton
+kernels, and emitted branch-free C++20 host code — ZERO hardcoded templates or
+runtime `TIMELY_FUSION_MODE` branches!
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from timely.ast_parser import parse_source
+from timelyrt.backends.emit_host_cpp import emit_host_cpp
+from timelyrt.backends.emit_host_python import emit_host_python
+from timelyrt.backends.emit_host_rust import emit_host_rust
+from timelyrt.backends.emit_kernel_hip import emit_hip_kernels
+from timelyrt.backends.emit_kernel_triton import emit_triton_kernels
+from timelyrt.passes import run_optimization_pipeline
+from timelyrt.semantics.checker import check_module
+
+SPECS = Path(__file__).resolve().parents[2] / "src" / "specs"
+
+
+def _combine_sources(model_src: str) -> str:
+    flow_src = (SPECS / "flows/continuous_batch.py").read_text(encoding="utf-8")
+    hw_src = (SPECS / "hardware/k500sm_1x.py").read_text(encoding="utf-8")
+    return model_src + "\n\n" + flow_src + "\n\n" + hw_src
+
+
+def test_mutating_user_func_ast_changes_l2_l3_and_emitted_hip_cpp():
+    """Audit #1 & #2: Deleting `timely.qk_norm` and switching `silu_mul` -> `gelu_mul`
+    in `@timely.func` MUST change L2 ops, L3 kernel regions, `timely_kernels.hip`,
+    `timely_kernels_triton.py`, and `engine_host.cpp`!"""
+    base_model = (SPECS / "models/qwen3_dense.py").read_text(encoding="utf-8")
+    mutated_model = (
+        base_model
+        .replace("    q, k = timely.qk_norm(q, k, w.q_norm, w.k_norm)\n", "")
+        .replace("timely.silu_mul(", "timely.gelu_mul(")
+    )
+    assert mutated_model != base_model
+
+    # Compile original AST
+    l1_orig = parse_source(_combine_sources(base_model), module_name="orig")
+    rep_orig = check_module(l1_orig)
+    assert rep_orig.ok
+    _, host_orig, krn_orig, ver_orig = run_optimization_pipeline(l1_orig, rep_orig)
+    assert ver_orig.ok
+    hip_orig = emit_hip_kernels(krn_orig)
+    tri_orig = emit_triton_kernels(krn_orig)
+    cpp_orig = emit_host_cpp(host_orig, krn_orig)
+
+    # Compile mutated AST
+    l1_mut = parse_source(_combine_sources(mutated_model), module_name="mut")
+    rep_mut = check_module(l1_mut)
+    assert rep_mut.ok
+    _, host_mut, krn_mut, ver_mut = run_optimization_pipeline(l1_mut, rep_mut)
+    assert ver_mut.ok
+    hip_mut = emit_hip_kernels(krn_mut)
+    tri_mut = emit_triton_kernels(krn_mut)
+    cpp_mut = emit_host_cpp(host_mut, krn_mut)
+
+    # Verify original emits QK-Norm + SiLU
+    assert "timely_fused_qk_norm_rope_kv_store_bf16" in hip_orig
+    assert "timely_fused_qk_norm_rope_kv_store_bf16" in cpp_orig
+    assert "timely_fused_silu_mul_bf16" in hip_orig
+    assert "timely_fused_silu_mul_triton" in tri_orig
+    assert "timely_fused_gelu_mul_bf16" not in hip_orig
+
+    # Verify mutated AST emits NO QK-Norm and DOES emit GeLU!
+    assert "timely_fused_qk_norm_rope_kv_store_bf16" not in hip_mut
+    assert "timely_fused_rope_kv_store_no_qknorm_bf16" in hip_mut
+    assert "timely_fused_rope_kv_store_no_qknorm_bf16" in cpp_mut
+    assert "CFG_HAS_QK_NORM = 0" in cpp_mut
+    assert "timely_fused_gelu_mul_bf16" in hip_mut
+    assert "timely_fused_gelu_mul_bf16" in cpp_mut
+    assert "timely_fused_gelu_mul_triton" in tri_mut
+
+
+def test_table4_four_policies_emit_distinct_branch_free_cpp_and_hip():
+    """Audit #2: All 4 Table 4 policies MUST compile to distinct branch-free C++/HIP
+    engines (ZERO `TIMELY_FUSION_MODE` runtime branching, and distinct scratch packing
+    between `layer_end_kv` and `full_fusion`)!"""
+    base_model = (SPECS / "models/qwen3_dense.py").read_text(encoding="utf-8")
+    l1 = parse_source(_combine_sources(base_model), module_name="t4_test")
+    rep = check_module(l1)
+    assert rep.ok
+
+    emitted_cpp = {}
+    emitted_hip = {}
+    for pol in ("no_fusion", "mid_chain_k", "layer_end_kv", "full_fusion"):
+        _, host_ir, krn_ir, ver = run_optimization_pipeline(l1, rep, timeof_policy=pol)
+        assert ver.ok
+        cpp = emit_host_cpp(host_ir, krn_ir)
+        hip = emit_hip_kernels(krn_ir)
+        assert "TIMELY_FUSION_MODE" not in cpp, f"Runtime fusion branch found in {pol}!"
+        assert "if (fusion_mode" not in cpp, f"Runtime fusion_mode branch found in {pol}!"
+        emitted_cpp[pol] = cpp
+        emitted_hip[pol] = hip
+
+    # All 4 policies MUST produce strictly distinct generated C++ engines!
+    assert len(set(emitted_cpp.values())) == 4, "Table 4 policies produced duplicate C++ code!"
+    # Specific compile-time distinctions:
+    assert "CFG_MERGED_QKV = 0" in emitted_cpp["no_fusion"]
+    assert "CFG_MERGED_QKV = 1" in emitted_cpp["mid_chain_k"]
+    assert "timely_unfused_head_norm_bf16" in emitted_cpp["mid_chain_k"]
+    assert "timely_fused_qk_norm_rope_kv_store_bf16" in emitted_cpp["layer_end_kv"]
+    assert "CFG_PACK_SCRATCH = 0" in emitted_cpp["layer_end_kv"]
+    assert "CFG_PACK_SCRATCH = 1" in emitted_cpp["full_fusion"]
+
+
+def test_rust_and_python_hosts_own_independent_schedulers():
+    """Audit #3: Rust and Python emitted hosts MUST implement their own single-table
+    schedulers calling fine-grained `timely_gpu_exec_step`, NOT wrapping `generate_batch`!"""
+    base_model = (SPECS / "models/qwen3_06b.py").read_text(encoding="utf-8")
+    l1 = parse_source(_combine_sources(base_model), module_name="hosts_test")
+    rep = check_module(l1)
+    _, host_ir, _, ver = run_optimization_pipeline(l1, rep)
+    assert ver.ok
+
+    rs = emit_host_rust(host_ir)
+    py = emit_host_python(host_ir)
+    assert "struct RustSingleTableHost" in rs
+    assert "timely_gpu_exec_step" in rs
+    assert "timely_engine_generate_batch" not in rs, "Rust host must NOT delegate scheduling to C++ generate_batch!"
+    assert "class TimelyPythonNativeHostEngine" in py
+    assert "timely_gpu_exec_step" in py

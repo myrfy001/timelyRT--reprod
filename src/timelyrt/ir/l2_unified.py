@@ -108,6 +108,9 @@ class L2SchedulePlan:
     use_hip_graph_decode: bool = True
     pd_stream_granularity: int = 1  # G=1 layer-wise streaming vs G=L bulk
     use_reduce_scatter: bool = False
+    enable_scratch_packing: bool = True
+    timeof_policy: str = "full_fusion"
+    deployment_mode: str = "single_dense"  # "single_dense" | "tp_overlap" | "pd_stream" | "hybrid_3state" | "moe_ep"
     estimated_step_ms_nb1: float = 0.0
     estimated_step_ms_nb2: float = 0.0
 

@@ -55,3 +55,9 @@ class L3HostIR:
     nb_switch_tokens: int = 256
     lead_steps: int = 1
     h2d_copies_per_step: int = 1
+    deployment_mode: str = "single_dense"
+    timeof_policy: str = "full_fusion"
+    enable_scratch_packing: bool = True
+    layer_blocks: List[Dict[str, Any]] = field(default_factory=list)
+    tail_ops: List[Dict[str, Any]] = field(default_factory=list)
+    cross_layer_res_norm: bool = True

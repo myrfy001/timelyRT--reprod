@@ -113,6 +113,46 @@ def lower_l2_to_l3(l2: L2Module) -> Tuple[L3HostIR, L3KernelIR, VerificationResu
         HostStmt("emit_token", "emit_ready_tokens", stream="host"),
     ])
 
+    # Serialize structured L2 layer blocks & tail ops into L3HostIR so codegen is 100% IR-driven!
+    l3_layer_blocks = []
+    for lb in l2.layer_blocks:
+        l3_layer_blocks.append(
+            {
+                "name": lb.name,
+                "layer_type": lb.layer_type,
+                "layer_indices": list(lb.layer_indices),
+                "ops": [
+                    {
+                        "node_id": op.node_id,
+                        "op_name": op.op_name,
+                        "kind": op.kind,
+                        "stream": op.stream,
+                        "inputs": list(op.inputs),
+                        "outputs": list(op.outputs),
+                        "fused_ops": list(op.fused_ops),
+                        "exposes_timeof": op.exposes_timeof,
+                        "attrs": dict(op.attrs),
+                    }
+                    for op in lb.ops
+                ],
+            }
+        )
+    l3_tail_ops = [
+        {
+            "node_id": op.node_id,
+            "op_name": op.op_name,
+            "kind": op.kind,
+            "stream": op.stream,
+            "inputs": list(op.inputs),
+            "outputs": list(op.outputs),
+            "fused_ops": list(op.fused_ops),
+            "exposes_timeof": op.exposes_timeof,
+            "attrs": dict(op.attrs),
+        }
+        for op in l2.tail_nodes
+    ]
+    cross_layer_res = bool(l2.fusion_stats.get("cross_layer_res_norm_saved", 0) > 0)
+
     host_ir = L3HostIR(
         module_name=l2.name,
         model_arch=model_arch,
@@ -137,6 +177,9 @@ def lower_l2_to_l3(l2: L2Module) -> Tuple[L3HostIR, L3KernelIR, VerificationResu
             "use_hip_graph_decode": sp.use_hip_graph_decode,
             "pd_stream_granularity": sp.pd_stream_granularity,
             "use_reduce_scatter": sp.use_reduce_scatter,
+            "enable_scratch_packing": sp.enable_scratch_packing,
+            "timeof_policy": sp.timeof_policy,
+            "deployment_mode": sp.deployment_mode,
         },
         memory_config={
             "total_hbm_bytes": mp.total_hbm_bytes if mp else 0,
@@ -165,6 +208,12 @@ def lower_l2_to_l3(l2: L2Module) -> Tuple[L3HostIR, L3KernelIR, VerificationResu
         nb_switch_tokens=sp.nb_switch_tokens,
         lead_steps=sp.lead,
         h2d_copies_per_step=mp.h2d_copies_per_step if mp else 1,
+        deployment_mode=sp.deployment_mode,
+        timeof_policy=sp.timeof_policy,
+        enable_scratch_packing=sp.enable_scratch_packing,
+        layer_blocks=l3_layer_blocks,
+        tail_ops=l3_tail_ops,
+        cross_layer_res_norm=cross_layer_res,
     )
 
     # --- 2. Build L3 Kernel IR ---

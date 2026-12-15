@@ -256,6 +256,58 @@ public:
         TIMELY_HIP_CHECK(hipMemcpy(dptr, hbuf.data(), total_bytes_out, hipMemcpyHostToDevice));
         return dptr;
     }
+
+    /* Load TP-sharded rows [out/tp, K] (column-parallel Linear: Q/K/V/Gate/Up) for rank in [0, tp). */
+    void* load_merged_col_shards_to_device(
+        const std::vector<std::string>& names, int tp_rank, int tp_size, uint64_t& total_bytes_out
+    ) const {
+        total_bytes_out = 0;
+        for (const auto& n : names) {
+            auto it = entries.find(n);
+            if (it == entries.end()) throw std::runtime_error("Missing sharded weight: " + n);
+            total_bytes_out += it->second.nbytes / (uint64_t)tp_size;
+        }
+        std::vector<uint8_t> hbuf(total_bytes_out);
+        uint64_t dst_off = 0;
+        for (const auto& n : names) {
+            const auto& te = entries.at(n);
+            uint64_t shard_bytes = te.nbytes / (uint64_t)tp_size;
+            std::ifstream f(te.file_path, std::ios::binary);
+            f.seekg((std::streamoff)(te.data_offset + (uint64_t)tp_rank * shard_bytes));
+            f.read(reinterpret_cast<char*>(hbuf.data() + dst_off), (std::streamsize)shard_bytes);
+            dst_off += shard_bytes;
+        }
+        void* dptr = nullptr;
+        TIMELY_HIP_CHECK(hipMalloc(&dptr, total_bytes_out));
+        TIMELY_HIP_CHECK(hipMemcpy(dptr, hbuf.data(), total_bytes_out, hipMemcpyHostToDevice));
+        return dptr;
+    }
+
+    /* Load TP-sharded cols [out, K/tp] (row-parallel Linear: O_proj/Down_proj) for rank in [0, tp). */
+    void* load_row_shard_to_device(
+        const std::string& name, int rows, int full_cols, int tp_rank, int tp_size, uint64_t& shard_bytes_out
+    ) const {
+        auto it = entries.find(name);
+        if (it == entries.end()) throw std::runtime_error("Missing row-sharded weight: " + name);
+        const auto& te = it->second;
+        int shard_cols = full_cols / tp_size;
+        shard_bytes_out = (uint64_t)rows * (uint64_t)shard_cols * 2ULL;
+        std::vector<uint8_t> full_buf(te.nbytes);
+        load_to_host(name, full_buf.data(), te.nbytes);
+        std::vector<uint8_t> shard_buf(shard_bytes_out);
+        size_t full_row_b = (size_t)full_cols * 2;
+        size_t shard_row_b = (size_t)shard_cols * 2;
+        size_t col_off_b = (size_t)tp_rank * shard_row_b;
+        for (int r = 0; r < rows; ++r) {
+            std::memcpy(shard_buf.data() + (size_t)r * shard_row_b,
+                        full_buf.data() + (size_t)r * full_row_b + col_off_b,
+                        shard_row_b);
+        }
+        void* dptr = nullptr;
+        TIMELY_HIP_CHECK(hipMalloc(&dptr, shard_bytes_out));
+        TIMELY_HIP_CHECK(hipMemcpy(dptr, shard_buf.data(), shard_bytes_out, hipMemcpyHostToDevice));
+        return dptr;
+    }
 };
 
 /* Auto-Tuned Cached hipBLASLt / hipBLAS BF16 Matmul Engine (32 MiB bounded workspace).

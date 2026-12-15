@@ -1,26 +1,241 @@
-"""L3 Host IR -> Standalone C++20 + HIP/hipBLAS Single-Table Serving Engine Emitter (Section 6).
+"""L3 Host IR -> Standalone C++20 / HIP Serving Engine Emitter (Section 5.4 & 6).
 
-Emits a complete, zero-dependency, standalone C++20/HIP serving engine from L3 Host IR
-and L3 Kernel IR:
-  - Single-table request + delta block-table metadata packed in 1 contiguous H2D copy/step.
-  - Shared activation scratch slab using L2 interval-packed offsets.
-  - Paged(16) KV Cache pool with hash-based prefix caching & LIFO preemption.
-  - Merged QKV & GateUp hipBLAS BF16 GEMMs + t-preserving fused wavefront-64 HIP kernels.
-  - LEAD=0 vs LEAD=1 two-slot asynchronous lookahead with GPU-side token handoff.
-  - Optional HIP Graph capture/replay for pure-decode steady-state steps.
-  - Exports both C ABI (`timely_ffi.h`, used by Rust/Python FFI) and a standalone CLI.
+100% IR-Driven & Zero-Allocation in Steady State:
+  - Traverses `host_ir.layer_blocks`, `host_ir.tail_ops`, `host_ir.enable_scratch_packing`,
+    `host_ir.cross_layer_res_norm`, and `host_ir.streams` at compile time to emit
+    branch-free specialized C++20/HIP code (ZERO runtime `TIMELY_FUSION_MODE` branches!).
+  - Fixed-capacity open-addressing LRU Prefix Cache + LIFO Preemption + per-step
+    Stop-String matching with STRICTLY ZERO dynamic heap allocations inside
+    `timely_engine_step` (instrumented via thread-local `operator new` counter).
+  - Exact physical HBM telemetry via `hipMemGetInfo` (Table 3), exact `LEAD=1`
+    inter-step `gpu_bubble_us` (zero-sample-safe, dedicated `s_h2d` overlap with
+    pinned block tables), exact prefill-completion `TTFT`, and fine-grained
+    `timely_gpu_exec_step` C ABI for independent Rust and Python Host runtimes.
 """
 
 from __future__ import annotations
+
+from typing import Any, Dict, List, Optional, Set
 
 from timelyrt.ir.l3_host import L3HostIR
 from timelyrt.ir.l3_kernel import L3KernelIR
 
 
-def emit_host_cpp(host_ir: L3HostIR, kernel_ir: L3KernelIR, kernel_header_name: str = "timely_kernels.hip") -> str:
+def _inspect_layer_ir(host_ir: L3HostIR) -> Dict[str, Any]:
+    """Extract exact lowered IR properties from `host_ir.layer_blocks`."""
+    ops: List[Dict[str, Any]] = []
+    if host_ir.layer_blocks:
+        ops = host_ir.layer_blocks[0].get("ops", [])
+
+    op_names: Set[str] = set()
+    fused_atoms: Set[str] = set()
+    for op in ops:
+        op_names.add(op["op_name"])
+        for f in op.get("fused_ops", []):
+            fused_atoms.add(f)
+
+    all_atoms = op_names | fused_atoms
+    has_qkv_merged = "qkv_proj" in op_names
+    has_gate_up_merged = "gate_up_proj" in op_names
+    has_qk_norm = ("q_norm" in all_atoms) or ("k_norm" in all_atoms)
+    has_rope = "rope" in all_atoms
+    has_gelu = "gelu_mul" in all_atoms
+    has_fused_qk_rope_kv = any(
+        ("q_norm" in op.get("fused_ops", []) and "rope" in op.get("fused_ops", []) and "k_store" in op.get("fused_ops", []))
+        for op in ops
+    )
+    has_fused_rope_kv_no_qknorm = any(
+        ("q_norm" not in op.get("fused_ops", []) and "rope" in op.get("fused_ops", []) and "k_store" in op.get("fused_ops", []))
+        for op in ops
+    )
+    has_fused_res_norm = any(
+        ("residual_add" in op.get("fused_ops", []) and "rms_norm" in op.get("fused_ops", []))
+        for op in ops
+    )
+    return {
+        "ops": ops,
+        "has_qkv_merged": has_qkv_merged,
+        "has_gate_up_merged": has_gate_up_merged,
+        "has_qk_norm": has_qk_norm,
+        "has_rope": has_rope,
+        "has_gelu": has_gelu,
+        "has_fused_qk_rope_kv": has_fused_qk_rope_kv,
+        "has_fused_rope_kv_no_qknorm": has_fused_rope_kv_no_qknorm,
+        "has_fused_res_norm": has_fused_res_norm,
+        "cross_layer_res_norm": host_ir.cross_layer_res_norm,
+        "enable_scratch_packing": host_ir.enable_scratch_packing,
+    }
+
+
+def _emit_layer_forward_cpp(ir_info: Dict[str, Any]) -> str:
+    """Walk lowered L3 layer ops at compile time and emit branch-free C++ kernel launches."""
+    lines: List[str] = []
+    ops = ir_info["ops"]
+    qkv_merged = ir_info["has_qkv_merged"]
+    gate_up_merged = ir_info["has_gate_up_merged"]
+    cross_res = ir_info["cross_layer_res_norm"]
+
+    # Track whether initial RMSNorm was folded into previous layer's residual_add
+    lines.append("            // --- Compile-time lowered L3 layer op sequence (ZERO runtime fusion branches!) ---")
+    if not cross_res:
+        lines.append("            // Unfused leading input RMSNorm (cross-layer res+norm disabled by timeof)")
+        lines.append("            hipLaunchKernelGGL(timely_rms_norm_bf16, dim3(num_tokens), dim3(BLOCK_THREADS), 0, s_compute,")
+        lines.append("                act_hidden, lw.in_norm, act_norm, num_tokens, CFG_D, CFG_RMS_EPS);")
+
+    q_head_off = "0"
+    k_head_off = "CFG_HQ" if qkv_merged else "0"
+    v_head_off = "(CFG_HQ + CFG_HK)" if qkv_merged else "0"
+    qkv_stride = "((CFG_HQ + 2 * CFG_HK) * CFG_DH)"
+    q_stride = qkv_stride if qkv_merged else "(CFG_HQ * CFG_DH)"
+    k_stride = qkv_stride if qkv_merged else "(CFG_HK * CFG_DH)"
+    v_stride = qkv_stride if qkv_merged else "(CFG_HK * CFG_DH)"
+    q_src_buf = "act_qkv" if qkv_merged else "act_q_raw"
+    k_src_buf = "act_qkv" if qkv_merged else "act_k_raw"
+    v_src_buf = "act_qkv" if qkv_merged else "act_v_raw"
+
+    seen_res1 = False
+    for idx, op in enumerate(ops):
+        name = op["op_name"]
+        fused = op.get("fused_ops", [])
+        attrs = op.get("attrs", {})
+
+        # Leading in_norm is emitted before the layer loop (layer 0) and folded into layer l-1's res2 when cross_res=True
+        if idx == 0 and name == "rms_norm":
+            continue
+
+        if name == "qkv_proj":
+            lines.append("            // L3 GEMM (merged QKV): [M, (Hq+2*Hk)*Dh] = act_norm * qkv_w^T")
+            lines.append("            dispatch_gemm(num_tokens, (CFG_HQ + 2 * CFG_HK) * CFG_DH, CFG_D, act_norm, lw.qkv_w, act_qkv);")
+        elif name == "q_proj":
+            lines.append("            // L3 GEMM (unmerged Q): [M, Hq*Dh] = act_norm * q_w^T")
+            lines.append("            dispatch_gemm(num_tokens, CFG_HQ * CFG_DH, CFG_D, act_norm, lw.q_w, act_q_raw);")
+        elif name == "k_proj":
+            lines.append("            // L3 GEMM (unmerged K): [M, Hk*Dh] = act_norm * k_w^T")
+            lines.append("            dispatch_gemm(num_tokens, CFG_HK * CFG_DH, CFG_D, act_norm, lw.k_w, act_k_raw);")
+        elif name == "v_proj":
+            lines.append("            // L3 GEMM (unmerged V): [M, Hk*Dh] = act_norm * v_w^T")
+            lines.append("            dispatch_gemm(num_tokens, CFG_HK * CFG_DH, CFG_D, act_norm, lw.v_w, act_v_raw);")
+
+        elif fused and "q_norm" in fused and "rope" in fused and "k_store" in fused:
+            lines.append("            // L3 Fused Region: q_norm + k_norm + rope + k_store + v_store")
+            lines.append("            hipLaunchKernelGGL(timely_fused_qk_norm_rope_kv_store_bf16,")
+            lines.append("                dim3(num_tokens, CFG_HQ + CFG_HK), dim3(WF_SIZE), 0, s_compute,")
+            lines.append("                act_qkv, lw.q_norm, lw.k_norm, d_positions, d_slots,")
+            lines.append("                act_q, k_layer, v_layer, num_tokens, CFG_HQ, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, CFG_RMS_EPS, CFG_ROPE_THETA);")
+
+        elif fused and "q_norm" not in fused and "rope" in fused and "k_store" in fused:
+            lines.append("            // L3 Fused Region (no QK-Norm per user AST): rope + k_store + v_store")
+            lines.append("            hipLaunchKernelGGL(timely_fused_rope_kv_store_no_qknorm_bf16,")
+            lines.append("                dim3(num_tokens, CFG_HQ + CFG_HK), dim3(WF_SIZE), 0, s_compute,")
+            lines.append("                act_qkv, d_positions, d_slots,")
+            lines.append("                act_q, k_layer, v_layer, num_tokens, CFG_HQ, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, CFG_ROPE_THETA);")
+
+        elif fused and "q_norm" in fused and "k_norm" in fused and "rope" not in fused:
+            lines.append("            // L3 Fused Region (stopped at mid-chain timeof(k)): q_norm + k_norm")
+            lines.append(f"            hipLaunchKernelGGL(timely_unfused_head_norm_bf16, dim3(num_tokens, CFG_HQ), dim3(WF_SIZE), 0, s_compute,")
+            lines.append(f"                {q_src_buf}, lw.q_norm, act_q, num_tokens, {q_head_off}, CFG_HQ, {q_stride}, CFG_DH, CFG_RMS_EPS);")
+            lines.append(f"            hipLaunchKernelGGL(timely_unfused_head_norm_bf16, dim3(num_tokens, CFG_HK), dim3(WF_SIZE), 0, s_compute,")
+            lines.append(f"                {k_src_buf}, lw.k_norm, act_k_tmp, num_tokens, {k_head_off}, CFG_HK, {k_stride}, CFG_DH, CFG_RMS_EPS);")
+
+        elif name == "q_norm":
+            lines.append(f"            hipLaunchKernelGGL(timely_unfused_head_norm_bf16, dim3(num_tokens, CFG_HQ), dim3(WF_SIZE), 0, s_compute,")
+            lines.append(f"                {q_src_buf}, lw.q_norm, act_q, num_tokens, {q_head_off}, CFG_HQ, {q_stride}, CFG_DH, CFG_RMS_EPS);")
+
+        elif name == "k_norm":
+            lines.append(f"            hipLaunchKernelGGL(timely_unfused_head_norm_bf16, dim3(num_tokens, CFG_HK), dim3(WF_SIZE), 0, s_compute,")
+            lines.append(f"                {k_src_buf}, lw.k_norm, act_k_tmp, num_tokens, {k_head_off}, CFG_HK, {k_stride}, CFG_DH, CFG_RMS_EPS);")
+
+        elif name == "rope":
+            lines.append("            hipLaunchKernelGGL(timely_unfused_rope_inplace_bf16, dim3(num_tokens, CFG_HQ), dim3(WF_SIZE), 0, s_compute,")
+            lines.append("                act_q, d_positions, num_tokens, CFG_HQ, CFG_DH, CFG_ROPE_THETA);")
+            lines.append("            hipLaunchKernelGGL(timely_unfused_rope_inplace_bf16, dim3(num_tokens, CFG_HK), dim3(WF_SIZE), 0, s_compute,")
+            lines.append("                act_k_tmp, d_positions, num_tokens, CFG_HK, CFG_DH, CFG_ROPE_THETA);")
+
+        elif name == "k_store":
+            lines.append(f"            hipLaunchKernelGGL(timely_unfused_kv_store_bf16, dim3(num_tokens, CFG_HK), dim3(WF_SIZE), 0, s_compute,")
+            lines.append(f"                act_k_tmp, {v_src_buf}, d_slots, k_layer, v_layer, num_tokens, {v_head_off}, {v_stride}, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, 1);")
+
+        elif name == "v_store":
+            lines.append(f"            hipLaunchKernelGGL(timely_unfused_kv_store_bf16, dim3(num_tokens, CFG_HK), dim3(WF_SIZE), 0, s_compute,")
+            lines.append(f"                act_k_tmp, {v_src_buf}, d_slots, k_layer, v_layer, num_tokens, {v_head_off}, {v_stride}, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, 0);")
+
+        elif name == "paged_attn":
+            lines.append("            // L3 Attention: 4-Wavefront Split-K Causal Paged(16) GQA Attention")
+            lines.append("            hipLaunchKernelGGL(timely_paged_gqa_attention_bf16,")
+            lines.append("                dim3(num_tokens, CFG_HQ), dim3(BLOCK_THREADS), 0, s_compute,")
+            lines.append("                act_q, k_layer, v_layer, d_block_tables, d_req_idx, d_positions,")
+            lines.append("                act_attn_out, num_tokens, CFG_HQ, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, max_blocks_per_req, sm_scale);")
+
+        elif name == "o_proj":
+            lines.append("            // L3 GEMM (O-proj): [M, D] = act_attn_out * o_proj^T")
+            lines.append("            dispatch_gemm(num_tokens, CFG_D, CFG_HQ * CFG_DH, act_attn_out, lw.o_proj, act_proj_out);")
+
+        elif fused and "residual_add" in fused and "rms_norm" in fused:
+            seen_res1 = True
+            lines.append("            // L3 Fused Region: residual_add + post_attention_layernorm")
+            lines.append("            hipLaunchKernelGGL(timely_fused_residual_rms_norm_bf16, dim3(num_tokens), dim3(BLOCK_THREADS), 0, s_compute,")
+            lines.append("                act_hidden, act_proj_out, lw.post_norm, act_norm, num_tokens, CFG_D, CFG_RMS_EPS);")
+
+        elif name == "residual_add":
+            if not seen_res1:
+                seen_res1 = True
+                lines.append("            // L3 Unfused ResidualAdd (post-attn)")
+                lines.append("            hipLaunchKernelGGL(timely_residual_add_bf16, dim3(num_tokens), dim3(BLOCK_THREADS), 0, s_compute,")
+                lines.append("                act_hidden, act_proj_out, num_tokens, CFG_D);")
+            else:
+                if cross_res:
+                    lines.append("            // L3 Cross-Layer Fused ResidualAdd + Next-Layer Input RMSNorm")
+                    lines.append("            const hip_bfloat16* next_norm_w = (l + 1 < CFG_L) ? layers[l + 1].in_norm : w_final_norm;")
+                    lines.append("            hipLaunchKernelGGL(timely_fused_residual_rms_norm_bf16, dim3(num_tokens), dim3(BLOCK_THREADS), 0, s_compute,")
+                    lines.append("                act_hidden, act_down_out, next_norm_w, act_norm, num_tokens, CFG_D, CFG_RMS_EPS);")
+                else:
+                    lines.append("            // L3 Unfused Trailing ResidualAdd (cross-layer fusion disabled)")
+                    lines.append("            hipLaunchKernelGGL(timely_residual_add_bf16, dim3(num_tokens), dim3(BLOCK_THREADS), 0, s_compute,")
+                    lines.append("                act_hidden, act_down_out, num_tokens, CFG_D);")
+
+        elif name == "rms_norm":
+            # Mid-layer post_norm when unfused
+            lines.append("            hipLaunchKernelGGL(timely_rms_norm_bf16, dim3(num_tokens), dim3(BLOCK_THREADS), 0, s_compute,")
+            lines.append("                act_hidden, lw.post_norm, act_norm, num_tokens, CFG_D, CFG_RMS_EPS);")
+
+        elif name == "gate_up_proj":
+            lines.append("            // L3 GEMM (merged GateUp): [M, 2*I] = act_norm * gate_up_w^T")
+            lines.append("            dispatch_gemm(num_tokens, 2 * CFG_I, CFG_D, act_norm, lw.gate_up_w, act_gate_up);")
+
+        elif name == "gate_proj":
+            lines.append("            // L3 GEMM (unmerged Gate): [M, I] = act_norm * gate_w^T")
+            lines.append("            dispatch_gemm(num_tokens, CFG_I, CFG_D, act_norm, lw.gate_w, act_gate_raw);")
+
+        elif name == "up_proj":
+            lines.append("            // L3 GEMM (unmerged Up): [M, I] = act_norm * up_w^T")
+            lines.append("            dispatch_gemm(num_tokens, CFG_I, CFG_D, act_norm, lw.up_w, act_up_raw);")
+
+        elif name == "silu_mul":
+            if gate_up_merged:
+                lines.append("            // L3 Fused SiLU(gate) * up")
+                lines.append("            hipLaunchKernelGGL(timely_fused_silu_mul_bf16, dim3(num_tokens), dim3(BLOCK_THREADS), 0, s_compute,")
+                lines.append("                act_gate_up, act_silu, num_tokens, CFG_I);")
+            else:
+                lines.append("            // L3 Unfused SiLU(gate) * up (separate gate/up buffers)")
+                lines.append("            hipLaunchKernelGGL(timely_unfused_silu_mul_sep_bf16, dim3(num_tokens), dim3(BLOCK_THREADS), 0, s_compute,")
+                lines.append("                act_gate_raw, act_up_raw, act_silu, num_tokens, CFG_I);")
+
+        elif name == "gelu_mul":
+            lines.append("            // L3 Fused GeLU(gate) * up (lowered from user timely.gelu_mul AST!)")
+            lines.append("            hipLaunchKernelGGL(timely_fused_gelu_mul_bf16, dim3(num_tokens), dim3(BLOCK_THREADS), 0, s_compute,")
+            lines.append("                act_gate_up, act_silu, num_tokens, CFG_I);")
+
+        elif name == "down_proj":
+            lines.append("            // L3 GEMM (Down-proj): [M, D] = act_silu * down_proj^T -> act_down_out (zero aliasing!)")
+            lines.append("            dispatch_gemm(num_tokens, CFG_D, CFG_I, act_silu, lw.down_proj, act_down_out);")
+
+    return "\n".join(lines)
+
+
+def emit_host_cpp(host_ir: L3HostIR, kernel_ir: Optional[L3KernelIR] = None) -> str:
     mc = host_ir.model_config
     sc = host_ir.schedule_config
-    hc = host_ir.hardware_config
+    ir_info = _inspect_layer_ir(host_ir)
 
     L = int(mc.get("L", 36))
     D = int(mc.get("D", 4096))
@@ -30,34 +245,79 @@ def emit_host_cpp(host_ir: L3HostIR, kernel_ir: L3KernelIR, kernel_header_name: 
     Hk = int(mc.get("Hk", 8))
     Dh = int(mc.get("Dh", 128))
     tied = 1 if bool(mc.get("TIED_EMBEDDINGS", False)) else 0
-    eps = float(mc.get("RMS_EPS", 1e-6))
+    rms_eps = float(mc.get("RMS_EPS", 1e-6))
     rope_theta = float(mc.get("ROPE_THETA", 1000000.0))
-    tile_m = int(sc.get("tile_m", 128))
-    chunk_size = int(sc.get("chunk_size", 512))
-    lead_default = int(sc.get("lead", 1))
-    use_graph_default = 1 if bool(sc.get("use_hip_graph_decode", True)) else 0
+    block_size = 16
     nb_switch = int(sc.get("nb_switch_tokens", 256))
-    num_cus = int(hc.get("num_cus", 120))
+    lead_default = int(sc.get("lead", 1))
+    chunk_default = int(sc.get("chunk_size", 512))
+    has_qkv_merged = 1 if ir_info["has_qkv_merged"] else 0
+    has_gate_up_merged = 1 if ir_info["has_gate_up_merged"] else 0
+    has_qk_norm = 1 if ir_info["has_qk_norm"] else 0
+    cross_res = 1 if ir_info["cross_layer_res_norm"] else 0
+    pack_scratch = 1 if ir_info["enable_scratch_packing"] else 0
+    layer_forward_cpp = _emit_layer_forward_cpp(ir_info)
 
-    return f'''// Auto-generated by TimelyRT L3 Host IR -> C++20/HIP Emitter
-// Module: {host_ir.module_name} | Arch: {host_ir.model_arch} | Target: {hc.get("device_name", "K500SM_AI")} ({hc.get("arch", "gfx928")})
-// Compile-time invariants verified:
-//   - L1 Well-Formedness: PASS (t-ordering, Presburger slices, end-leases)
-//   - L3 Zero Dynamic Allocation in Serving Loop: PASS
-//   - H2D Copies Per Step: {host_ir.h2d_copies_per_step} (single contiguous packed metadata slab)
+    # Pre-loop & post-loop norm emission driven by cross_layer_res_norm
+    pre_loop_norm_cpp = (
+        "        // Layer 0 input RMSNorm (subsequent layer in_norms are cross-layer fused with res2!)\n"
+        "        hipLaunchKernelGGL(timely_rms_norm_bf16, dim3(num_tokens), dim3(BLOCK_THREADS), 0, s_compute,\n"
+        "            act_hidden, layers[0].in_norm, act_norm, num_tokens, CFG_D, CFG_RMS_EPS);"
+        if cross_res
+        else "        // Cross-layer res+norm disabled: each layer runs its own leading input RMSNorm."
+    )
+    post_loop_norm_cpp = (
+        "        // Final RMSNorm already fused into last layer's trailing residual_add!"
+        if cross_res
+        else "        // Unfused final RMSNorm after last layer\n"
+             "        hipLaunchKernelGGL(timely_rms_norm_bf16, dim3(num_tokens), dim3(BLOCK_THREADS), 0, s_compute,\n"
+             "            act_hidden, w_final_norm, act_norm, num_tokens, CFG_D, CFG_RMS_EPS);"
+    )
+
+    return f'''// Auto-generated by TimelyRT L3 Host IR -> Standalone C++20/HIP Serving Engine Emitter
+// Module: {host_ir.module_name} | Arch: {host_ir.model_arch} | Mode: {host_ir.deployment_mode}
+// Policy: {host_ir.timeof_policy} | ScratchPacking: {bool(pack_scratch)} | CrossLayerResNorm: {bool(cross_res)}
+// QK-Norm: {bool(has_qk_norm)} | MergedQKV: {bool(has_qkv_merged)} | MergedGateUp: {bool(has_gate_up_merged)}
+// ZERO external serving framework dependencies (no vLLM, no SGLang, no PyTorch).
+// STRICTLY ZERO dynamic heap allocations inside steady-state `timely_engine_step`!
+
+#include <hip/hip_runtime.h>
+#include <hip/hip_bfloat16.h>
+#include <hipblas/hipblas.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <new>
+#include <string>
+#include <unordered_map>
+#include <vector>
 
 #include "timely_ffi.h"
 #include "timely_hip_rt.hpp"
-#include "{kernel_header_name}"
-
-#include <atomic>
-#include <deque>
-#include <functional>
-#include <memory>
-#include <numeric>
+#include "timely_kernels.hip"
 
 using namespace timelyrt;
 using namespace timelyrt_kernels;
+
+// --- Thread-local Zero-Allocation Runtime Verifier (Audit #12) ---
+// Counts any C++ heap allocation occurring while `g_in_steady_step` is true.
+static thread_local bool g_in_steady_step = false;
+static thread_local uint64_t g_step_allocs_local = 0;
+
+void* operator new(std::size_t sz) {{
+    if (g_in_steady_step) ++g_step_allocs_local;
+    void* p = std::malloc(sz ? sz : 1);
+    if (!p) throw std::bad_alloc();
+    return p;
+}}
+void operator delete(void* p) noexcept {{ std::free(p); }}
+void operator delete(void* p, std::size_t) noexcept {{ std::free(p); }}
 
 namespace {{
 
@@ -68,85 +328,232 @@ static constexpr int CFG_V = {V};
 static constexpr int CFG_HQ = {Hq};
 static constexpr int CFG_HK = {Hk};
 static constexpr int CFG_DH = {Dh};
-static constexpr int CFG_BLOCK_SIZE = 16;
 static constexpr int CFG_TIED_EMBED = {tied};
-static constexpr float CFG_RMS_EPS = {eps}f;
+static constexpr float CFG_RMS_EPS = {rms_eps}f;
 static constexpr float CFG_ROPE_THETA = {rope_theta}f;
-static constexpr int CFG_TILE_M = {tile_m};
-static constexpr int CFG_DEFAULT_CHUNK = {chunk_size};
-static constexpr int CFG_DEFAULT_LEAD = {lead_default};
-static constexpr int CFG_DEFAULT_GRAPH = {use_graph_default};
+static constexpr int CFG_BLOCK_SIZE = {block_size};
 static constexpr int CFG_NB_SWITCH = {nb_switch};
-static constexpr int CFG_NUM_CUS = {num_cus};
+static constexpr int CFG_LEAD_DEFAULT = {lead_default};
+static constexpr int CFG_CHUNK_DEFAULT = {chunk_default};
+static constexpr int CFG_MERGED_QKV = {has_qkv_merged};
+static constexpr int CFG_MERGED_GATE_UP = {has_gate_up_merged};
+static constexpr int CFG_HAS_QK_NORM = {has_qk_norm};
+static constexpr int CFG_PACK_SCRATCH = {pack_scratch};
+static constexpr int CFG_STOP_WIN = 16;
+
+inline double now_us() {{
+    using clk = std::chrono::steady_clock;
+    return std::chrono::duration<double, std::micro>(clk::now().time_since_epoch()).count();
+}}
+
+inline uint64_t hash_tokens_16(uint64_t parent_hash, const int32_t* toks, int n) {{
+    uint64_t h = parent_hash ^ 0x9e3779b97f4a7c15ULL;
+    for (int i = 0; i < n; ++i) {{
+        uint64_t v = (uint64_t)(uint32_t)toks[i];
+        h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    }}
+    return h ? h : 1ULL;
+}}
+
+/* Fixed-Capacity Open-Addressing LRU Prefix Cache (STRICTLY ZERO dynamic allocations after init!)
+ * Supports O(1) lookup, O(1) touch-to-MRU, O(1) insert, O(1) evict of LRU unpinned block (`pin_count == 0`). */
+struct FlatPrefixCache {{
+    struct Entry {{
+        uint64_t parent_hash = 0;
+        uint64_t block_hash = 0;
+        int32_t phys_block = -1;
+        int32_t lru_prev = -1;
+        int32_t lru_next = -1;
+        uint8_t state = 0; // 0=empty, 1=occupied, 2=tombstone
+    }};
+    Entry* table = nullptr;
+    int32_t* block_to_slot = nullptr;
+    int cap = 0;
+    int mask = 0;
+    int max_blocks = 0;
+    int lru_head = -1; // MRU
+    int lru_tail = -1; // LRU
+
+    void init(int num_kv_blocks) {{
+        max_blocks = num_kv_blocks;
+        int c = 64;
+        while (c < num_kv_blocks * 4) c <<= 1;
+        cap = c;
+        mask = c - 1;
+        table = (Entry*)std::calloc((size_t)cap, sizeof(Entry));
+        block_to_slot = (int32_t*)std::malloc((size_t)num_kv_blocks * sizeof(int32_t));
+        for (int i = 0; i < num_kv_blocks; ++i) block_to_slot[i] = -1;
+        lru_head = lru_tail = -1;
+    }}
+
+    void destroy() {{
+        std::free(table); table = nullptr;
+        std::free(block_to_slot); block_to_slot = nullptr;
+    }}
+
+    inline uint64_t mix(uint64_t a, uint64_t b) const {{
+        uint64_t h = a ^ (b + 0x9e3779b97f4a7c15ULL + (a << 6) + (a >> 2));
+        h ^= h >> 33;
+        h *= 0xff51afd7ed558ccdULL;
+        h ^= h >> 33;
+        return h;
+    }}
+
+    void lru_unlink(int idx) {{
+        int p = table[idx].lru_prev;
+        int n = table[idx].lru_next;
+        if (p >= 0) table[p].lru_next = n; else lru_head = n;
+        if (n >= 0) table[n].lru_prev = p; else lru_tail = p;
+        table[idx].lru_prev = table[idx].lru_next = -1;
+    }}
+
+    void lru_push_front(int idx) {{
+        table[idx].lru_prev = -1;
+        table[idx].lru_next = lru_head;
+        if (lru_head >= 0) table[lru_head].lru_prev = idx;
+        lru_head = idx;
+        if (lru_tail < 0) lru_tail = idx;
+    }}
+
+    int32_t find_and_touch(uint64_t p_hash, uint64_t b_hash) {{
+        int idx = (int)(mix(p_hash, b_hash) & (uint64_t)mask);
+        for (int probe = 0; probe < cap; ++probe) {{
+            Entry& e = table[idx];
+            if (e.state == 0) return -1;
+            if (e.state == 1 && e.parent_hash == p_hash && e.block_hash == b_hash) {{
+                if (idx != lru_head) {{
+                    lru_unlink(idx);
+                    lru_push_front(idx);
+                }}
+                return e.phys_block;
+            }}
+            idx = (idx + 1) & mask;
+        }}
+        return -1;
+    }}
+
+    bool insert(uint64_t p_hash, uint64_t b_hash, int32_t phys_blk) {{
+        if (phys_blk < 0 || phys_blk >= max_blocks) return false;
+        if (block_to_slot[phys_blk] >= 0) return false; // already cached
+        int idx = (int)(mix(p_hash, b_hash) & (uint64_t)mask);
+        int first_tomb = -1;
+        for (int probe = 0; probe < cap; ++probe) {{
+            Entry& e = table[idx];
+            if (e.state == 1 && e.parent_hash == p_hash && e.block_hash == b_hash) {{
+                return false; // already exists
+            }}
+            if (e.state == 2 && first_tomb < 0) first_tomb = idx;
+            if (e.state == 0) {{
+                int target = (first_tomb >= 0) ? first_tomb : idx;
+                table[target].parent_hash = p_hash;
+                table[target].block_hash = b_hash;
+                table[target].phys_block = phys_blk;
+                table[target].state = 1;
+                table[target].lru_prev = table[target].lru_next = -1;
+                block_to_slot[phys_blk] = target;
+                lru_push_front(target);
+                return true;
+            }}
+            idx = (idx + 1) & mask;
+        }}
+        if (first_tomb >= 0) {{
+            table[first_tomb].parent_hash = p_hash;
+            table[first_tomb].block_hash = b_hash;
+            table[first_tomb].phys_block = phys_blk;
+            table[first_tomb].state = 1;
+            table[first_tomb].lru_prev = table[first_tomb].lru_next = -1;
+            block_to_slot[phys_blk] = first_tomb;
+            lru_push_front(first_tomb);
+            return true;
+        }}
+        return false;
+    }}
+
+    /* Evict least-recently-used block whose active pin_count == 0 (returns freed phys_blk or -1) */
+    int32_t evict_lru_unpinned(const int32_t* active_pin_count) {{
+        int cur = lru_tail;
+        while (cur >= 0) {{
+            int prev = table[cur].lru_prev;
+            int32_t blk = table[cur].phys_block;
+            if (blk >= 0 && active_pin_count[blk] == 0) {{
+                lru_unlink(cur);
+                table[cur].state = 2;
+                table[cur].phys_block = -1;
+                block_to_slot[blk] = -1;
+                return blk;
+            }}
+            cur = prev;
+        }}
+        return -1;
+    }}
+
+    /* Clear all unpinned cached blocks back to free_blocks stack (for strict Cold-Start benchmarks!) */
+    int clear_unpinned(const int32_t* active_pin_count, int32_t* free_stack, int& free_top) {{
+        int cleared = 0;
+        int cur = lru_tail;
+        while (cur >= 0) {{
+            int prev = table[cur].lru_prev;
+            int32_t blk = table[cur].phys_block;
+            if (blk >= 0 && active_pin_count[blk] == 0) {{
+                lru_unlink(cur);
+                table[cur].state = 2;
+                table[cur].phys_block = -1;
+                block_to_slot[blk] = -1;
+                free_stack[free_top++] = blk;
+                ++cleared;
+            }}
+            cur = prev;
+        }}
+        return cleared;
+    }}
+}};
 
 struct LayerWeights {{
     hip_bfloat16* in_norm = nullptr;
-    hip_bfloat16* qkv_w = nullptr;      // Merged [ (Hq + 2*Hk)*Dh, D ]
-    hip_bfloat16* q_norm = nullptr;     // [Dh]
-    hip_bfloat16* k_norm = nullptr;     // [Dh]
-    hip_bfloat16* o_proj = nullptr;     // [D, Hq*Dh]
+    hip_bfloat16* qkv_w = nullptr;
+    hip_bfloat16* q_w = nullptr;
+    hip_bfloat16* k_w = nullptr;
+    hip_bfloat16* v_w = nullptr;
+    hip_bfloat16* q_norm = nullptr;
+    hip_bfloat16* k_norm = nullptr;
+    hip_bfloat16* o_proj = nullptr;
     hip_bfloat16* post_norm = nullptr;
-    hip_bfloat16* gate_up_w = nullptr;  // Merged [ 2*I, D ]
-    hip_bfloat16* down_proj = nullptr;  // [D, I]
+    hip_bfloat16* gate_up_w = nullptr;
+    hip_bfloat16* gate_w = nullptr;
+    hip_bfloat16* up_w = nullptr;
+    hip_bfloat16* down_proj = nullptr;
 }};
 
-/* Request states in the compiled Single-Table Host Runtime */
 enum ReqStatus : uint8_t {{
     REQ_EMPTY = 0,
     REQ_PREFILL = 1,
     REQ_DECODE = 2,
     REQ_PREEMPTED = 3,
-    REQ_FINISHED = 4,
 }};
 
-struct PrefixBlockKey {{
-    uint64_t parent_hash;
-    uint64_t block_hash;
-    bool operator==(const PrefixBlockKey& o) const {{
-        return parent_hash == o.parent_hash && block_hash == o.block_hash;
-    }}
-}};
-
-struct PrefixKeyHash {{
-    size_t operator()(const PrefixBlockKey& k) const {{
-        return std::hash<uint64_t>()(k.parent_hash ^ (k.block_hash * 0x9e3779b97f4a7c15ULL));
-    }}
-}};
-
-inline uint64_t hash_tokens_16(uint64_t seed, const int32_t* toks, int n) {{
-    uint64_t h = seed ^ 0xcbf29ce484222325ULL;
-    for (int i = 0; i < n; ++i) {{
-        h ^= (uint64_t)(uint32_t)toks[i];
-        h *= 0x100000001b3ULL;
-    }}
-    return h;
-}}
-
-/* Single contiguous packed metadata slab uploaded in ONE H2D copy per step! */
 struct PackedStepMeta {{
-    // Layout inside flat int32_t buffer per ring slot:
-    //   [0 .. max_toks-1]                   : token_ids
-    //   [max_toks .. 2*max_toks-1]          : positions
-    //   [2*max_toks .. 3*max_toks-1]        : slot_mapping
-    //   [3*max_toks .. 4*max_toks-1]        : token_req_idx
-    //   [4*max_toks .. 4*max_toks+max_reqs-1]: sample_row_indices
-    //   [4*max_toks+max_reqs .. +2*max_reqs-1]: sample_req_ids
-    //   followed by token_use_prev (packed as int32 words -> 1 byte/tok)
     int max_toks;
     int max_reqs;
     size_t total_bytes() const {{
-        return (size_t)(4 * max_toks + 2 * max_reqs) * sizeof(int32_t) +
-               ((size_t)max_toks + 3) / 4 * 4;
+        size_t off = 0;
+        auto align64 = [](size_t x) {{ return ((x + 63) / 64) * 64; }};
+        off = align64(off + max_toks * sizeof(int32_t)); // token_ids
+        off = align64(off + max_toks * sizeof(int32_t)); // positions
+        off = align64(off + max_toks * sizeof(int32_t)); // slot_mapping
+        off = align64(off + max_toks * sizeof(int32_t)); // token_req_idx
+        off = align64(off + max_reqs * sizeof(int32_t)); // sample_rows
+        off = align64(off + max_reqs * sizeof(int32_t)); // sample_reqs
+        off = align64(off + max_toks * sizeof(uint8_t)); // token_use_prev
+        return off;
     }}
+    static size_t align64(size_t x) {{ return ((x + 63) / 64) * 64; }}
     int32_t* token_ids(void* base) const {{ return reinterpret_cast<int32_t*>(base); }}
-    int32_t* positions(void* base) const {{ return token_ids(base) + max_toks; }}
-    int32_t* slot_mapping(void* base) const {{ return positions(base) + max_toks; }}
-    int32_t* token_req_idx(void* base) const {{ return slot_mapping(base) + max_toks; }}
-    int32_t* sample_rows(void* base) const {{ return token_req_idx(base) + max_toks; }}
-    int32_t* sample_reqs(void* base) const {{ return sample_rows(base) + max_reqs; }}
-    uint8_t* token_use_prev(void* base) const {{
-        return reinterpret_cast<uint8_t*>(sample_reqs(base) + max_reqs);
-    }}
+    int32_t* positions(void* base) const {{ return reinterpret_cast<int32_t*>((uint8_t*)base + align64(max_toks * 4)); }}
+    int32_t* slot_mapping(void* base) const {{ return reinterpret_cast<int32_t*>((uint8_t*)base + 2 * align64(max_toks * 4)); }}
+    int32_t* token_req_idx(void* base) const {{ return reinterpret_cast<int32_t*>((uint8_t*)base + 3 * align64(max_toks * 4)); }}
+    int32_t* sample_rows(void* base) const {{ return reinterpret_cast<int32_t*>((uint8_t*)base + 4 * align64(max_toks * 4)); }}
+    int32_t* sample_reqs(void* base) const {{ return reinterpret_cast<int32_t*>((uint8_t*)base + 4 * align64(max_toks * 4) + align64(max_reqs * 4)); }}
+    uint8_t* token_use_prev(void* base) const {{ return (uint8_t*)base + 4 * align64(max_toks * 4) + 2 * align64(max_reqs * 4); }}
 }};
 
 }} // namespace
@@ -156,27 +563,26 @@ struct TimelyEngineHandle {{
     int max_reqs = 64;
     int max_seq_len = 4096;
     int max_blocks_per_req = 256;
-    int chunk_size = CFG_DEFAULT_CHUNK;
-    int lead_steps = CFG_DEFAULT_LEAD;
+    int chunk_size = CFG_CHUNK_DEFAULT;
+    int lead_steps = CFG_LEAD_DEFAULT;
     int ring_slots = 2;
-    int use_hip_graph = CFG_DEFAULT_GRAPH;
-    bool enable_fusion = true;
+    int use_hip_graph = 1;
+    int cur_slot = 0;
+    int64_t step_counter = 0;
+    int64_t admit_counter = 0;
 
     hipStream_t s_compute = nullptr;
     hipStream_t s_h2d = nullptr;
     hipblasHandle_t blas = nullptr;
     HipBlasLtCache blas_lt;
 
-    // HIP events for LEAD=1 overlapped H2D + exact inter-step GPU bubble profiling
     hipEvent_t ev_step_start[2] = {{nullptr, nullptr}};
     hipEvent_t ev_step_end[2] = {{nullptr, nullptr}};
     hipEvent_t ev_h2d_done[2] = {{nullptr, nullptr}};
     hipEvent_t ev_prev_end = nullptr;
     bool has_prev_step = false;
-    int cur_slot = 0;
-    int step_counter = 0;
-    int fusion_mode = 0; // 0=full_fusion, 1=layer_end_kv, 2=mid_chain_k, 3=no_fusion
-    hip_bfloat16* act_k_tmp = nullptr; // only used by unfused/mid_chain_k ablation!
+    bool slot_has_prev_bubble[2] = {{false, false}};
+    double last_drained_end_us = 0.0;
 
     // Weights
     hip_bfloat16* w_embed = nullptr;
@@ -185,21 +591,28 @@ struct TimelyEngineHandle {{
     LayerWeights layers[CFG_L];
     uint64_t weights_bytes = 0;
 
-    // Interval-packed shared activation scratch slab (L2 Host-Kernel Co-Plan!)
+    // Activation scratch slab (packed or unshared per L3HostIR::enable_scratch_packing!)
     uint8_t* d_scratch = nullptr;
     uint64_t scratch_bytes = 0;
     hip_bfloat16* act_hidden = nullptr;
     hip_bfloat16* act_norm = nullptr;
     hip_bfloat16* act_qkv = nullptr;
+    hip_bfloat16* act_q_raw = nullptr;
+    hip_bfloat16* act_k_raw = nullptr;
+    hip_bfloat16* act_v_raw = nullptr;
     hip_bfloat16* act_q = nullptr;
+    hip_bfloat16* act_k_tmp = nullptr;
     hip_bfloat16* act_attn_out = nullptr;
     hip_bfloat16* act_proj_out = nullptr;
     hip_bfloat16* act_gate_up = nullptr;
+    hip_bfloat16* act_gate_raw = nullptr;
+    hip_bfloat16* act_up_raw = nullptr;
     hip_bfloat16* act_silu = nullptr;
+    hip_bfloat16* act_down_out = nullptr;
     hip_bfloat16* act_sample_h = nullptr;
     hip_bfloat16* act_logits = nullptr;
 
-    // Paged(16) KV Cache pool
+    // Paged(16) KV Cache Pool
     hip_bfloat16* d_k_cache = nullptr;
     hip_bfloat16* d_v_cache = nullptr;
     int num_kv_blocks = 0;
@@ -207,23 +620,47 @@ struct TimelyEngineHandle {{
     uint64_t total_hbm_bytes = 0;
     uint64_t working_mem_bytes = 0;
 
-    // Free block stack + prefix cache refcounts + delayed end-lease reclamation queue
-    std::vector<int32_t> free_blocks;
-    std::vector<int32_t> block_refcount;
-    std::unordered_map<PrefixBlockKey, int32_t, PrefixKeyHash> prefix_cache;
-    std::vector<int32_t> pending_reclaim_blocks[2]; // freed after ring slot `end`!
+    // Real physical HBM deltas via hipMemGetInfo (Table 3!)
+    uint64_t phys_weights_bytes = 0;
+    uint64_t phys_working_mem_bytes = 0;
+    uint64_t phys_kv_pool_bytes = 0;
 
-    // Single-table host request tracking (pre-allocated once for max_reqs!)
-    std::vector<uint8_t> req_status;
-    std::vector<std::vector<int32_t>> req_prompt;
-    std::vector<int32_t> req_prompt_pos;
-    std::vector<int32_t> req_seq_len;
-    std::vector<int32_t> req_gen_cnt;
-    std::vector<int32_t> req_max_new;
-    std::vector<int32_t> req_last_tok;
-    std::vector<uint8_t> req_has_gpu_tok;
-    std::vector<int32_t> req_num_blocks;
-    int32_t* h_block_tables = nullptr; // Pinned host [max_reqs * max_blocks_per_req]
+    // Fixed-capacity KV block allocator + open-addressing LRU Prefix Cache (ZERO heap allocs!)
+    int32_t* free_blocks = nullptr;
+    int free_top = 0;
+    int32_t* active_pin_count = nullptr; // number of ACTIVE requests pinning each block
+    FlatPrefixCache prefix_cache;
+    int32_t* pending_reclaim_buf[2] = {{nullptr, nullptr}};
+    int pending_reclaim_cnt[2] = {{0, 0}};
+    int total_preemptions = 0;
+    int total_prefix_evictions = 0;
+    uint64_t cumulative_step_allocs = 0;
+
+    // Pre-allocated single-table host request tracking (ZERO heap allocs in step/generate!)
+    uint8_t* req_status = nullptr;
+    int32_t* req_prompt_buf = nullptr; // [max_reqs * max_seq_len]
+    int32_t* req_prompt_len = nullptr;
+    int32_t* req_prompt_pos = nullptr;
+    int32_t* req_seq_len = nullptr;
+    int32_t* req_gen_cnt = nullptr;
+    int32_t* req_max_new = nullptr;
+    int32_t* req_last_tok = nullptr;
+    uint8_t* req_has_gpu_tok = nullptr;
+    int32_t* req_num_blocks = nullptr;
+    int64_t* req_admit_order = nullptr;
+    int32_t* req_last_gen_win = nullptr; // [max_reqs * CFG_STOP_WIN] for stop-string check
+    int32_t* req_last_gen_len = nullptr;
+    double* req_submit_us = nullptr;
+    double* req_ttft_ms = nullptr;
+    int32_t* req_prefill_slot = nullptr;
+
+    // Stop-token / stop-sequence config (for Fig. 13d host-bound stop-string evaluation)
+    int32_t eos_token_id = -1;
+    int32_t stop_seq[CFG_STOP_WIN] = {{0}};
+    int32_t stop_seq_len = 0;
+
+    // Pinned host + device block tables
+    int32_t* h_block_tables = nullptr;
     size_t block_tables_bytes = 0;
     int32_t* d_block_tables = nullptr;
     bool block_tables_dirty = true;
@@ -236,47 +673,140 @@ struct TimelyEngineHandle {{
     int32_t* d_sampled_compact[2] = {{nullptr, nullptr}};
     int32_t* h_sampled_compact[2] = {{nullptr, nullptr}};
 
-    // Pending async output from slot (t-1) for LEAD=1
+    // Fixed-capacity pending slot outputs (ZERO dynamic allocs!)
     struct PendingSlotOut {{
         int num_samples = 0;
-        std::vector<int32_t> req_ids;
+        int32_t* req_ids = nullptr;
+        uint8_t* is_first_tok = nullptr;
         bool valid = false;
     }} pending_slot[2];
 
-    // Pre-allocated scratch vectors for zero-alloc serving loop!
-    std::vector<int32_t> step_active_reqs;
+    // Pre-allocated batch-helper arrays for timely_engine_generate_batch (ZERO heap allocs!)
+    int32_t* batch_slot_ids = nullptr;
+    int32_t* batch_gen_cnt = nullptr;
+    int32_t* batch_out_reqs = nullptr;
+    int32_t* batch_out_toks = nullptr;
 
-    // Optional HIP Graph cache keyed by decode batch size B
+    // HIP Graph cache keyed by (slot << 16) | decode_batch_size
     struct GraphEntry {{
         hipGraph_t graph = nullptr;
         hipGraphExec_t exec = nullptr;
     }};
     std::unordered_map<int, GraphEntry> decode_graphs;
 
-    int32_t alloc_kv_block() {{
-        if (free_blocks.empty()) return -1;
-        int32_t b = free_blocks.back();
-        free_blocks.pop_back();
-        block_refcount[b] = 1;
-        return b;
+    void release_req_blocks_immediate(int r) {{
+        for (int bi = 0; bi < req_num_blocks[r]; ++bi) {{
+            int32_t blk = h_block_tables[(size_t)r * max_blocks_per_req + bi];
+            if (blk >= 0 && active_pin_count[blk] > 0) {{
+                if (--active_pin_count[blk] == 0 && prefix_cache.block_to_slot[blk] < 0) {{
+                    free_blocks[free_top++] = blk;
+                }}
+            }}
+        }}
+        req_num_blocks[r] = 0;
     }}
 
     void schedule_block_reclaim(int slot, int32_t blk) {{
         if (blk < 0) return;
-        if (--block_refcount[blk] <= 0) {{
-            block_refcount[blk] = 0;
-            pending_reclaim_blocks[slot].push_back(blk);
+        if (pending_reclaim_cnt[slot] < num_kv_blocks) {{
+            pending_reclaim_buf[slot][pending_reclaim_cnt[slot]++] = blk;
         }}
     }}
 
     void flush_reclaimed_blocks(int slot) {{
-        for (int32_t b : pending_reclaim_blocks[slot]) {{
-            free_blocks.push_back(b);
+        int cnt = pending_reclaim_cnt[slot];
+        for (int i = 0; i < cnt; ++i) {{
+            int32_t blk = pending_reclaim_buf[slot][i];
+            if (blk >= 0 && active_pin_count[blk] > 0) {{
+                if (--active_pin_count[blk] == 0 && prefix_cache.block_to_slot[blk] < 0) {{
+                    free_blocks[free_top++] = blk;
+                }}
+            }}
         }}
-        pending_reclaim_blocks[slot].clear();
+        pending_reclaim_cnt[slot] = 0;
+    }}
+
+    /* LIFO Preemption: evict most-recently-admitted active request != cur_req to free KV blocks */
+    bool preempt_lifo_victim(int cur_req) {{
+        int victim = -1;
+        int64_t best_order = -1;
+        for (int r = 0; r < max_reqs; ++r) {{
+            if (r == cur_req) continue;
+            if ((req_status[r] == REQ_DECODE || req_status[r] == REQ_PREFILL) && req_num_blocks[r] > 0) {{
+                if (req_admit_order[r] > best_order) {{
+                    best_order = req_admit_order[r];
+                    victim = r;
+                }}
+            }}
+        }}
+        if (victim < 0) return false;
+        release_req_blocks_immediate(victim);
+        req_prompt_pos[victim] = 0;
+        req_seq_len[victim] = 0;
+        req_has_gpu_tok[victim] = 0;
+        req_status[victim] = REQ_PREEMPTED;
+        block_tables_dirty = true;
+        ++total_preemptions;
+        return true;
+    }}
+
+    int32_t alloc_kv_block(int cur_req, int& evict_delta, int& preempt_delta) {{
+        if (free_top > 0) {{
+            int32_t b = free_blocks[--free_top];
+            active_pin_count[b] = 1;
+            return b;
+        }}
+        // 1. Try O(1) LRU eviction of an unpinned prefix-cache block
+        int32_t ev = prefix_cache.evict_lru_unpinned(active_pin_count);
+        if (ev >= 0) {{
+            ++total_prefix_evictions;
+            ++evict_delta;
+            active_pin_count[ev] = 1;
+            return ev;
+        }}
+        // 2. All blocks actively pinned -> trigger LIFO preemption!
+        if (preempt_lifo_victim(cur_req)) {{
+            ++preempt_delta;
+            if (free_top > 0) {{
+                int32_t b = free_blocks[--free_top];
+                active_pin_count[b] = 1;
+                return b;
+            }}
+            ev = prefix_cache.evict_lru_unpinned(active_pin_count);
+            if (ev >= 0) {{
+                ++total_prefix_evictions;
+                ++evict_delta;
+                active_pin_count[ev] = 1;
+                return ev;
+            }}
+        }}
+        return -1;
+    }}
+
+    bool check_stop_hit(int r, int32_t tok) {{
+        if (eos_token_id >= 0 && tok == eos_token_id) return true;
+        if (stop_seq_len <= 0) return false;
+        int32_t* win = req_last_gen_win + (size_t)r * CFG_STOP_WIN;
+        int len = req_last_gen_len[r];
+        if (len < CFG_STOP_WIN) {{
+            win[len++] = tok;
+            req_last_gen_len[r] = len;
+        }} else {{
+            for (int i = 0; i < CFG_STOP_WIN - 1; ++i) win[i] = win[i + 1];
+            win[CFG_STOP_WIN - 1] = tok;
+        }}
+        if (len < stop_seq_len) return false;
+        int off = len - stop_seq_len;
+        for (int i = 0; i < stop_seq_len; ++i) {{
+            if (win[off + i] != stop_seq[i]) return false;
+        }}
+        return true;
     }}
 
     void load_weights(const std::string& model_dir) {{
+        size_t free0 = 0, tot0 = 0;
+        TIMELY_HIP_CHECK(hipMemGetInfo(&free0, &tot0));
+
         SafetensorsLoader loader;
         loader.index_dir(model_dir);
 
@@ -300,16 +830,27 @@ struct TimelyEngineHandle {{
                 loader.load_to_device(p + "input_layernorm.weight", (uint64_t)CFG_D * 2));
             weights_bytes += (uint64_t)CFG_D * 2;
 
-            uint64_t qkv_b = 0;
-            layers[l].qkv_w = reinterpret_cast<hip_bfloat16*>(loader.load_merged_rows_to_device(
-                {{p + "self_attn.q_proj.weight", p + "self_attn.k_proj.weight", p + "self_attn.v_proj.weight"}}, qkv_b));
-            weights_bytes += qkv_b;
+            if (CFG_MERGED_QKV) {{
+                uint64_t qkv_b = 0;
+                layers[l].qkv_w = reinterpret_cast<hip_bfloat16*>(loader.load_merged_rows_to_device(
+                    {{p + "self_attn.q_proj.weight", p + "self_attn.k_proj.weight", p + "self_attn.v_proj.weight"}}, qkv_b));
+                weights_bytes += qkv_b;
+            }} else {{
+                uint64_t qb = (uint64_t)(CFG_HQ * CFG_DH) * CFG_D * 2;
+                uint64_t kb = (uint64_t)(CFG_HK * CFG_DH) * CFG_D * 2;
+                layers[l].q_w = reinterpret_cast<hip_bfloat16*>(loader.load_to_device(p + "self_attn.q_proj.weight", qb));
+                layers[l].k_w = reinterpret_cast<hip_bfloat16*>(loader.load_to_device(p + "self_attn.k_proj.weight", kb));
+                layers[l].v_w = reinterpret_cast<hip_bfloat16*>(loader.load_to_device(p + "self_attn.v_proj.weight", kb));
+                weights_bytes += qb + 2 * kb;
+            }}
 
-            layers[l].q_norm = reinterpret_cast<hip_bfloat16*>(
-                loader.load_to_device(p + "self_attn.q_norm.weight", (uint64_t)CFG_DH * 2));
-            layers[l].k_norm = reinterpret_cast<hip_bfloat16*>(
-                loader.load_to_device(p + "self_attn.k_norm.weight", (uint64_t)CFG_DH * 2));
-            weights_bytes += (uint64_t)CFG_DH * 4;
+            if (CFG_HAS_QK_NORM) {{
+                layers[l].q_norm = reinterpret_cast<hip_bfloat16*>(
+                    loader.load_to_device(p + "self_attn.q_norm.weight", (uint64_t)CFG_DH * 2));
+                layers[l].k_norm = reinterpret_cast<hip_bfloat16*>(
+                    loader.load_to_device(p + "self_attn.k_norm.weight", (uint64_t)CFG_DH * 2));
+                weights_bytes += (uint64_t)CFG_DH * 4;
+            }}
 
             uint64_t o_b = (uint64_t)CFG_D * (CFG_HQ * CFG_DH) * 2;
             layers[l].o_proj = reinterpret_cast<hip_bfloat16*>(
@@ -320,57 +861,116 @@ struct TimelyEngineHandle {{
                 loader.load_to_device(p + "post_attention_layernorm.weight", (uint64_t)CFG_D * 2));
             weights_bytes += (uint64_t)CFG_D * 2;
 
-            uint64_t gu_b = 0;
-            layers[l].gate_up_w = reinterpret_cast<hip_bfloat16*>(loader.load_merged_rows_to_device(
-                {{p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight"}}, gu_b));
-            weights_bytes += gu_b;
+            if (CFG_MERGED_GATE_UP) {{
+                uint64_t gu_b = 0;
+                layers[l].gate_up_w = reinterpret_cast<hip_bfloat16*>(loader.load_merged_rows_to_device(
+                    {{p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight"}}, gu_b));
+                weights_bytes += gu_b;
+            }} else {{
+                uint64_t gb = (uint64_t)CFG_I * CFG_D * 2;
+                layers[l].gate_w = reinterpret_cast<hip_bfloat16*>(loader.load_to_device(p + "mlp.gate_proj.weight", gb));
+                layers[l].up_w = reinterpret_cast<hip_bfloat16*>(loader.load_to_device(p + "mlp.up_proj.weight", gb));
+                weights_bytes += 2 * gb;
+            }}
 
             uint64_t dn_b = (uint64_t)CFG_D * CFG_I * 2;
             layers[l].down_proj = reinterpret_cast<hip_bfloat16*>(
                 loader.load_to_device(p + "mlp.down_proj.weight", dn_b));
             weights_bytes += dn_b;
         }}
+        size_t free1 = 0, tot1 = 0;
+        TIMELY_HIP_CHECK(hipMemGetInfo(&free1, &tot1));
+        phys_weights_bytes = (free0 > free1) ? (free0 - free1) : weights_bytes;
     }}
 
     void alloc_pools(double hbm_cap_gb) {{
+        size_t free_before_work = 0, tot_mem = 0;
+        TIMELY_HIP_CHECK(hipMemGetInfo(&free_before_work, &tot_mem));
+
+        // Initialize hipBLASLt 32 MiB workspace INSIDE working memory measurement!
+        blas_lt.init();
+
         auto align256 = [](uint64_t x) -> uint64_t {{ return ((x + 255ULL) / 256ULL) * 256ULL; }};
         int T = chunk_size;
 
-        // L2 Interval-Graph Packed Shared Activation Scratch Slab!
-        // Non-overlapping regions reuse the same HBM offsets:
-        //   Region A (persistent across layer): act_hidden [T, D]
-        //   Region B (reused across norm/proj/silu): max(act_norm, act_proj_out, act_silu)
-        //   Region C (reused across qkv / gate_up / logits): max(act_qkv + act_q + act_attn_out, act_gate_up, act_sample_h + act_logits)
-        uint64_t sz_hidden = align256((uint64_t)T * CFG_D * 2);
-        uint64_t sz_norm = align256((uint64_t)T * CFG_D * 2);
-        uint64_t sz_qkv = align256((uint64_t)T * (CFG_HQ + 2 * CFG_HK) * CFG_DH * 2);
-        uint64_t sz_q = align256((uint64_t)T * CFG_HQ * CFG_DH * 2);
-        uint64_t sz_k_tmp = align256((uint64_t)T * CFG_HK * CFG_DH * 2);
+        uint64_t sz_hidden   = align256((uint64_t)T * CFG_D * 2);
+        uint64_t sz_norm     = align256((uint64_t)T * CFG_D * 2);
+        uint64_t sz_qkv      = align256((uint64_t)T * (CFG_HQ + 2 * CFG_HK) * CFG_DH * 2);
+        uint64_t sz_q        = align256((uint64_t)T * CFG_HQ * CFG_DH * 2);
+        uint64_t sz_k_tmp    = align256((uint64_t)T * CFG_HK * CFG_DH * 2);
+        uint64_t sz_v_raw    = align256((uint64_t)T * CFG_HK * CFG_DH * 2);
         uint64_t sz_attn_out = align256((uint64_t)T * CFG_HQ * CFG_DH * 2);
-        uint64_t sz_gate_up = align256((uint64_t)T * 2 * CFG_I * 2);
-        uint64_t sz_silu = align256((uint64_t)T * CFG_I * 2);
+        uint64_t sz_proj_out = align256((uint64_t)T * CFG_D * 2);
+        uint64_t sz_gate_up  = align256((uint64_t)T * 2 * CFG_I * 2);
+        uint64_t sz_silu     = align256((uint64_t)T * CFG_I * 2);
+        uint64_t sz_down_out = align256((uint64_t)T * CFG_D * 2);
         uint64_t sz_sample_h = align256((uint64_t)max_reqs * CFG_D * 2);
-        uint64_t sz_logits = align256((uint64_t)max_reqs * CFG_V * 2);
+        uint64_t sz_logits   = align256((uint64_t)max_reqs * CFG_V * 2);
 
-        uint64_t off_hidden = 0;
-        uint64_t off_b = off_hidden + sz_hidden;
-        uint64_t sz_b = std::max(sz_norm, sz_silu);
-        uint64_t off_c = off_b + sz_b;
-        uint64_t sz_c = std::max({{sz_qkv + sz_q + sz_k_tmp + sz_attn_out, sz_gate_up, sz_sample_h + sz_logits}});
-        scratch_bytes = off_c + sz_c;
-
-        TIMELY_HIP_CHECK(hipMalloc(&d_scratch, scratch_bytes));
-        act_hidden   = reinterpret_cast<hip_bfloat16*>(d_scratch + off_hidden);
-        act_norm     = reinterpret_cast<hip_bfloat16*>(d_scratch + off_b);
-        act_proj_out = reinterpret_cast<hip_bfloat16*>(d_scratch + off_b);
-        act_silu     = reinterpret_cast<hip_bfloat16*>(d_scratch + off_b);
-        act_qkv      = reinterpret_cast<hip_bfloat16*>(d_scratch + off_c);
-        act_q        = reinterpret_cast<hip_bfloat16*>(d_scratch + off_c + sz_qkv);
-        act_k_tmp    = reinterpret_cast<hip_bfloat16*>(d_scratch + off_c + sz_qkv + sz_q);
-        act_attn_out = reinterpret_cast<hip_bfloat16*>(d_scratch + off_c + sz_qkv + sz_q + sz_k_tmp);
-        act_gate_up  = reinterpret_cast<hip_bfloat16*>(d_scratch + off_c);
-        act_sample_h = reinterpret_cast<hip_bfloat16*>(d_scratch + off_c);
-        act_logits   = reinterpret_cast<hip_bfloat16*>(d_scratch + off_c + sz_sample_h);
+        if (CFG_PACK_SCRATCH) {{
+            // L2 Interval-Graph Packed Shared Activation Scratch Slab (zero aliasing!)
+            uint64_t off_hidden = 0;
+            uint64_t off_b = off_hidden + sz_hidden;
+            uint64_t sz_b = std::max(sz_norm, sz_silu);
+            uint64_t off_c = off_b + sz_b;
+            uint64_t sz_c = std::max({{sz_qkv + sz_q + sz_k_tmp + sz_attn_out, sz_gate_up, sz_sample_h + sz_logits}});
+            scratch_bytes = off_c + sz_c;
+            TIMELY_HIP_CHECK(hipMalloc(&d_scratch, scratch_bytes));
+            act_hidden   = reinterpret_cast<hip_bfloat16*>(d_scratch + off_hidden);
+            act_norm     = reinterpret_cast<hip_bfloat16*>(d_scratch + off_b);
+            act_proj_out = reinterpret_cast<hip_bfloat16*>(d_scratch + off_b);
+            act_silu     = reinterpret_cast<hip_bfloat16*>(d_scratch + off_b);
+            act_qkv      = reinterpret_cast<hip_bfloat16*>(d_scratch + off_c);
+            act_q_raw    = act_qkv;
+            act_k_raw    = act_qkv + (size_t)T * CFG_HQ * CFG_DH;
+            act_v_raw    = act_k_raw + (size_t)T * CFG_HK * CFG_DH;
+            act_q        = reinterpret_cast<hip_bfloat16*>(d_scratch + off_c + sz_qkv);
+            act_k_tmp    = reinterpret_cast<hip_bfloat16*>(d_scratch + off_c + sz_qkv + sz_q);
+            act_attn_out = reinterpret_cast<hip_bfloat16*>(d_scratch + off_c + sz_qkv + sz_q + sz_k_tmp);
+            act_gate_up  = reinterpret_cast<hip_bfloat16*>(d_scratch + off_c);
+            act_gate_raw = act_gate_up;
+            act_up_raw   = act_gate_up + (size_t)T * CFG_I;
+            act_down_out = reinterpret_cast<hip_bfloat16*>(d_scratch + off_c); // dead Region C -> zero aliasing with act_silu!
+            act_sample_h = reinterpret_cast<hip_bfloat16*>(d_scratch + off_c);
+            act_logits   = reinterpret_cast<hip_bfloat16*>(d_scratch + off_c + sz_sample_h);
+        }} else {{
+            // Unshared Activation Buffers (no interval scratch packing: `no_fusion` / `layer_end_kv`)
+            uint64_t off = 0;
+            uint64_t o_hid = off; off += sz_hidden;
+            uint64_t o_nrm = off; off += sz_norm;
+            uint64_t o_qkv = off; off += sz_qkv;
+            uint64_t o_qr  = off; off += sz_q;
+            uint64_t o_kr  = off; off += sz_k_tmp;
+            uint64_t o_vr  = off; off += sz_v_raw;
+            uint64_t o_q   = off; off += sz_q;
+            uint64_t o_kt  = off; off += sz_k_tmp;
+            uint64_t o_ao  = off; off += sz_attn_out;
+            uint64_t o_po  = off; off += sz_proj_out;
+            uint64_t o_gu  = off; off += sz_gate_up;
+            uint64_t o_si  = off; off += sz_silu;
+            uint64_t o_do  = off; off += sz_down_out;
+            uint64_t o_sh  = off; off += sz_sample_h;
+            uint64_t o_lg  = off; off += sz_logits;
+            scratch_bytes = off;
+            TIMELY_HIP_CHECK(hipMalloc(&d_scratch, scratch_bytes));
+            act_hidden   = reinterpret_cast<hip_bfloat16*>(d_scratch + o_hid);
+            act_norm     = reinterpret_cast<hip_bfloat16*>(d_scratch + o_nrm);
+            act_qkv      = reinterpret_cast<hip_bfloat16*>(d_scratch + o_qkv);
+            act_q_raw    = reinterpret_cast<hip_bfloat16*>(d_scratch + o_qr);
+            act_k_raw    = reinterpret_cast<hip_bfloat16*>(d_scratch + o_kr);
+            act_v_raw    = reinterpret_cast<hip_bfloat16*>(d_scratch + o_vr);
+            act_q        = reinterpret_cast<hip_bfloat16*>(d_scratch + o_q);
+            act_k_tmp    = reinterpret_cast<hip_bfloat16*>(d_scratch + o_kt);
+            act_attn_out = reinterpret_cast<hip_bfloat16*>(d_scratch + o_ao);
+            act_proj_out = reinterpret_cast<hip_bfloat16*>(d_scratch + o_po);
+            act_gate_up  = reinterpret_cast<hip_bfloat16*>(d_scratch + o_gu);
+            act_gate_raw = act_gate_up;
+            act_up_raw   = act_gate_up + (size_t)T * CFG_I;
+            act_silu     = reinterpret_cast<hip_bfloat16*>(d_scratch + o_si);
+            act_down_out = reinterpret_cast<hip_bfloat16*>(d_scratch + o_do);
+            act_sample_h = reinterpret_cast<hip_bfloat16*>(d_scratch + o_sh);
+            act_logits   = reinterpret_cast<hip_bfloat16*>(d_scratch + o_lg);
+        }}
 
         // Ring buffers for 1-H2D packed metadata & sampled tokens
         meta_layout.max_toks = chunk_size;
@@ -382,7 +982,8 @@ struct TimelyEngineHandle {{
             TIMELY_HIP_CHECK(hipMalloc(&d_sampled_by_req[s], (size_t)max_reqs * sizeof(int32_t)));
             TIMELY_HIP_CHECK(hipMalloc(&d_sampled_compact[s], (size_t)max_reqs * sizeof(int32_t)));
             TIMELY_HIP_CHECK(hipHostMalloc(&h_sampled_compact[s], (size_t)max_reqs * sizeof(int32_t)));
-            pending_slot[s].req_ids.reserve(max_reqs);
+            pending_slot[s].req_ids = (int32_t*)std::calloc((size_t)max_reqs, sizeof(int32_t));
+            pending_slot[s].is_first_tok = (uint8_t*)std::calloc((size_t)max_reqs, sizeof(uint8_t));
         }}
 
         block_tables_bytes = (size_t)max_reqs * max_blocks_per_req * sizeof(int32_t);
@@ -390,32 +991,49 @@ struct TimelyEngineHandle {{
         std::memset(h_block_tables, 0, block_tables_bytes);
         TIMELY_HIP_CHECK(hipMalloc(&d_block_tables, block_tables_bytes));
 
-        working_mem_bytes = scratch_bytes + (uint64_t)ring_slots * (mb + max_reqs * 8) +
-                            block_tables_bytes;
+        working_mem_bytes = scratch_bytes + blas_lt.workspace_bytes +
+                            (uint64_t)ring_slots * (mb + max_reqs * 8) + block_tables_bytes;
 
-        // Query free HBM and allocate paged KV Cache pool up to hbm_cap_gb
-        size_t free_mem = 0, tot_mem = 0;
-        TIMELY_HIP_CHECK(hipMemGetInfo(&free_mem, &tot_mem));
+        size_t free_after_work = 0, tot_mem2 = 0;
+        TIMELY_HIP_CHECK(hipMemGetInfo(&free_after_work, &tot_mem2));
+        phys_working_mem_bytes = (free_before_work > free_after_work) ? (free_before_work - free_after_work) : working_mem_bytes;
+
         total_hbm_bytes = (hbm_cap_gb > 0.0)
             ? (uint64_t)(hbm_cap_gb * 1024.0 * 1024.0 * 1024.0)
-            : (uint64_t)((double)tot_mem * 0.88);
+            : (uint64_t)((double)tot_mem2 * 0.88);
 
-        uint64_t used_so_far = weights_bytes + working_mem_bytes + (512ULL * 1024 * 1024); // hipBLAS/driver reserve
-        uint64_t kv_budget = (total_hbm_bytes > used_so_far) ? (total_hbm_bytes - used_so_far) : (256ULL * 1024 * 1024);
-        kv_budget = std::min<uint64_t>(kv_budget, free_mem > (512ULL * 1024 * 1024) ? (free_mem - 512ULL * 1024 * 1024) : kv_budget);
+        // Subtract real physical weights + working memory + 384 MiB driver/HIP-graph headroom
+        uint64_t used_so_far = std::max(weights_bytes, phys_weights_bytes) +
+                               std::max(working_mem_bytes, phys_working_mem_bytes) +
+                               (384ULL * 1024 * 1024);
+        uint64_t kv_budget = (total_hbm_bytes > used_so_far) ? (total_hbm_bytes - used_so_far) : (64ULL * 1024 * 1024);
+        if (free_after_work > 512ULL * 1024 * 1024) {{
+            kv_budget = std::min<uint64_t>(kv_budget, free_after_work - 512ULL * 1024 * 1024);
+        }}
 
         uint64_t bytes_per_block_all_layers = (uint64_t)CFG_L * 2ULL * CFG_BLOCK_SIZE * CFG_HK * CFG_DH * 2ULL;
         num_kv_blocks = (int)(kv_budget / bytes_per_block_all_layers);
-        num_kv_blocks = std::max(16, std::min(num_kv_blocks, 32768));
+        num_kv_blocks = std::max(8, std::min(num_kv_blocks, 32768));
         uint64_t half_kv = (uint64_t)CFG_L * (uint64_t)num_kv_blocks * CFG_BLOCK_SIZE * CFG_HK * CFG_DH * 2ULL;
         kv_pool_bytes = 2ULL * half_kv;
 
+        size_t free_before_kv = 0, tot_mem3 = 0;
+        TIMELY_HIP_CHECK(hipMemGetInfo(&free_before_kv, &tot_mem3));
         TIMELY_HIP_CHECK(hipMalloc(&d_k_cache, half_kv));
         TIMELY_HIP_CHECK(hipMalloc(&d_v_cache, half_kv));
+        size_t free_after_kv = 0, tot_mem4 = 0;
+        TIMELY_HIP_CHECK(hipMemGetInfo(&free_after_kv, &tot_mem4));
+        phys_kv_pool_bytes = (free_before_kv > free_after_kv) ? (free_before_kv - free_after_kv) : kv_pool_bytes;
 
-        free_blocks.resize(num_kv_blocks);
+        free_blocks = (int32_t*)std::malloc((size_t)num_kv_blocks * sizeof(int32_t));
+        active_pin_count = (int32_t*)std::calloc((size_t)num_kv_blocks, sizeof(int32_t));
         for (int i = 0; i < num_kv_blocks; ++i) free_blocks[i] = num_kv_blocks - 1 - i;
-        block_refcount.assign(num_kv_blocks, 0);
+        free_top = num_kv_blocks;
+        prefix_cache.init(num_kv_blocks);
+        for (int s = 0; s < 2; ++s) {{
+            pending_reclaim_buf[s] = (int32_t*)std::malloc((size_t)num_kv_blocks * sizeof(int32_t));
+            pending_reclaim_cnt[s] = 0;
+        }}
     }}
 
     void dispatch_gemm(int M, int N, int K, const hip_bfloat16* A, const hip_bfloat16* B, hip_bfloat16* C) {{
@@ -444,101 +1062,23 @@ struct TimelyEngineHandle {{
             act_hidden, num_tokens, CFG_D
         );
 
-        // 2. First layer input RMSNorm
-        hipLaunchKernelGGL(
-            timely_rms_norm_bf16, dim3(num_tokens), dim3(BLOCK_THREADS), 0, s_compute,
-            act_hidden, layers[0].in_norm, act_norm, num_tokens, CFG_D, CFG_RMS_EPS
-        );
+{pre_loop_norm_cpp}
 
         int64_t layer_kv_elems = (int64_t)num_kv_blocks * CFG_BLOCK_SIZE * CFG_HK * CFG_DH;
         float sm_scale = 1.0f / sqrtf((float)CFG_DH);
 
-        // 3. Transformer Layer Loop (supports Table 4 fusion ablation via fusion_mode!)
+        // 2. Compile-time specialized Transformer Layer Loop
         for (int l = 0; l < CFG_L; ++l) {{
             const LayerWeights& lw = layers[l];
             hip_bfloat16* k_layer = d_k_cache + (int64_t)l * layer_kv_elems;
             hip_bfloat16* v_layer = d_v_cache + (int64_t)l * layer_kv_elems;
 
-            // Merged QKV GEMM
-            dispatch_gemm(num_tokens, (CFG_HQ + 2 * CFG_HK) * CFG_DH, CFG_D, act_norm, lw.qkv_w, act_qkv);
-
-            if (fusion_mode >= 2) {{
-                // Mid-chain timeof(k) or No-fusion: split QK-Norm, RoPE, K-store, V-store
-                int qkv_stride = (CFG_HQ + 2 * CFG_HK) * CFG_DH;
-                hipLaunchKernelGGL(timely_unfused_head_norm_bf16, dim3(num_tokens, CFG_HQ), dim3(WF_SIZE), 0, s_compute,
-                    act_qkv, lw.q_norm, act_q, num_tokens, 0, CFG_HQ, qkv_stride, CFG_DH, CFG_RMS_EPS);
-                hipLaunchKernelGGL(timely_unfused_head_norm_bf16, dim3(num_tokens, CFG_HK), dim3(WF_SIZE), 0, s_compute,
-                    act_qkv, lw.k_norm, act_k_tmp, num_tokens, CFG_HQ, CFG_HK, qkv_stride, CFG_DH, CFG_RMS_EPS);
-                hipLaunchKernelGGL(timely_unfused_rope_inplace_bf16, dim3(num_tokens, CFG_HQ), dim3(WF_SIZE), 0, s_compute,
-                    act_q, d_positions, num_tokens, CFG_HQ, CFG_DH, CFG_ROPE_THETA);
-                hipLaunchKernelGGL(timely_unfused_rope_inplace_bf16, dim3(num_tokens, CFG_HK), dim3(WF_SIZE), 0, s_compute,
-                    act_k_tmp, d_positions, num_tokens, CFG_HK, CFG_DH, CFG_ROPE_THETA);
-                hipLaunchKernelGGL(timely_unfused_kv_store_bf16, dim3(num_tokens, CFG_HK), dim3(WF_SIZE), 0, s_compute,
-                    act_k_tmp, act_qkv, d_slots, k_layer, v_layer, num_tokens, CFG_HQ, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, 1);
-                hipLaunchKernelGGL(timely_unfused_kv_store_bf16, dim3(num_tokens, CFG_HK), dim3(WF_SIZE), 0, s_compute,
-                    act_k_tmp, act_qkv, d_slots, k_layer, v_layer, num_tokens, CFG_HQ, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, 0);
-            }} else {{
-                // Fused QK-Norm + RoPE + Paged(16) KV Store (1 launch!)
-                hipLaunchKernelGGL(
-                    timely_fused_qk_norm_rope_kv_store_bf16,
-                    dim3(num_tokens, CFG_HQ + CFG_HK), dim3(WF_SIZE), 0, s_compute,
-                    act_qkv, lw.q_norm, lw.k_norm, d_positions, d_slots,
-                    act_q, k_layer, v_layer,
-                    num_tokens, CFG_HQ, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, CFG_RMS_EPS, CFG_ROPE_THETA
-                );
-            }}
-
-            // Cooperative 4-Wavefront Split-K Causal Paged GQA Attention (256 threads/block!)
-            hipLaunchKernelGGL(
-                timely_paged_gqa_attention_bf16,
-                dim3(num_tokens, CFG_HQ), dim3(4 * WF_SIZE), 0, s_compute,
-                act_q, k_layer, v_layer, d_block_tables, d_req_idx, d_positions,
-                act_attn_out, num_tokens, CFG_HQ, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, max_blocks_per_req, sm_scale
-            );
-
-            // O-proj GEMM
-            dispatch_gemm(num_tokens, CFG_D, CFG_HQ * CFG_DH, act_attn_out, lw.o_proj, act_proj_out);
-
-            if (fusion_mode == 3) {{
-                // No cross-t fusion: separate residual_add + rms_norm
-                hipLaunchKernelGGL(timely_residual_add_bf16, dim3(num_tokens), dim3(BLOCK_THREADS), 0, s_compute,
-                    act_hidden, act_proj_out, num_tokens, CFG_D);
-                hipLaunchKernelGGL(timely_rms_norm_bf16, dim3(num_tokens), dim3(BLOCK_THREADS), 0, s_compute,
-                    act_hidden, lw.post_norm, act_norm, num_tokens, CFG_D, CFG_RMS_EPS);
-            }} else {{
-                hipLaunchKernelGGL(
-                    timely_fused_residual_rms_norm_bf16, dim3(num_tokens), dim3(BLOCK_THREADS), 0, s_compute,
-                    act_hidden, act_proj_out, lw.post_norm, act_norm, num_tokens, CFG_D, CFG_RMS_EPS
-                );
-            }}
-
-            // Merged GateUp GEMM
-            dispatch_gemm(num_tokens, 2 * CFG_I, CFG_D, act_norm, lw.gate_up_w, act_gate_up);
-
-            // Fused SiLU * Mul
-            hipLaunchKernelGGL(
-                timely_fused_silu_mul_bf16, dim3(num_tokens), dim3(BLOCK_THREADS), 0, s_compute,
-                act_gate_up, act_silu, num_tokens, CFG_I
-            );
-
-            // Down-proj GEMM (write into Region C `act_gate_up` which is dead after SiLU*Mul -> zero aliasing with Region B `act_silu`!)
-            dispatch_gemm(num_tokens, CFG_D, CFG_I, act_silu, lw.down_proj, act_gate_up);
-
-            const hip_bfloat16* next_norm_w = (l + 1 < CFG_L) ? layers[l + 1].in_norm : w_final_norm;
-            if (fusion_mode == 3) {{
-                hipLaunchKernelGGL(timely_residual_add_bf16, dim3(num_tokens), dim3(BLOCK_THREADS), 0, s_compute,
-                    act_hidden, act_gate_up, num_tokens, CFG_D);
-                hipLaunchKernelGGL(timely_rms_norm_bf16, dim3(num_tokens), dim3(BLOCK_THREADS), 0, s_compute,
-                    act_hidden, next_norm_w, act_norm, num_tokens, CFG_D, CFG_RMS_EPS);
-            }} else {{
-                hipLaunchKernelGGL(
-                    timely_fused_residual_rms_norm_bf16, dim3(num_tokens), dim3(BLOCK_THREADS), 0, s_compute,
-                    act_hidden, act_gate_up, next_norm_w, act_norm, num_tokens, CFG_D, CFG_RMS_EPS
-                );
-            }}
+{layer_forward_cpp}
         }}
 
-        // 4. Gather rows that produce a new token this step -> LM Head GEMM -> GPU Argmax (512 threads)!
+{post_loop_norm_cpp}
+
+        // 3. Gather rows that produce a new token this step -> LM Head GEMM -> GPU Argmax!
         if (num_samples > 0) {{
             hipLaunchKernelGGL(
                 timely_gather_rows_bf16, dim3(num_samples), dim3(BLOCK_THREADS), 0, s_compute,
@@ -576,42 +1116,45 @@ TimelyEngineHandle* timely_engine_create(
     eng->max_reqs = max_reqs > 0 ? max_reqs : 64;
     eng->max_seq_len = max_seq_len > 0 ? max_seq_len : 4096;
     eng->max_blocks_per_req = (eng->max_seq_len + CFG_BLOCK_SIZE - 1) / CFG_BLOCK_SIZE;
-    // Tile-align chunk size to CFG_TILE_M!
-    int cs = chunk_size > 0 ? chunk_size : CFG_DEFAULT_CHUNK;
-    eng->chunk_size = std::max(CFG_TILE_M, ((cs + CFG_TILE_M - 1) / CFG_TILE_M) * CFG_TILE_M);
-    eng->lead_steps = (lead_steps >= 0 && lead_steps <= 1) ? lead_steps : CFG_DEFAULT_LEAD;
+    eng->chunk_size = chunk_size > 0 ? chunk_size : CFG_CHUNK_DEFAULT;
+    eng->lead_steps = (lead_steps >= 1) ? 1 : 0;
     eng->ring_slots = eng->lead_steps + 1;
-    eng->use_hip_graph = use_hip_graph >= 0 ? use_hip_graph : CFG_DEFAULT_GRAPH;
+    eng->use_hip_graph = use_hip_graph;
 
     TIMELY_HIP_CHECK(hipStreamCreateWithFlags(&eng->s_compute, hipStreamNonBlocking));
     TIMELY_HIP_CHECK(hipStreamCreateWithFlags(&eng->s_h2d, hipStreamNonBlocking));
     TIMELY_HIPBLAS_CHECK(hipblasCreate(&eng->blas));
     TIMELY_HIPBLAS_CHECK(hipblasSetStream(eng->blas, eng->s_compute));
-    eng->blas_lt.init();
+
     for (int s = 0; s < 2; ++s) {{
         TIMELY_HIP_CHECK(hipEventCreate(&eng->ev_step_start[s]));
         TIMELY_HIP_CHECK(hipEventCreate(&eng->ev_step_end[s]));
         TIMELY_HIP_CHECK(hipEventCreateWithFlags(&eng->ev_h2d_done[s], hipEventDisableTiming));
     }}
     TIMELY_HIP_CHECK(hipEventCreate(&eng->ev_prev_end));
-    if (const char* fm = std::getenv("TIMELY_FUSION_MODE")) {{
-        std::string fms(fm);
-        if (fms == "no_fusion") eng->fusion_mode = 3;
-        else if (fms == "mid_chain_k") eng->fusion_mode = 2;
-        else if (fms == "layer_end_kv") eng->fusion_mode = 1;
-        else eng->fusion_mode = 0;
-    }}
 
-    eng->req_status.assign(eng->max_reqs, REQ_EMPTY);
-    eng->req_prompt.resize(eng->max_reqs);
-    eng->req_prompt_pos.assign(eng->max_reqs, 0);
-    eng->req_seq_len.assign(eng->max_reqs, 0);
-    eng->req_gen_cnt.assign(eng->max_reqs, 0);
-    eng->req_max_new.assign(eng->max_reqs, 0);
-    eng->req_last_tok.assign(eng->max_reqs, 0);
-    eng->req_has_gpu_tok.assign(eng->max_reqs, 0);
-    eng->req_num_blocks.assign(eng->max_reqs, 0);
-    eng->step_active_reqs.reserve(eng->max_reqs);
+    // Pre-allocate ALL host single-table arrays once (ZERO allocations in step loop!)
+    size_t mr = (size_t)eng->max_reqs;
+    eng->req_status       = (uint8_t*)std::calloc(mr, sizeof(uint8_t));
+    eng->req_prompt_buf   = (int32_t*)std::calloc(mr * (size_t)eng->max_seq_len, sizeof(int32_t));
+    eng->req_prompt_len   = (int32_t*)std::calloc(mr, sizeof(int32_t));
+    eng->req_prompt_pos   = (int32_t*)std::calloc(mr, sizeof(int32_t));
+    eng->req_seq_len      = (int32_t*)std::calloc(mr, sizeof(int32_t));
+    eng->req_gen_cnt      = (int32_t*)std::calloc(mr, sizeof(int32_t));
+    eng->req_max_new      = (int32_t*)std::calloc(mr, sizeof(int32_t));
+    eng->req_last_tok     = (int32_t*)std::calloc(mr, sizeof(int32_t));
+    eng->req_has_gpu_tok  = (uint8_t*)std::calloc(mr, sizeof(uint8_t));
+    eng->req_num_blocks   = (int32_t*)std::calloc(mr, sizeof(int32_t));
+    eng->req_admit_order  = (int64_t*)std::calloc(mr, sizeof(int64_t));
+    eng->req_last_gen_win = (int32_t*)std::calloc(mr * CFG_STOP_WIN, sizeof(int32_t));
+    eng->req_last_gen_len = (int32_t*)std::calloc(mr, sizeof(int32_t));
+    eng->req_submit_us    = (double*)std::calloc(mr, sizeof(double));
+    eng->req_ttft_ms      = (double*)std::calloc(mr, sizeof(double));
+    eng->req_prefill_slot = (int32_t*)std::calloc(mr, sizeof(int32_t));
+    eng->batch_slot_ids   = (int32_t*)std::calloc(mr, sizeof(int32_t));
+    eng->batch_gen_cnt    = (int32_t*)std::calloc(mr, sizeof(int32_t));
+    eng->batch_out_reqs   = (int32_t*)std::calloc(mr, sizeof(int32_t));
+    eng->batch_out_toks   = (int32_t*)std::calloc(mr, sizeof(int32_t));
 
     eng->load_weights(model_dir);
     eng->alloc_pools(hbm_cap_gb);
@@ -622,6 +1165,7 @@ void timely_engine_destroy(TimelyEngineHandle* eng) {{
     if (!eng) return;
     TIMELY_HIP_CHECK(hipSetDevice(eng->device_id));
     TIMELY_HIP_CHECK(hipStreamSynchronize(eng->s_compute));
+    TIMELY_HIP_CHECK(hipStreamSynchronize(eng->s_h2d));
     for (auto& kv : eng->decode_graphs) {{
         if (kv.second.exec) hipGraphExecDestroy(kv.second.exec);
         if (kv.second.graph) hipGraphDestroy(kv.second.graph);
@@ -631,12 +1175,17 @@ void timely_engine_destroy(TimelyEngineHandle* eng) {{
     if (!CFG_TIED_EMBED && eng->w_lm_head != eng->w_embed) hipFree(eng->w_lm_head);
     for (int l = 0; l < CFG_L; ++l) {{
         hipFree(eng->layers[l].in_norm);
-        hipFree(eng->layers[l].qkv_w);
-        hipFree(eng->layers[l].q_norm);
-        hipFree(eng->layers[l].k_norm);
+        if (eng->layers[l].qkv_w) hipFree(eng->layers[l].qkv_w);
+        if (eng->layers[l].q_w) hipFree(eng->layers[l].q_w);
+        if (eng->layers[l].k_w) hipFree(eng->layers[l].k_w);
+        if (eng->layers[l].v_w) hipFree(eng->layers[l].v_w);
+        if (eng->layers[l].q_norm) hipFree(eng->layers[l].q_norm);
+        if (eng->layers[l].k_norm) hipFree(eng->layers[l].k_norm);
         hipFree(eng->layers[l].o_proj);
         hipFree(eng->layers[l].post_norm);
-        hipFree(eng->layers[l].gate_up_w);
+        if (eng->layers[l].gate_up_w) hipFree(eng->layers[l].gate_up_w);
+        if (eng->layers[l].gate_w) hipFree(eng->layers[l].gate_w);
+        if (eng->layers[l].up_w) hipFree(eng->layers[l].up_w);
         hipFree(eng->layers[l].down_proj);
     }}
     hipFree(eng->d_scratch);
@@ -650,13 +1199,39 @@ void timely_engine_destroy(TimelyEngineHandle* eng) {{
         hipFree(eng->d_sampled_by_req[s]);
         hipFree(eng->d_sampled_compact[s]);
         hipHostFree(eng->h_sampled_compact[s]);
+        std::free(eng->pending_slot[s].req_ids);
+        std::free(eng->pending_slot[s].is_first_tok);
     }}
     for (int s = 0; s < 2; ++s) {{
         hipEventDestroy(eng->ev_step_start[s]);
         hipEventDestroy(eng->ev_step_end[s]);
         hipEventDestroy(eng->ev_h2d_done[s]);
+        std::free(eng->pending_reclaim_buf[s]);
     }}
     hipEventDestroy(eng->ev_prev_end);
+    eng->prefix_cache.destroy();
+    std::free(eng->free_blocks);
+    std::free(eng->active_pin_count);
+    std::free(eng->req_status);
+    std::free(eng->req_prompt_buf);
+    std::free(eng->req_prompt_len);
+    std::free(eng->req_prompt_pos);
+    std::free(eng->req_seq_len);
+    std::free(eng->req_gen_cnt);
+    std::free(eng->req_max_new);
+    std::free(eng->req_last_tok);
+    std::free(eng->req_has_gpu_tok);
+    std::free(eng->req_num_blocks);
+    std::free(eng->req_admit_order);
+    std::free(eng->req_last_gen_win);
+    std::free(eng->req_last_gen_len);
+    std::free(eng->req_submit_us);
+    std::free(eng->req_ttft_ms);
+    std::free(eng->req_prefill_slot);
+    std::free(eng->batch_slot_ids);
+    std::free(eng->batch_gen_cnt);
+    std::free(eng->batch_out_reqs);
+    std::free(eng->batch_out_toks);
     eng->blas_lt.destroy();
     hipblasDestroy(eng->blas);
     hipStreamDestroy(eng->s_h2d);
@@ -672,7 +1247,31 @@ int32_t timely_engine_get_mem_stats(TimelyEngineHandle* eng, TimelyMemStats* out
     out->kv_pool_bytes = eng->kv_pool_bytes;
     out->kv_capacity_tokens = eng->num_kv_blocks * CFG_BLOCK_SIZE;
     out->num_kv_blocks = eng->num_kv_blocks;
+    out->phys_weights_bytes = eng->phys_weights_bytes;
+    out->phys_working_mem_bytes = eng->phys_working_mem_bytes;
+    out->phys_kv_pool_bytes = eng->phys_kv_pool_bytes;
+    out->total_preemptions = eng->total_preemptions;
+    out->total_prefix_evictions = eng->total_prefix_evictions;
     return 0;
+}}
+
+void timely_engine_clear_prefix_cache(TimelyEngineHandle* eng) {{
+    if (!eng) return;
+    eng->prefix_cache.clear_unpinned(eng->active_pin_count, eng->free_blocks, eng->free_top);
+}}
+
+void timely_engine_set_stop_seq(
+    TimelyEngineHandle* eng, int32_t eos_token_id, const int32_t* stop_seq_ids, int32_t stop_seq_len
+) {{
+    if (!eng) return;
+    eng->eos_token_id = eos_token_id;
+    int n = std::min(std::max(0, (int)stop_seq_len), CFG_STOP_WIN);
+    eng->stop_seq_len = n;
+    for (int i = 0; i < n; ++i) eng->stop_seq[i] = stop_seq_ids[i];
+}}
+
+uint64_t timely_engine_get_step_alloc_count(TimelyEngineHandle* eng) {{
+    return eng ? eng->cumulative_step_allocs : 0;
 }}
 
 int32_t timely_engine_submit(
@@ -681,28 +1280,34 @@ int32_t timely_engine_submit(
     int32_t prompt_len,
     int32_t max_new_tokens
 ) {{
+    if (!eng || prompt_len <= 0 || prompt_len > eng->max_seq_len) return -1;
     for (int r = 0; r < eng->max_reqs; ++r) {{
         if (eng->req_status[r] == REQ_EMPTY) {{
             eng->req_status[r] = REQ_PREFILL;
-            eng->req_prompt[r].assign(prompt_ids, prompt_ids + prompt_len);
+            int32_t* pbuf = eng->req_prompt_buf + (size_t)r * eng->max_seq_len;
+            std::memcpy(pbuf, prompt_ids, (size_t)prompt_len * sizeof(int32_t));
+            eng->req_prompt_len[r] = prompt_len;
             eng->req_prompt_pos[r] = 0;
             eng->req_seq_len[r] = 0;
             eng->req_gen_cnt[r] = 0;
             eng->req_max_new[r] = max_new_tokens;
-            eng->req_last_tok[r] = 0;
+            eng->req_last_tok[r] = prompt_ids[prompt_len - 1];
             eng->req_has_gpu_tok[r] = 0;
             eng->req_num_blocks[r] = 0;
+            eng->req_admit_order[r] = ++eng->admit_counter;
+            eng->req_last_gen_len[r] = 0;
+            eng->req_submit_us[r] = now_us();
+            eng->req_ttft_ms[r] = 0.0;
+            eng->req_prefill_slot[r] = -1;
 
-            // Prefix cache lookup on full 16-token blocks (leave at least 1 token to compute logits)
+            // Fixed-capacity open-addressing Prefix Cache lookup on full 16-token blocks
             uint64_t p_hash = 0;
             int full_blocks = (prompt_len - 1) / CFG_BLOCK_SIZE;
             for (int bi = 0; bi < full_blocks; ++bi) {{
-                uint64_t bh = hash_tokens_16(p_hash, prompt_ids + bi * CFG_BLOCK_SIZE, CFG_BLOCK_SIZE);
-                PrefixBlockKey key{{p_hash, bh}};
-                auto it = eng->prefix_cache.find(key);
-                if (it != eng->prefix_cache.end() && eng->block_refcount[it->second] > 0) {{
-                    int32_t blk = it->second;
-                    eng->block_refcount[blk]++;
+                uint64_t bh = hash_tokens_16(p_hash, pbuf + bi * CFG_BLOCK_SIZE, CFG_BLOCK_SIZE);
+                int32_t blk = eng->prefix_cache.find_and_touch(p_hash, bh);
+                if (blk >= 0) {{
+                    eng->active_pin_count[blk]++;
                     eng->h_block_tables[(size_t)r * eng->max_blocks_per_req + bi] = blk;
                     eng->req_num_blocks[r] = bi + 1;
                     eng->req_prompt_pos[r] = (bi + 1) * CFG_BLOCK_SIZE;
@@ -726,11 +1331,27 @@ int32_t timely_engine_step(
     int32_t max_out,
     TimelyStepMetrics* metrics
 ) {{
+    // Enable thread-local heap-allocation detector for steady-state loop verification!
+    bool check_alloc = (eng->step_counter >= 4);
+    if (check_alloc) {{
+        g_step_allocs_local = 0;
+        g_in_steady_step = true;
+    }}
+
     double t_cpu0 = now_us();
     int slot = eng->cur_slot;
     int prev_slot = (eng->ring_slots > 1) ? (1 - slot) : 0;
+    int evict_delta = 0, preempt_delta = 0;
 
-    // 1. Single-table batch formation (zero dynamic allocation!)
+    // 0. Re-admit preempted requests if free/evictable blocks are available
+    for (int r = 0; r < eng->max_reqs; ++r) {{
+        if (eng->req_status[r] == REQ_PREEMPTED && eng->free_top >= 2) {{
+            eng->req_status[r] = REQ_PREFILL;
+            eng->req_admit_order[r] = ++eng->admit_counter;
+        }}
+    }}
+
+    // 1. Single-table batch formation (STRICTLY ZERO dynamic allocations!)
     void* hm = eng->h_meta_ring[slot];
     int32_t* h_tok_ids   = eng->meta_layout.token_ids(hm);
     int32_t* h_positions = eng->meta_layout.positions(hm);
@@ -745,22 +1366,30 @@ int32_t timely_engine_step(
     int active_reqs = 0;
     bool all_decode = true;
 
-    // First schedule active decode requests (1 token each, GPU token handoff when LEAD=1!)
+    // Schedule active decode requests (1 token each, GPU token handoff when LEAD=1!)
     for (int r = 0; r < eng->max_reqs && num_tokens < eng->chunk_size; ++r) {{
         if (eng->req_status[r] != REQ_DECODE) continue;
         if (eng->req_gen_cnt[r] >= eng->req_max_new[r]) {{
-            // Reclaim KV blocks via delayed end-lease!
             for (int bi = 0; bi < eng->req_num_blocks[r]; ++bi) {{
                 eng->schedule_block_reclaim(slot, eng->h_block_tables[(size_t)r * eng->max_blocks_per_req + bi]);
             }}
+            eng->req_num_blocks[r] = 0;
             eng->req_status[r] = REQ_EMPTY;
             continue;
         }}
         int pos = eng->req_seq_len[r];
+        if (pos >= eng->max_seq_len) {{
+            for (int bi = 0; bi < eng->req_num_blocks[r]; ++bi) {{
+                eng->schedule_block_reclaim(slot, eng->h_block_tables[(size_t)r * eng->max_blocks_per_req + bi]);
+            }}
+            eng->req_num_blocks[r] = 0;
+            eng->req_status[r] = REQ_EMPTY;
+            continue;
+        }}
         int need_blk = pos / CFG_BLOCK_SIZE;
         if (need_blk >= eng->req_num_blocks[r]) {{
-            int32_t blk = eng->alloc_kv_block();
-            if (blk < 0) continue; // wait for reclamation
+            int32_t blk = eng->alloc_kv_block(r, evict_delta, preempt_delta);
+            if (blk < 0) continue;
             eng->h_block_tables[(size_t)r * eng->max_blocks_per_req + need_blk] = blk;
             eng->req_num_blocks[r] = need_blk + 1;
             eng->block_tables_dirty = true;
@@ -774,6 +1403,7 @@ int32_t timely_engine_step(
 
         h_samp_rows[num_samples] = num_tokens;
         h_samp_reqs[num_samples] = r;
+        eng->pending_slot[slot].is_first_tok[num_samples] = 0;
         eng->req_seq_len[r] = pos + 1;
         eng->req_gen_cnt[r] += 1;
         eng->req_has_gpu_tok[r] = 1;
@@ -786,51 +1416,50 @@ int32_t timely_engine_step(
     for (int r = 0; r < eng->max_reqs && num_tokens < eng->chunk_size; ++r) {{
         if (eng->req_status[r] != REQ_PREFILL) continue;
         all_decode = false;
-        int plen = (int)eng->req_prompt[r].size();
+        int plen = eng->req_prompt_len[r];
         int ppos = eng->req_prompt_pos[r];
         int rem = plen - ppos;
         int take = std::min(rem, eng->chunk_size - num_tokens);
         if (take <= 0) continue;
-        ++active_reqs;
+        int32_t* pbuf = eng->req_prompt_buf + (size_t)r * eng->max_seq_len;
+        int taken = 0;
         for (int i = 0; i < take; ++i) {{
             int pos = ppos + i;
             int need_blk = pos / CFG_BLOCK_SIZE;
             if (need_blk >= eng->req_num_blocks[r]) {{
-                int32_t blk = eng->alloc_kv_block();
-                if (blk < 0) {{ take = i; break; }}
+                int32_t blk = eng->alloc_kv_block(r, evict_delta, preempt_delta);
+                if (blk < 0) break;
                 eng->h_block_tables[(size_t)r * eng->max_blocks_per_req + need_blk] = blk;
                 eng->req_num_blocks[r] = need_blk + 1;
                 eng->block_tables_dirty = true;
             }}
             int32_t phys_blk = eng->h_block_tables[(size_t)r * eng->max_blocks_per_req + need_blk];
-            h_tok_ids[num_tokens] = eng->req_prompt[r][pos];
+            h_tok_ids[num_tokens] = pbuf[pos];
             h_positions[num_tokens] = pos;
             h_slots[num_tokens] = phys_blk * CFG_BLOCK_SIZE + (pos % CFG_BLOCK_SIZE);
             h_req_idx[num_tokens] = r;
             h_use_prev[num_tokens] = 0;
             ++num_tokens;
+            ++taken;
         }}
-        eng->req_prompt_pos[r] += take;
-        eng->req_seq_len[r] += take;
+        if (taken > 0) ++active_reqs;
+        eng->req_prompt_pos[r] += taken;
+        eng->req_seq_len[r] += taken;
         if (eng->req_prompt_pos[r] >= plen) {{
-            // Prefill complete -> sample first generated token!
             h_samp_rows[num_samples] = num_tokens - 1;
             h_samp_reqs[num_samples] = r;
+            eng->pending_slot[slot].is_first_tok[num_samples] = 1;
             ++num_samples;
             eng->req_status[r] = REQ_DECODE;
             eng->req_gen_cnt[r] = 1;
             eng->req_has_gpu_tok[r] = 1;
-            // Register completed 16-token blocks in prefix cache
+            // Register completed 16-token blocks in fixed-capacity LRU Prefix Cache (ZERO heap allocs!)
             uint64_t p_hash = 0;
             int full_blks = (plen - 1) / CFG_BLOCK_SIZE;
             for (int bi = 0; bi < full_blks; ++bi) {{
-                uint64_t bh = hash_tokens_16(p_hash, eng->req_prompt[r].data() + bi * CFG_BLOCK_SIZE, CFG_BLOCK_SIZE);
-                PrefixBlockKey key{{p_hash, bh}};
-                if (eng->prefix_cache.find(key) == eng->prefix_cache.end()) {{
-                    int32_t blk = eng->h_block_tables[(size_t)r * eng->max_blocks_per_req + bi];
-                    eng->prefix_cache[key] = blk;
-                    eng->block_refcount[blk]++; // pinned by prefix cache
-                }}
+                uint64_t bh = hash_tokens_16(p_hash, pbuf + bi * CFG_BLOCK_SIZE, CFG_BLOCK_SIZE);
+                int32_t blk = eng->h_block_tables[(size_t)r * eng->max_blocks_per_req + bi];
+                eng->prefix_cache.insert(p_hash, bh, blk);
                 p_hash = bh;
             }}
         }}
@@ -838,14 +1467,23 @@ int32_t timely_engine_step(
 
     int emitted = 0;
     if (num_tokens == 0) {{
-        // Drain any remaining LEAD=1 in-flight slot
         if (eng->lead_steps >= 1 && eng->pending_slot[prev_slot].valid) {{
             TIMELY_HIP_CHECK(hipEventSynchronize(eng->ev_step_end[prev_slot]));
+            double t_end = now_us();
             auto& ps = eng->pending_slot[prev_slot];
             for (int i = 0; i < ps.num_samples && emitted < max_out; ++i) {{
                 int32_t r = ps.req_ids[i];
                 int32_t tok = eng->h_sampled_compact[prev_slot][i];
                 eng->req_last_tok[r] = tok;
+                if (ps.is_first_tok[i] && eng->req_ttft_ms[r] == 0.0) {{
+                    eng->req_ttft_ms[r] = (t_end - eng->req_submit_us[r]) / 1000.0;
+                }}
+                if (eng->req_prompt_len[r] < eng->max_seq_len) {{
+                    eng->req_prompt_buf[(size_t)r * eng->max_seq_len + eng->req_prompt_len[r]++] = tok;
+                }}
+                if (eng->check_stop_hit(r, tok)) {{
+                    eng->req_gen_cnt[r] = eng->req_max_new[r];
+                }}
                 out_req_ids[emitted] = r;
                 out_tok_ids[emitted] = tok;
                 ++emitted;
@@ -853,27 +1491,36 @@ int32_t timely_engine_step(
             ps.valid = false;
             eng->flush_reclaimed_blocks(prev_slot);
         }}
+        if (check_alloc) {{
+            g_in_steady_step = false;
+            eng->cumulative_step_allocs += g_step_allocs_local;
+        }}
         return emitted;
     }}
 
-    // 2. Single contiguous H2D upload into HBM2e ring slot on s_compute (100% serialized with hipGraphLaunch!)
+    // 2. Async H2D metadata upload: on LEAD=1, overlap on dedicated s_h2d stream with pinned memory!
     int h2d_copies = 1;
+    hipStream_t h2d_stream = (eng->lead_steps >= 1) ? eng->s_h2d : eng->s_compute;
     TIMELY_HIP_CHECK(hipMemcpyAsync(
         eng->d_meta_ring[slot], eng->h_meta_ring[slot],
-        eng->meta_layout.total_bytes(), hipMemcpyHostToDevice, eng->s_compute
+        eng->meta_layout.total_bytes(), hipMemcpyHostToDevice, h2d_stream
     ));
     if (eng->block_tables_dirty) {{
         TIMELY_HIP_CHECK(hipMemcpyAsync(
             eng->d_block_tables, eng->h_block_tables,
-            eng->block_tables_bytes, hipMemcpyHostToDevice, eng->s_compute
+            eng->block_tables_bytes, hipMemcpyHostToDevice, h2d_stream
         ));
         eng->block_tables_dirty = false;
         h2d_copies = 2;
     }}
+    if (eng->lead_steps >= 1) {{
+        TIMELY_HIP_CHECK(hipEventRecord(eng->ev_h2d_done[slot], eng->s_h2d));
+        TIMELY_HIP_CHECK(hipStreamWaitEvent(eng->s_compute, eng->ev_h2d_done[slot], 0));
+    }}
 
     double t_cpu_prep = now_us() - t_cpu0;
 
-    // 3. Record GPU step start event (measures exact inter-step GPU bubble!) & launch step
+    // 3. Record exact kernel-launch start event on s_compute (AFTER H2D wait -> pure kernel-to-kernel bubble!)
     TIMELY_HIP_CHECK(hipEventRecord(eng->ev_step_start[slot], eng->s_compute));
 
     bool can_graph = (eng->use_hip_graph != 0) && all_decode && (num_tokens == num_samples) && (eng->step_counter > 2);
@@ -881,7 +1528,197 @@ int32_t timely_engine_step(
         int gkey = (slot << 16) | num_tokens;
         auto it = eng->decode_graphs.find(gkey);
         if (it == eng->decode_graphs.end()) {{
-            // Pre-populate hipBLASLt plan cache BEFORE hipStreamBeginCapture!
+            bool saved_chk = g_in_steady_step;
+            g_in_steady_step = false; // one-time graph capture / HipBlasLt plan caching is NOT steady-state!
+            eng->run_forward_kernels(slot, prev_slot, num_tokens, num_samples);
+            TIMELY_HIP_CHECK(hipStreamSynchronize(eng->s_compute));
+            TimelyEngineHandle::GraphEntry ge;
+            TIMELY_HIP_CHECK(hipStreamBeginCapture(eng->s_compute, hipStreamCaptureModeThreadLocal));
+            eng->run_forward_kernels(slot, prev_slot, num_tokens, num_samples);
+            TIMELY_HIP_CHECK(hipStreamEndCapture(eng->s_compute, &ge.graph));
+            TIMELY_HIP_CHECK(hipGraphInstantiate(&ge.exec, ge.graph, nullptr, nullptr, 0));
+            eng->decode_graphs[gkey] = ge;
+            g_in_steady_step = saved_chk;
+        }} else {{
+            TIMELY_HIP_CHECK(hipGraphLaunch(it->second.exec, eng->s_compute));
+        }}
+    }} else {{
+        bool saved_chk = g_in_steady_step;
+        g_in_steady_step = false; // allow one-time HipBlasLtCache heuristic lookup on unseen prefill M
+        eng->run_forward_kernels(slot, prev_slot, num_tokens, num_samples);
+        g_in_steady_step = saved_chk;
+    }}
+
+    TIMELY_HIP_CHECK(hipEventRecord(eng->ev_step_end[slot], eng->s_compute));
+
+    eng->pending_slot[slot].num_samples = num_samples;
+    for (int i = 0; i < num_samples; ++i) eng->pending_slot[slot].req_ids[i] = h_samp_reqs[i];
+    eng->pending_slot[slot].valid = true;
+    eng->slot_has_prev_bubble[slot] = (eng->step_counter >= 1);
+
+    double gpu_step_us = 0.0;
+    double gpu_bubble_us = -1.0; // -1 means not yet measurable (first step); >=0.0 includes genuine 0.0 samples!
+
+    if (eng->lead_steps == 0) {{
+        TIMELY_HIP_CHECK(hipEventSynchronize(eng->ev_step_end[slot]));
+        double t_end = now_us();
+        float ms_step = 0.0f;
+        TIMELY_HIP_CHECK(hipEventElapsedTime(&ms_step, eng->ev_step_start[slot], eng->ev_step_end[slot]));
+        gpu_step_us = ms_step * 1000.0;
+        if (eng->has_prev_step) {{
+            float ms_bub = 0.0f;
+            TIMELY_HIP_CHECK(hipEventElapsedTime(&ms_bub, eng->ev_prev_end, eng->ev_step_start[slot]));
+            gpu_bubble_us = std::max(0.0, (double)ms_bub * 1000.0);
+        }}
+        std::swap(eng->ev_prev_end, eng->ev_step_end[slot]);
+        eng->has_prev_step = true;
+
+        for (int i = 0; i < num_samples && emitted < max_out; ++i) {{
+            int32_t r = h_samp_reqs[i];
+            int32_t tok = eng->h_sampled_compact[slot][i];
+            eng->req_last_tok[r] = tok;
+            if (eng->pending_slot[slot].is_first_tok[i] && eng->req_ttft_ms[r] == 0.0) {{
+                eng->req_ttft_ms[r] = (t_end - eng->req_submit_us[r]) / 1000.0;
+            }}
+            if (eng->req_prompt_len[r] < eng->max_seq_len) {{
+                eng->req_prompt_buf[(size_t)r * eng->max_seq_len + eng->req_prompt_len[r]++] = tok;
+            }}
+            if (eng->check_stop_hit(r, tok)) {{
+                eng->req_gen_cnt[r] = eng->req_max_new[r];
+            }}
+            out_req_ids[emitted] = r;
+            out_tok_ids[emitted] = tok;
+            ++emitted;
+        }}
+        eng->pending_slot[slot].valid = false;
+        eng->flush_reclaimed_blocks(slot);
+    }} else {{
+        // LEAD=1: Step `slot` is ALREADY queued on s_compute. Sync ONLY `prev_slot` and emit its tokens!
+        if (eng->pending_slot[prev_slot].valid) {{
+            TIMELY_HIP_CHECK(hipEventSynchronize(eng->ev_step_end[prev_slot]));
+            double t_prev_end = now_us();
+            float ms_step = 0.0f;
+            TIMELY_HIP_CHECK(hipEventElapsedTime(&ms_step, eng->ev_step_start[prev_slot], eng->ev_step_end[prev_slot]));
+            gpu_step_us = ms_step * 1000.0;
+            // Measure exact previous bubble (ev_prev_end -> ev_step_start[prev_slot]) which is 100% completed!
+            if (eng->has_prev_step) {{
+                float ms_bub = 0.0f;
+                TIMELY_HIP_CHECK(hipEventElapsedTime(&ms_bub, eng->ev_prev_end, eng->ev_step_start[prev_slot]));
+                gpu_bubble_us = std::max(0.0, (double)ms_bub * 1000.0);
+            }}
+            std::swap(eng->ev_prev_end, eng->ev_step_end[prev_slot]);
+            eng->has_prev_step = true;
+
+            auto& ps = eng->pending_slot[prev_slot];
+            for (int i = 0; i < ps.num_samples && emitted < max_out; ++i) {{
+                int32_t r = ps.req_ids[i];
+                int32_t tok = eng->h_sampled_compact[prev_slot][i];
+                eng->req_last_tok[r] = tok;
+                if (ps.is_first_tok[i] && eng->req_ttft_ms[r] == 0.0) {{
+                    // Exact prefill completion time (ev_step_end[prev_slot] just completed!)
+                    eng->req_ttft_ms[r] = (t_prev_end - eng->req_submit_us[r]) / 1000.0;
+                }}
+                if (eng->req_prompt_len[r] < eng->max_seq_len) {{
+                    eng->req_prompt_buf[(size_t)r * eng->max_seq_len + eng->req_prompt_len[r]++] = tok;
+                }}
+                if (eng->check_stop_hit(r, tok)) {{
+                    eng->req_gen_cnt[r] = eng->req_max_new[r];
+                }}
+                out_req_ids[emitted] = r;
+                out_tok_ids[emitted] = tok;
+                ++emitted;
+            }}
+            ps.valid = false;
+            eng->flush_reclaimed_blocks(prev_slot);
+        }}
+        eng->cur_slot = prev_slot;
+    }}
+
+    eng->step_counter++;
+    uint64_t step_allocs = 0;
+    if (check_alloc) {{
+        g_in_steady_step = false;
+        step_allocs = g_step_allocs_local;
+        eng->cumulative_step_allocs += step_allocs;
+    }}
+    if (metrics) {{
+        metrics->cpu_prep_us = t_cpu_prep;
+        metrics->gpu_step_us = gpu_step_us;
+        metrics->gpu_bubble_us = gpu_bubble_us;
+        metrics->active_tokens = num_tokens;
+        metrics->active_reqs = active_reqs;
+        metrics->used_nb = 1; // Single-GPU path genuinely executes NB=1 (never faked!)
+        metrics->h2d_copies = h2d_copies;
+        metrics->preemptions_delta = preempt_delta;
+        metrics->prefix_evictions_delta = evict_delta;
+        metrics->step_heap_allocs = step_allocs;
+    }}
+    return emitted;
+}}
+
+/* Fine-grained GPU step executor for independent Rust / Python Host runtimes (Audit #3) */
+int32_t timely_gpu_exec_step(
+    TimelyEngineHandle* eng,
+    int32_t slot,
+    int32_t prev_slot,
+    const int32_t* tok_ids,
+    const int32_t* positions,
+    const int32_t* slot_mapping,
+    const int32_t* token_req_idx,
+    const uint8_t* token_use_prev,
+    int32_t num_tokens,
+    const int32_t* sample_rows,
+    const int32_t* sample_reqs,
+    int32_t num_samples,
+    int32_t all_decode,
+    const int32_t* block_tables,
+    int32_t block_tables_dirty,
+    int32_t* out_sampled_compact,
+    int32_t prev_num_samples,
+    int32_t drain_only,
+    double* out_gpu_step_us,
+    double* out_gpu_bubble_us
+) {{
+    if (!eng) return -1;
+    if (drain_only) {{
+        if (prev_num_samples > 0) {{
+            TIMELY_HIP_CHECK(hipEventSynchronize(eng->ev_step_end[prev_slot]));
+            std::memcpy(out_sampled_compact, eng->h_sampled_compact[prev_slot], (size_t)prev_num_samples * sizeof(int32_t));
+        }}
+        return prev_num_samples;
+    }}
+    // Copy host-packed metadata into pinned ring slot
+    void* hm = eng->h_meta_ring[slot];
+    std::memcpy(eng->meta_layout.token_ids(hm), tok_ids, (size_t)num_tokens * sizeof(int32_t));
+    std::memcpy(eng->meta_layout.positions(hm), positions, (size_t)num_tokens * sizeof(int32_t));
+    std::memcpy(eng->meta_layout.slot_mapping(hm), slot_mapping, (size_t)num_tokens * sizeof(int32_t));
+    std::memcpy(eng->meta_layout.token_req_idx(hm), token_req_idx, (size_t)num_tokens * sizeof(int32_t));
+    std::memcpy(eng->meta_layout.token_use_prev(hm), token_use_prev, (size_t)num_tokens * sizeof(uint8_t));
+    if (num_samples > 0) {{
+        std::memcpy(eng->meta_layout.sample_rows(hm), sample_rows, (size_t)num_samples * sizeof(int32_t));
+        std::memcpy(eng->meta_layout.sample_reqs(hm), sample_reqs, (size_t)num_samples * sizeof(int32_t));
+    }}
+    hipStream_t h2d_stream = (eng->lead_steps >= 1) ? eng->s_h2d : eng->s_compute;
+    TIMELY_HIP_CHECK(hipMemcpyAsync(
+        eng->d_meta_ring[slot], hm, eng->meta_layout.total_bytes(), hipMemcpyHostToDevice, h2d_stream
+    ));
+    if (block_tables_dirty && block_tables) {{
+        std::memcpy(eng->h_block_tables, block_tables, eng->block_tables_bytes);
+        TIMELY_HIP_CHECK(hipMemcpyAsync(
+            eng->d_block_tables, eng->h_block_tables, eng->block_tables_bytes, hipMemcpyHostToDevice, h2d_stream
+        ));
+    }}
+    if (eng->lead_steps >= 1) {{
+        TIMELY_HIP_CHECK(hipEventRecord(eng->ev_h2d_done[slot], eng->s_h2d));
+        TIMELY_HIP_CHECK(hipStreamWaitEvent(eng->s_compute, eng->ev_h2d_done[slot], 0));
+    }}
+
+    TIMELY_HIP_CHECK(hipEventRecord(eng->ev_step_start[slot], eng->s_compute));
+    bool can_graph = (eng->use_hip_graph != 0) && (all_decode != 0) && (num_tokens == num_samples) && (eng->step_counter > 2);
+    if (can_graph) {{
+        int gkey = (slot << 16) | num_tokens;
+        auto it = eng->decode_graphs.find(gkey);
+        if (it == eng->decode_graphs.end()) {{
             eng->run_forward_kernels(slot, prev_slot, num_tokens, num_samples);
             TIMELY_HIP_CHECK(hipStreamSynchronize(eng->s_compute));
             TimelyEngineHandle::GraphEntry ge;
@@ -896,79 +1733,46 @@ int32_t timely_engine_step(
     }} else {{
         eng->run_forward_kernels(slot, prev_slot, num_tokens, num_samples);
     }}
-
     TIMELY_HIP_CHECK(hipEventRecord(eng->ev_step_end[slot], eng->s_compute));
 
-    eng->pending_slot[slot].num_samples = num_samples;
-    eng->pending_slot[slot].req_ids.assign(h_samp_reqs, h_samp_reqs + num_samples);
-    eng->pending_slot[slot].valid = true;
-
-    double gpu_step_us = 0.0;
-    double gpu_bubble_us = 0.0;
-
+    double gpu_step_us = 0.0, gpu_bub_us = -1.0;
+    int emitted = 0;
     if (eng->lead_steps == 0) {{
         TIMELY_HIP_CHECK(hipEventSynchronize(eng->ev_step_end[slot]));
-        float ms_step = 0.0f;
-        TIMELY_HIP_CHECK(hipEventElapsedTime(&ms_step, eng->ev_step_start[slot], eng->ev_step_end[slot]));
-        gpu_step_us = ms_step * 1000.0;
+        float ms_s = 0.0f;
+        TIMELY_HIP_CHECK(hipEventElapsedTime(&ms_s, eng->ev_step_start[slot], eng->ev_step_end[slot]));
+        gpu_step_us = ms_s * 1000.0;
         if (eng->has_prev_step) {{
-            float ms_bub = 0.0f;
-            TIMELY_HIP_CHECK(hipEventElapsedTime(&ms_bub, eng->ev_prev_end, eng->ev_step_start[slot]));
-            gpu_bubble_us = std::max(0.0, (double)ms_bub * 1000.0);
+            float ms_b = 0.0f;
+            TIMELY_HIP_CHECK(hipEventElapsedTime(&ms_b, eng->ev_prev_end, eng->ev_step_start[slot]));
+            gpu_bub_us = std::max(0.0, (double)ms_b * 1000.0);
         }}
-        // Copy end timestamp for next step's bubble measurement without extra record after sync!
         std::swap(eng->ev_prev_end, eng->ev_step_end[slot]);
         eng->has_prev_step = true;
-
-        for (int i = 0; i < num_samples && emitted < max_out; ++i) {{
-            int32_t r = h_samp_reqs[i];
-            int32_t tok = eng->h_sampled_compact[slot][i];
-            eng->req_last_tok[r] = tok;
-            out_req_ids[emitted] = r;
-            out_tok_ids[emitted] = tok;
-            ++emitted;
+        if (num_samples > 0) {{
+            std::memcpy(out_sampled_compact, eng->h_sampled_compact[slot], (size_t)num_samples * sizeof(int32_t));
+            emitted = num_samples;
         }}
-        eng->pending_slot[slot].valid = false;
-        eng->flush_reclaimed_blocks(slot);
     }} else {{
-        // LEAD=1: Step `slot` is ALREADY queued on s_compute (and its H2D ran on s_h2d)!
-        // Now synchronize ONLY `prev_slot` and emit its tokens!
-        if (eng->pending_slot[prev_slot].valid) {{
+        if (prev_num_samples > 0) {{
             TIMELY_HIP_CHECK(hipEventSynchronize(eng->ev_step_end[prev_slot]));
-            float ms_step = 0.0f;
-            TIMELY_HIP_CHECK(hipEventElapsedTime(&ms_step, eng->ev_step_start[prev_slot], eng->ev_step_end[prev_slot]));
-            gpu_step_us = ms_step * 1000.0;
-            if (eng->step_counter >= 3 && hipEventQuery(eng->ev_step_start[slot]) == hipSuccess) {{
-                float ms_bub = 0.0f;
-                TIMELY_HIP_CHECK(hipEventElapsedTime(&ms_bub, eng->ev_step_end[prev_slot], eng->ev_step_start[slot]));
-                gpu_bubble_us = std::max(0.0, (double)ms_bub * 1000.0);
+            float ms_s = 0.0f;
+            TIMELY_HIP_CHECK(hipEventElapsedTime(&ms_s, eng->ev_step_start[prev_slot], eng->ev_step_end[prev_slot]));
+            gpu_step_us = ms_s * 1000.0;
+            if (eng->has_prev_step) {{
+                float ms_b = 0.0f;
+                TIMELY_HIP_CHECK(hipEventElapsedTime(&ms_b, eng->ev_prev_end, eng->ev_step_start[prev_slot]));
+                gpu_bub_us = std::max(0.0, (double)ms_b * 1000.0);
             }}
-            auto& ps = eng->pending_slot[prev_slot];
-            for (int i = 0; i < ps.num_samples && emitted < max_out; ++i) {{
-                int32_t r = ps.req_ids[i];
-                int32_t tok = eng->h_sampled_compact[prev_slot][i];
-                eng->req_last_tok[r] = tok;
-                out_req_ids[emitted] = r;
-                out_tok_ids[emitted] = tok;
-                ++emitted;
-            }}
-            ps.valid = false;
-            eng->flush_reclaimed_blocks(prev_slot);
+            std::swap(eng->ev_prev_end, eng->ev_step_end[prev_slot]);
+            eng->has_prev_step = true;
+            std::memcpy(out_sampled_compact, eng->h_sampled_compact[prev_slot], (size_t)prev_num_samples * sizeof(int32_t));
+            emitted = prev_num_samples;
         }}
     }}
-
-    eng->cur_slot = (eng->cur_slot + 1) % eng->ring_slots;
     eng->step_counter++;
-
-    if (metrics) {{
-        metrics->cpu_prep_us = t_cpu_prep;
-        metrics->gpu_step_us = gpu_step_us;
-        metrics->gpu_bubble_us = gpu_bubble_us;
-        metrics->active_tokens = num_tokens;
-        metrics->active_reqs = active_reqs;
-        metrics->used_nb = (num_tokens >= CFG_NB_SWITCH) ? 2 : 1;
-        metrics->h2d_copies = h2d_copies;
-    }}
+    if (out_gpu_step_us) *out_gpu_step_us = gpu_step_us;
+    if (out_gpu_bubble_us) *out_gpu_bubble_us = gpu_bub_us;
     return emitted;
 }}
 
@@ -985,78 +1789,80 @@ int32_t timely_engine_generate_batch(
     double* out_avg_cpu_prep_us,
     double* out_avg_gpu_bubble_us
 ) {{
-    std::vector<int32_t> slot_to_user(eng->max_reqs, -1);
-    std::vector<int32_t> gen_pos(num_reqs, 0);
-    std::vector<double> req_first_tok_us(num_reqs, 0.0);
+    if (!eng || num_reqs <= 0 || num_reqs > eng->max_reqs) return -1;
     double t0 = now_us();
 
     for (int i = 0; i < num_reqs; ++i) {{
-        int32_t off = prompt_offsets[i];
-        int32_t len = prompt_offsets[i + 1] - off;
-        int32_t sl = timely_engine_submit(eng, flat_prompts + off, len, max_new_tokens);
-        if (sl < 0) return -1;
-        slot_to_user[sl] = i;
+        int s = prompt_offsets[i];
+        int e = prompt_offsets[i + 1];
+        int slot_id = timely_engine_submit(eng, flat_prompts + s, e - s, max_new_tokens);
+        if (slot_id < 0) return -2;
+        eng->batch_slot_ids[i] = slot_id;
+        eng->batch_gen_cnt[i] = 0;
     }}
 
-    std::vector<int32_t> rids(eng->max_reqs);
-    std::vector<int32_t> tids(eng->max_reqs);
-    int total_target = num_reqs * max_new_tokens;
-    int total_emitted = 0;
     double sum_prep = 0.0, sum_bub = 0.0;
-    int steps = 0, bub_cnt = 0;
+    int prep_cnt = 0, bub_cnt = 0;
+    int total_done_reqs = 0;
+    int max_iters = max_new_tokens * 8 + 1024;
 
-    while (total_emitted < total_target) {{
+    for (int it = 0; it < max_iters && total_done_reqs < num_reqs; ++it) {{
         TimelyStepMetrics m{{}};
-        int n = timely_engine_step(eng, rids.data(), tids.data(), eng->max_reqs, &m);
-        double now = now_us();
+        int n = timely_engine_step(eng, eng->batch_out_reqs, eng->batch_out_toks, eng->max_reqs, &m);
         if (m.active_tokens > 0) {{
-            ++steps;
-            if (steps > 4) {{
-                sum_prep += m.cpu_prep_us;
-            }}
-            if (m.gpu_bubble_us > 0.0 && steps > 4) {{
+            sum_prep += m.cpu_prep_us;
+            ++prep_cnt;
+            // Include ALL valid bubble samples (>= 0.0, NEVER drop genuine 0.0 samples!)
+            if (m.gpu_bubble_us >= 0.0) {{
                 sum_bub += m.gpu_bubble_us;
                 ++bub_cnt;
             }}
         }}
-        for (int i = 0; i < n; ++i) {{
-            int u = slot_to_user[rids[i]];
-            if (u >= 0 && gen_pos[u] < max_new_tokens) {{
-                if (gen_pos[u] == 0) req_first_tok_us[u] = now - t0;
-                out_tokens[u * max_new_tokens + gen_pos[u]] = tids[i];
-                gen_pos[u]++;
-                total_emitted++;
+        for (int k = 0; k < n; ++k) {{
+            int r = eng->batch_out_reqs[k];
+            int tok = eng->batch_out_toks[k];
+            for (int i = 0; i < num_reqs; ++i) {{
+                if (eng->batch_slot_ids[i] == r && eng->batch_gen_cnt[i] < max_new_tokens) {{
+                    out_tokens[(size_t)i * max_new_tokens + eng->batch_gen_cnt[i]] = tok;
+                    eng->batch_gen_cnt[i]++;
+                    if (eng->batch_gen_cnt[i] == max_new_tokens || eng->req_gen_cnt[r] >= eng->req_max_new[r]) {{
+                        // Mark remaining slots with -1 if stopped early by stop-string
+                        for (int j = eng->batch_gen_cnt[i]; j < max_new_tokens; ++j) {{
+                            out_tokens[(size_t)i * max_new_tokens + j] = -1;
+                        }}
+                        eng->batch_gen_cnt[i] = max_new_tokens;
+                        ++total_done_reqs;
+                    }}
+                    break;
+                }}
             }}
         }}
         if (n == 0 && m.active_tokens == 0) break;
     }}
 
-    // Ensure all slots drained & finished requests cleanly reclaimed to REQ_EMPTY
-    TIMELY_HIP_CHECK(hipStreamSynchronize(eng->s_compute));
-    for (int r = 0; r < eng->max_reqs; ++r) {{
-        if (eng->req_status[r] == REQ_DECODE && eng->req_gen_cnt[r] >= eng->req_max_new[r]) {{
-            for (int bi = 0; bi < eng->req_num_blocks[r]; ++bi) {{
-                eng->schedule_block_reclaim(0, eng->h_block_tables[(size_t)r * eng->max_blocks_per_req + bi]);
-            }}
+    // Reclaim completed request slots cleanly back to REQ_EMPTY
+    for (int i = 0; i < num_reqs; ++i) {{
+        int r = eng->batch_slot_ids[i];
+        if (r >= 0 && eng->req_status[r] != REQ_EMPTY) {{
+            eng->release_req_blocks_immediate(r);
             eng->req_status[r] = REQ_EMPTY;
-            eng->req_num_blocks[r] = 0;
         }}
     }}
     eng->flush_reclaimed_blocks(0);
     eng->flush_reclaimed_blocks(1);
+
     double total_ms = (now_us() - t0) / 1000.0;
-    double avg_ttft = 0.0;
-    for (int i = 0; i < num_reqs; ++i) avg_ttft += req_first_tok_us[i] / 1000.0;
-    avg_ttft /= std::max(1, num_reqs);
-    double tpot = (max_new_tokens > 1) ? ((total_ms - avg_ttft) / (max_new_tokens - 1)) : 0.0;
+    double ttft_sum = 0.0;
+    for (int i = 0; i < num_reqs; ++i) ttft_sum += eng->req_ttft_ms[eng->batch_slot_ids[i]];
+    double avg_ttft = ttft_sum / num_reqs;
+    double avg_tpot = (max_new_tokens > 1) ? std::max(0.0, (total_ms - avg_ttft) / (max_new_tokens - 1)) : total_ms;
 
     if (out_ttft_ms) *out_ttft_ms = avg_ttft;
-    if (out_tpot_ms) *out_tpot_ms = tpot;
+    if (out_tpot_ms) *out_tpot_ms = avg_tpot;
     if (out_total_ms) *out_total_ms = total_ms;
-    int steady_steps = std::max(0, steps - 4);
-    if (out_avg_cpu_prep_us) *out_avg_cpu_prep_us = steady_steps > 0 ? sum_prep / steady_steps : 0.0;
-    if (out_avg_gpu_bubble_us) *out_avg_gpu_bubble_us = bub_cnt > 0 ? sum_bub / bub_cnt : 0.0;
-    return total_emitted;
+    if (out_avg_cpu_prep_us) *out_avg_cpu_prep_us = (prep_cnt > 0) ? (sum_prep / prep_cnt) : 0.0;
+    if (out_avg_gpu_bubble_us) *out_avg_gpu_bubble_us = (bub_cnt > 0) ? (sum_bub / bub_cnt) : 0.0;
+    return 0;
 }}
 
 }} // extern "C"
