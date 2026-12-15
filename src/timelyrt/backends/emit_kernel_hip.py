@@ -711,103 +711,54 @@ __global__ void timely_moe_unpermute_combine_bf16(
     }
 }
 
-__global__ void timely_moe_pack_bucket_bf16(
-    const hip_bfloat16* __restrict__ compact_in,
-    const int32_t* __restrict__ expert_offs,
-    const int32_t* __restrict__ expert_cnts,
-    hip_bfloat16* __restrict__ bucket_in,
-    int b_cnt, int pad_m, int D
+__global__ void timely_moe_copy_indexed_bf16(
+    const hip_bfloat16* __restrict__ src,
+    const int32_t* __restrict__ src_idx,   // nullptr => identity i
+    hip_bfloat16* __restrict__ dst,
+    const int32_t* __restrict__ dst_idx,   // nullptr => identity i
+    int count, int D
 ) {
-    int bi = blockIdx.y;
-    int r = blockIdx.x;
-    if (bi >= b_cnt || r >= pad_m) return;
-    int cnt = expert_cnts[bi];
+    int p = blockIdx.x;
+    if (p >= count) return;
+    int s = src_idx ? src_idx[p] : p;
+    int d = dst_idx ? dst_idx[p] : p;
+    const bf16x8* sp = reinterpret_cast<const bf16x8*>(src + (int64_t)s * D);
+    bf16x8* dp = reinterpret_cast<bf16x8*>(dst + (int64_t)d * D);
     int n8 = D / 8;
-    bf16x8* dst = reinterpret_cast<bf16x8*>(bucket_in + ((int64_t)bi * pad_m + r) * D);
-    if (r < cnt) {
-        int off = expert_offs[bi];
-        const bf16x8* src = reinterpret_cast<const bf16x8*>(compact_in + (int64_t)(off + r) * D);
-        for (int i = threadIdx.x; i < n8; i += blockDim.x) dst[i] = src[i];
-    } else {
-        bf16x8 z;
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) z.v[j] = hip_bfloat16(0.0f);
-        for (int i = threadIdx.x; i < n8; i += blockDim.x) dst[i] = z;
-    }
+    for (int i = threadIdx.x; i < n8; i += blockDim.x) dp[i] = sp[i];
 }
 
-__global__ void timely_moe_unpack_bucket_bf16(
-    const hip_bfloat16* __restrict__ bucket_out,
-    const int32_t* __restrict__ expert_offs,
-    const int32_t* __restrict__ expert_cnts,
-    hip_bfloat16* __restrict__ compact_out,
-    int b_cnt, int pad_m, int D
+/* Round 3 Audit P0-1: Full Top-K EP=2 Unpermute-Combine reading BOTH local_exp_out AND peer remote_comb_recv! */
+__global__ void timely_moe_unpermute_combine_ep2_bf16(
+    const hip_bfloat16* __restrict__ local_exp_out,
+    const hip_bfloat16* __restrict__ remote_comb_recv,
+    const int32_t* __restrict__ tok_to_local,    // [num_tokens * top_k], >=0 if local else -1
+    const int32_t* __restrict__ tok_to_remote,   // [num_tokens * top_k], >=0 if remote else -1
+    const float* __restrict__ topk_weights,      // [num_tokens * top_k]
+    hip_bfloat16* __restrict__ out,              // [num_tokens, D]
+    int num_tokens, int top_k, int D
 ) {
-    int bi = blockIdx.y;
-    int r = blockIdx.x;
-    if (bi >= b_cnt || r >= pad_m) return;
-    int cnt = expert_cnts[bi];
-    if (r >= cnt) return;
-    int off = expert_offs[bi];
+    int tok = blockIdx.x;
+    if (tok >= num_tokens) return;
     int n8 = D / 8;
-    const bf16x8* src = reinterpret_cast<const bf16x8*>(bucket_out + ((int64_t)bi * pad_m + r) * D);
-    bf16x8* dst = reinterpret_cast<bf16x8*>(compact_out + (int64_t)(off + r) * D);
-    for (int i = threadIdx.x; i < n8; i += blockDim.x) dst[i] = src[i];
-}
-
-/* L3 Region: Wavefront-64 4-Token-Tiled Ragged Grouped MoE GEMM (Audit #4: 1 launch for ALL 64 shuffled experts!) */
-__global__ void timely_moe_ragged_grouped_gemm_bf16(
-    const hip_bfloat16* __restrict__ X,          // [local_pairs, K]
-    const hip_bfloat16* __restrict__ W_slab,     // [num_local_experts, N, K]
-    hip_bfloat16* __restrict__ Y,                // [local_pairs, N]
-    const int32_t* __restrict__ local_off,       // [num_local_experts]
-    const int32_t* __restrict__ local_cnt,       // [num_local_experts]
-    int N, int K, int max_me_filter
-) {
-    int le = blockIdx.y;
-    int me = local_cnt[le];
-    if (me <= 0 || (max_me_filter > 0 && me > max_me_filter)) return;
-    int wid = threadIdx.x / WF_SIZE;
-    int lane = threadIdx.x % WF_SIZE;
-    int n = blockIdx.x * 4 + wid;
-    if (n >= N) return;
-
-    int off = local_off[le];
-    const bf16x8* w8 = reinterpret_cast<const bf16x8*>(W_slab + ((int64_t)le * N + n) * K);
-    int k8 = K / 8;
-
-    for (int t0 = 0; t0 < me; t0 += 4) {
-        int rem = (me - t0 < 4) ? (me - t0) : 4;
-        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-        const bf16x8* x0 = reinterpret_cast<const bf16x8*>(X + (int64_t)(off + t0 + 0) * K);
-        const bf16x8* x1 = (rem > 1) ? reinterpret_cast<const bf16x8*>(X + (int64_t)(off + t0 + 1) * K) : x0;
-        const bf16x8* x2 = (rem > 2) ? reinterpret_cast<const bf16x8*>(X + (int64_t)(off + t0 + 2) * K) : x0;
-        const bf16x8* x3 = (rem > 3) ? reinterpret_cast<const bf16x8*>(X + (int64_t)(off + t0 + 3) * K) : x0;
-        for (int i = lane; i < k8; i += WF_SIZE) {
-            bf16x8 vw = w8[i];
-            bf16x8 v0 = x0[i];
-            bf16x8 v1 = (rem > 1) ? x1[i] : v0;
-            bf16x8 v2 = (rem > 2) ? x2[i] : v0;
-            bf16x8 v3 = (rem > 3) ? x3[i] : v0;
+    bf16x8* dst = reinterpret_cast<bf16x8*>(out + (int64_t)tok * D);
+    for (int i = threadIdx.x; i < n8; i += blockDim.x) {
+        float acc[8] = {0,0,0,0,0,0,0,0};
+        for (int k = 0; k < top_k; ++k) {
+            int lp = tok_to_local[tok * top_k + k];
+            int rp = tok_to_remote[tok * top_k + k];
+            float w = topk_weights[tok * top_k + k];
+            const hip_bfloat16* row = (lp >= 0)
+                ? (local_exp_out + (int64_t)lp * D)
+                : (remote_comb_recv + (int64_t)rp * D);
+            bf16x8 v = reinterpret_cast<const bf16x8*>(row)[i];
             #pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                float wf = bf16_to_f32(vw.v[j]);
-                a0 = fmaf(bf16_to_f32(v0.v[j]), wf, a0);
-                if (rem > 1) a1 = fmaf(bf16_to_f32(v1.v[j]), wf, a1);
-                if (rem > 2) a2 = fmaf(bf16_to_f32(v2.v[j]), wf, a2);
-                if (rem > 3) a3 = fmaf(bf16_to_f32(v3.v[j]), wf, a3);
-            }
+            for (int j = 0; j < 8; ++j) acc[j] += bf16_to_f32(v.v[j]) * w;
         }
-        a0 = wave_reduce_sum(a0);
-        if (rem > 1) a1 = wave_reduce_sum(a1);
-        if (rem > 2) a2 = wave_reduce_sum(a2);
-        if (rem > 3) a3 = wave_reduce_sum(a3);
-        if (lane == 0) {
-            Y[(int64_t)(off + t0 + 0) * N + n] = f32_to_bf16(a0);
-            if (rem > 1) Y[(int64_t)(off + t0 + 1) * N + n] = f32_to_bf16(a1);
-            if (rem > 2) Y[(int64_t)(off + t0 + 2) * N + n] = f32_to_bf16(a2);
-            if (rem > 3) Y[(int64_t)(off + t0 + 3) * N + n] = f32_to_bf16(a3);
-        }
+        bf16x8 vo;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) vo.v[j] = f32_to_bf16(acc[j]);
+        dst[i] = vo;
     }
 }
 ''')

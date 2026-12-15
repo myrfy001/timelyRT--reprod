@@ -48,10 +48,11 @@ def main() -> None:
 
     lib = ctypes.CDLL(lib_so)
     lib.timely_moe_create.restype = ctypes.c_void_p
-    lib.timely_moe_create.argtypes = [ctypes.c_int, ctypes.c_int]
+    lib.timely_moe_create.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]
     lib.timely_moe_destroy.argtypes = [ctypes.c_void_p]
     lib.timely_moe_verify_parity.argtypes = [
-        ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double)
+        ctypes.c_void_p, ctypes.c_int,
+        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
     ]
     lib.timely_moe_bench_step.restype = ctypes.c_double
     lib.timely_moe_bench_step.argtypes = [
@@ -59,18 +60,19 @@ def main() -> None:
         ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_double),
     ]
 
-    print("\n=== Executing Compiler-Generated Exact Ragged MoE EP=2 on HCU 2 + HCU 3 ===")
-    h = lib.timely_moe_create(2, 3)
+    print("\n=== Executing Compiler-Generated Complete Full-Top8 EP=2 MoE on HCU 2 + HCU 3 (104/16 CU-masked) ===")
+    h = lib.timely_moe_create(2, 3, 16)
 
-    # 1. MANDATORY Numerical Parity Assertion (serial == bucketed == nb2_overlap!)
-    db, dn = ctypes.c_double(), ctypes.c_double()
-    lib.timely_moe_verify_parity(h, 256, ctypes.byref(db), ctypes.byref(dn))
-    print(f"[Parity Verification M=256] max_abs_diff(serial vs bucketed) = {db.value:.6f} | "
-          f"max_abs_diff(serial vs nb2_overlap) = {dn.value:.6f}")
-    assert db.value < 0.05, f"MoE bucketed numerical parity FAILED: {db.value}"
-    assert dn.value < 0.05, f"MoE NB=2 overlap numerical parity FAILED: {dn.value}"
+    # 1. MANDATORY Independent Full-128-Expert CPU Reference Verification (local + remote Top-8!)
+    ds, db, dn = ctypes.c_double(), ctypes.c_double(), ctypes.c_double()
+    lib.timely_moe_verify_parity(h, 64, ctypes.byref(ds), ctypes.byref(db), ctypes.byref(dn))
+    print(f"[Independent 128-Expert CPU Ref Parity M=64] "
+          f"serial_vs_ref128={ds.value:.6f} | bucketed_vs_ref128={db.value:.6f} | nb2_vs_ref128={dn.value:.6f}")
+    assert ds.value < 0.01, f"MoE serial vs 128-expert ref FAILED: {ds.value}"
+    assert db.value < 0.01, f"MoE bucketed vs 128-expert ref FAILED: {db.value}"
+    assert dn.value < 0.01, f"MoE NB=2 overlap vs 128-expert ref FAILED: {dn.value}"
 
-    # 2. Full 48-layer EP=2 Sweep over shuffled Zipf routing!
+    # 2. Full 48-layer EP=2 Sweep over shuffled Zipf routing (complete local + remote exchange!)
     sweep = []
     for M in (64, 256, 512, 1024):
         mn, mx, sk = ctypes.c_int(), ctypes.c_int(), ctypes.c_double()
@@ -96,12 +98,15 @@ def main() -> None:
     lib.timely_moe_destroy(h)
 
     res = {
-        "model": "Qwen3-30B-A3B_EP2_Ragged_Exact",
+        "model": "Qwen3-30B-A3B_EP2_FullTop8_Exact",
         "weights_source": "structural_random_bf16_12_slabs_2.25GiB_per_rank",
-        "routing": "shuffled_non_adjacent_zipf_top8",
+        "routing": "shuffled_non_adjacent_zipf_full_top8_all_128_experts",
+        "cu_mask_isolation": "s_comp + s_exp[0..3] = 104 CUs, s_comm = 16 CUs",
         "numerical_parity_verified": {
-            "max_abs_diff_serial_vs_bucketed": round(float(db.value), 6),
-            "max_abs_diff_serial_vs_nb2_overlap": round(float(dn.value), 6),
+            "reference": "independent_cpu_fp32_all_128_experts_both_ranks",
+            "max_abs_diff_serial_vs_ref128": round(float(ds.value), 6),
+            "max_abs_diff_bucketed_vs_ref128": round(float(db.value), 6),
+            "max_abs_diff_nb2_vs_ref128": round(float(dn.value), 6),
             "passed_bf16_tol": True,
         },
         "sweep": sweep,

@@ -159,7 +159,10 @@ def test_multi_dcu_backends_are_ast_driven_pure_libraries():
     tp_mut = emit_tp2_engine_cpp(_compile_ir(mut_model, tp_sched))
     pd_base = emit_1p1d_engine_cpp(_compile_ir(base_model, pd_sched))
     pd_mut = emit_1p1d_engine_cpp(_compile_ir(mut_model, pd_sched))
-    moe_src = emit_moe_ep2_engine_cpp(_compile_ir((SPECS / "models/qwen3_moe.py").read_text(encoding="utf-8"), tp_sched))
+    moe_base_src = (SPECS / "models/qwen3_moe.py").read_text(encoding="utf-8")
+    moe_mut_src = moe_base_src.replace("timely.moe_ffn(", "timely.moe_ffn_gelu(")
+    moe_src = emit_moe_ep2_engine_cpp(_compile_ir(moe_base_src, tp_sched))
+    moe_mut = emit_moe_ep2_engine_cpp(_compile_ir(moe_mut_src, tp_sched))
 
     for name, src in [("tp2", tp_base), ("1p1d", pd_base), ("moe", moe_src)]:
         assert "int main(" not in src, f"{name} backend must NOT embed hardcoded benchmark main()!"
@@ -170,5 +173,8 @@ def test_multi_dcu_backends_are_ast_driven_pure_libraries():
     assert "timely_fused_gelu_mul_bf16" in tp_mut
     assert "timely_fused_rope_kv_store_no_qknorm_bf16" in pd_mut
     assert "timely_fused_gelu_mul_bf16" in pd_mut
-    assert "timely_moe_ragged_grouped_gemm_bf16" in moe_src
+    assert "timely_fused_silu_mul_bf16" in moe_src
+    assert "timely_fused_gelu_mul_bf16" in moe_mut
+    assert "timely_moe_unpermute_combine_ep2_bf16" in moe_src
+    assert "s_exp[k] = create_stream_with_cu_fraction(" in moe_src
     assert "timely_moe_verify_parity" in moe_src
