@@ -205,4 +205,6 @@ def test_multi_dcu_backends_are_ast_driven_pure_libraries():
     assert "HCFG_HAS_QK_NORM = 1" in hyb_base_cpp
     assert "HCFG_HAS_CONV1D = 1" in hyb_base_cpp
     assert "timely_hybrid_generate_auto" in hyb_base_cpp
+    assert "timely_hybrid_create_capped" in hyb_base_cpp
+    assert "snap_stride = 256" in hyb_base_cpp
     assert "timely_hybrid_gated_deltanet_batched_bf16" in hyb_base_cpp

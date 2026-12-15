@@ -644,7 +644,7 @@ struct TimelyHybridHandle {{
     int num_linear_slots = 12;
     int num_kv_blocks = 2048;
     int max_blocks_per_req = 256;
-    int snap_boundary = 1024; // Auto-snapshot shared prefixes at 1024-token boundary
+    int snap_stride = 256; // Generic block-aligned snapshot stride (auto-snapshots at multiples of 256 toks)
 
     // Dynamic free-block paged KV allocator + linear slot pool + 3-state Prefix Cache
     std::vector<int32_t> free_kv_blocks;
@@ -656,7 +656,7 @@ struct TimelyHybridHandle {{
 
     // Physical HBM telemetry (measured via hipMemGetInfo!)
     uint64_t phys_weights_bytes = 0, phys_work_bytes = 0, phys_state_pool_bytes = 0;
-    uint64_t free_after_weights_bytes = 0;
+    uint64_t free_after_weights_bytes = 0, phys_total_used_bytes = 0;
 
     // Activations
     hip_bfloat16 *act_hidden = nullptr, *act_norm = nullptr, *act_qg = nullptr;
@@ -734,7 +734,7 @@ struct TimelyHybridHandle {{
         total_prefix_snaps = 0;
     }}
 
-    void init(const std::string& model_dir, int dev, int n_lin_slots) {{
+    void init(const std::string& model_dir, int dev, int n_lin_slots, double hbm_cap_gb = 0.0) {{
         dev_id = dev;
         num_linear_slots = n_lin_slots;
         TIMELY_HIP_CHECK(hipSetDevice(dev_id));
@@ -831,14 +831,21 @@ struct TimelyHybridHandle {{
         size_t f3 = 0;
         TIMELY_HIP_CHECK(hipMemGetInfo(&f3, &tot));
         uint64_t kv_avail = (f3 > 512ULL * 1024 * 1024) ? (f3 - 512ULL * 1024 * 1024) : (256ULL * 1024 * 1024);
+        if (hbm_cap_gb > 0.0) {{
+            uint64_t cap_bytes = (uint64_t)(hbm_cap_gb * 1024.0 * 1024.0 * 1024.0);
+            uint64_t used_now = (tot > f3) ? (tot - f3) : 0;
+            uint64_t cap_rem = (cap_bytes > used_now) ? (cap_bytes - used_now) : 0;
+            kv_avail = std::min<uint64_t>(kv_avail, cap_rem);
+        }}
         uint64_t bytes_per_blk_full = (uint64_t)HCFG_L_FULL * 2ULL * HCFG_BLOCK_SIZE * HCFG_HK * HCFG_DH * 2ULL;
-        num_kv_blocks = (int)std::min<uint64_t>(kv_avail / bytes_per_blk_full, 32768ULL);
+        num_kv_blocks = std::max<int>(64, (int)std::min<uint64_t>(kv_avail / bytes_per_blk_full, 32768ULL));
         uint64_t half_kv = (uint64_t)HCFG_L_FULL * num_kv_blocks * HCFG_BLOCK_SIZE * HCFG_HK * HCFG_DH * 2ULL;
         TIMELY_HIP_CHECK(hipMalloc(&d_k_cache, half_kv));
         TIMELY_HIP_CHECK(hipMalloc(&d_v_cache, half_kv));
         size_t f4 = 0;
         TIMELY_HIP_CHECK(hipMemGetInfo(&f4, &tot));
         phys_state_pool_bytes = (f2 > f4) ? (f2 - f4) : (lin_bytes + 2ULL * half_kv);
+        phys_total_used_bytes = (tot > f4) ? (tot - f4) : 0;
 
         // Initialize dynamic free-block stack, linear slot pool, and 3-state prefix cache
         free_kv_blocks.resize(num_kv_blocks);
@@ -1104,15 +1111,16 @@ struct TimelyHybridHandle {{
                 int need_blks = (plen + HCFG_BLOCK_SIZE - 1) / HCFG_BLOCK_SIZE;
                 for (int k = 0; k < need_blks; ++k) bts[b].push_back(alloc_kv_block());
 
-                // Automatically snapshot 3-state prefix at snap_boundary if prompt exceeds boundary and a cache slot is free
+                // Automatically snapshot 3-state prefix at the longest generic `snap_stride` (256-tok) boundary < plen
+                int snap_len = (plen > snap_stride) ? (((plen - 1) / snap_stride) * snap_stride) : 0;
                 int free_cache_i = -1;
-                if (plen > snap_boundary && (int)free_lin_slots.size() >= (B - b + 1)) {{
+                if (snap_len >= snap_stride && (int)free_lin_slots.size() >= (B - b + 1)) {{
                     for (int i = 0; i < (int)prefix_cache.size(); ++i) {{
                         if (!prefix_cache[i].valid) {{ free_cache_i = i; break; }}
                     }}
                 }}
                 if (free_cache_i >= 0) {{
-                    prefill_single_req(b, lin_s, bts[b], ptoks, snap_boundary, 0, false);
+                    prefill_single_req(b, lin_s, bts[b], ptoks, snap_len, 0, false);
                     int snap_s = alloc_lin_slot();
                     TIMELY_HIP_CHECK(hipMemcpyAsync(
                         d_conv_states + (size_t)snap_s * conv_slot_elems,
@@ -1124,15 +1132,15 @@ struct TimelyHybridHandle {{
                         rec_slot_elems * 4ULL, hipMemcpyDeviceToDevice, s_comp));
                     auto& e = prefix_cache[free_cache_i];
                     e.valid = true;
-                    e.prefix_len = snap_boundary;
-                    e.hash = hash_prefix_tokens(ptoks, snap_boundary);
+                    e.prefix_len = snap_len;
+                    e.hash = hash_prefix_tokens(ptoks, snap_len);
                     e.snap_slot = snap_s;
-                    e.prefix_toks.assign(ptoks, ptoks + snap_boundary);
-                    int n_pb = snap_boundary / HCFG_BLOCK_SIZE;
+                    e.prefix_toks.assign(ptoks, ptoks + snap_len);
+                    int n_pb = snap_len / HCFG_BLOCK_SIZE;
                     e.kv_blocks.assign(bts[b].begin(), bts[b].begin() + n_pb);
                     for (int32_t pb : e.kv_blocks) kv_refcount[pb]++;
                     total_prefix_snaps++;
-                    cur_toks[b] = prefill_single_req(b, lin_s, bts[b], ptoks + snap_boundary, plen - snap_boundary, snap_boundary, true);
+                    cur_toks[b] = prefill_single_req(b, lin_s, bts[b], ptoks + snap_len, plen - snap_len, snap_len, true);
                 }} else {{
                     cur_toks[b] = prefill_single_req(b, lin_s, bts[b], ptoks, plen, 0, true);
                 }}
@@ -1180,8 +1188,18 @@ extern "C" {{
 
 TimelyHybridHandle* timely_hybrid_create(const char* model_dir, int dev, int num_linear_slots) {{
     auto* h = new TimelyHybridHandle();
-    h->init(model_dir, dev, num_linear_slots);
+    h->init(model_dir, dev, num_linear_slots, 0.0);
     return h;
+}}
+
+TimelyHybridHandle* timely_hybrid_create_capped(const char* model_dir, int dev, int num_linear_slots, double hbm_cap_gb) {{
+    auto* h = new TimelyHybridHandle();
+    h->init(model_dir, dev, num_linear_slots, hbm_cap_gb);
+    return h;
+}}
+
+double timely_hybrid_total_used_gib(TimelyHybridHandle* h) {{
+    return h ? (h->phys_total_used_bytes / (1024.0 * 1024.0 * 1024.0)) : 0.0;
 }}
 
 void timely_hybrid_destroy(TimelyHybridHandle* h) {{ delete h; }}
