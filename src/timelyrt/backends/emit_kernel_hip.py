@@ -990,19 +990,22 @@ static __device__ __forceinline__ short timely_f32_to_bf16_s(float x) {
     return (short)(uint16_t)(u >> 16);
 }
 
+template<int DH, int BLOCK_N>
 __global__ void timely_flash_prefill_gqa_fused_bf16(
-    const hip_bfloat16* __restrict__ q_in,          // [M_q_total, Hq, 128]
-    const hip_bfloat16* __restrict__ k_cache_layer, // [num_blocks * block_size, Hk, 128]
-    const hip_bfloat16* __restrict__ v_cache_layer, // [num_blocks * block_size, Hk, 128]
+    const hip_bfloat16* __restrict__ q_in,          // [M_q_total, Hq, DH]
+    const hip_bfloat16* __restrict__ k_cache_layer, // [num_blocks * block_size, Hk, DH]
+    const hip_bfloat16* __restrict__ v_cache_layer, // [num_blocks * block_size, Hk, DH]
     const int32_t* __restrict__ block_table_r,      // [max_blocks_per_req]
-    hip_bfloat16* __restrict__ o_out,               // [M_q_total, Hq, 128]
+    hip_bfloat16* __restrict__ o_out,               // [M_q_total, Hq, DH]
     int q_off, int M_q, int q_pos_start,
     int Hq, int Hk, int block_size, float sm_scale
 ) {
     constexpr int BLOCK_M = 64;     // 4 wavefronts x 16 query rows
-    constexpr int BLOCK_N = 32;     // 2 tiles of 16 KV positions in LDS
-    constexpr int DH = 128;
-    constexpr int LDS_STRIDE = 136; // +8 bf16 padding to avoid LDS bank conflicts
+    constexpr int DK_TILES = DH / 16;   // 8 for DH=128, 16 for DH=256
+    constexpr int NT = BLOCK_N / 16;    // 2 for BLOCK_N=32, 1 for BLOCK_N=16
+    constexpr int LDS_STRIDE = DH + 8;  // +8 bf16 padding to avoid LDS bank conflicts
+    constexpr int CHUNKS_PER_ROW = DH / 8; // 16 for DH=128, 32 for DH=256
+    constexpr int TOTAL_CHUNKS = BLOCK_N * CHUNKS_PER_ROW; // 512 for both
 
     int qb = blockIdx.x * BLOCK_M;
     int hq = blockIdx.y;
@@ -1016,13 +1019,13 @@ __global__ void timely_flash_prefill_gqa_fused_bf16(
     int q_local = qb + wid * 16 + row_in_w;
     int q_pos = q_pos_start + q_local;
 
-    // 1. Load Q[16, 128] into registers (8 x shortx4)
-    timely_shortx4 q_reg[8];
+    // 1. Load Q[16, DH] into registers (DK_TILES x shortx4)
+    timely_shortx4 q_reg[DK_TILES];
     const short* Qs = reinterpret_cast<const short*>(q_in);
     if (q_local < M_q) {
         const short* qp = Qs + ((int64_t)(q_off + q_local) * Hq + hq) * DH;
         #pragma unroll
-        for (int dk = 0; dk < 8; ++dk) {
+        for (int dk = 0; dk < DK_TILES; ++dk) {
             uint64_t v64 = *reinterpret_cast<const uint64_t*>(qp + dk * 16 + g * 4);
             timely_shortx4 tmp;
             __builtin_memcpy(&tmp, &v64, 8);
@@ -1030,12 +1033,12 @@ __global__ void timely_flash_prefill_gqa_fused_bf16(
         }
     } else {
         #pragma unroll
-        for (int dk = 0; dk < 8; ++dk) q_reg[dk] = {0, 0, 0, 0};
+        for (int dk = 0; dk < DK_TILES; ++dk) q_reg[dk] = {0, 0, 0, 0};
     }
 
-    timely_floatx4 o_acc[8];
+    timely_floatx4 o_acc[DK_TILES];
     #pragma unroll
-    for (int d = 0; d < 8; ++d) o_acc[d] = {0.f, 0.f, 0.f, 0.f};
+    for (int d = 0; d < DK_TILES; ++d) o_acc[d] = {0.f, 0.f, 0.f, 0.f};
     float m_i = -1e30f;
     float l_i = 0.0f;
 
@@ -1050,12 +1053,12 @@ __global__ void timely_flash_prefill_gqa_fused_bf16(
     if (max_kv > total_kv) max_kv = total_kv;
 
     for (int kb = 0; kb < max_kv; kb += BLOCK_N) {
-        // Cooperatively gather Paged(block_size) K[BLOCK_N, 128] and V[BLOCK_N, 128] into LDS
+        // Cooperatively gather Paged(block_size) K[BLOCK_N, DH] and V[BLOCK_N, DH] into LDS
         #pragma unroll
-        for (int step = 0; step < 2; ++step) {
-            int idx8 = tid + step * 256; // 0..511 -> 32 rows x 16 chunks of 8 bf16
-            int r = idx8 >> 4;
-            int c8 = (idx8 & 15) << 3;
+        for (int step = 0; step < (TOTAL_CHUNKS / 256); ++step) {
+            int idx8 = tid + step * 256;
+            int r = idx8 / CHUNKS_PER_ROW;
+            int c8 = (idx8 % CHUNKS_PER_ROW) * 8;
             int kv_pos = kb + r;
             if (kv_pos < total_kv) {
                 int phys_blk = block_table_r[kv_pos / block_size];
@@ -1071,13 +1074,14 @@ __global__ void timely_flash_prefill_gqa_fused_bf16(
         }
         __syncthreads();
 
-        // 2. S = Q @ K^T (2 tiles of 16 KV cols) via gfx928 16x16x16 BF16 Matrix Core!
-        timely_floatx4 s_acc[2] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};
+        // 2. S = Q @ K^T (NT tiles of 16 KV cols) via gfx928 16x16x16 BF16 Matrix Core!
+        timely_floatx4 s_acc[NT];
         #pragma unroll
-        for (int t = 0; t < 2; ++t) {
+        for (int t = 0; t < NT; ++t) {
+            s_acc[t] = {0.f, 0.f, 0.f, 0.f};
             const short* kr = K_lds + (t * 16 + row_in_w) * LDS_STRIDE;
             #pragma unroll
-            for (int dk = 0; dk < 8; ++dk) {
+            for (int dk = 0; dk < DK_TILES; ++dk) {
                 uint64_t v64 = *reinterpret_cast<const uint64_t*>(kr + dk * 16 + g * 4);
                 timely_shortx4 k_reg;
                 __builtin_memcpy(&k_reg, &v64, 8);
@@ -1090,7 +1094,7 @@ __global__ void timely_flash_prefill_gqa_fused_bf16(
         // 3. Causal mask + scale + warp-local 2-shuffle online softmax in registers
         float m_tile = m_i;
         #pragma unroll
-        for (int t = 0; t < 2; ++t) {
+        for (int t = 0; t < NT; ++t) {
             #pragma unroll
             for (int r = 0; r < 4; ++r) {
                 int kv_pos = kb + t * 16 + g + r * 4;
@@ -1104,13 +1108,13 @@ __global__ void timely_flash_prefill_gqa_fused_bf16(
 
         float alpha = (m_i > -1e29f) ? __expf(m_i - m_tile) : 0.0f;
         #pragma unroll
-        for (int d = 0; d < 8; ++d) {
+        for (int d = 0; d < DK_TILES; ++d) {
             o_acc[d][0] *= alpha; o_acc[d][1] *= alpha; o_acc[d][2] *= alpha; o_acc[d][3] *= alpha;
         }
         float p_sum = 0.0f;
-        timely_shortx4 p_reg[2];
+        timely_shortx4 p_reg[NT];
         #pragma unroll
-        for (int t = 0; t < 2; ++t) {
+        for (int t = 0; t < NT; ++t) {
             #pragma unroll
             for (int r = 0; r < 4; ++r) {
                 float p = (s_acc[t][r] > -1e29f) ? __expf(s_acc[t][r] - m_tile) : 0.0f;
@@ -1125,10 +1129,10 @@ __global__ void timely_flash_prefill_gqa_fused_bf16(
 
         // 4. O += P @ V directly using matched permuted k = g + r*4 (ZERO shuffles!)
         #pragma unroll
-        for (int t = 0; t < 2; ++t) {
+        for (int t = 0; t < NT; ++t) {
             int vr0 = t * 16 + g;
             #pragma unroll
-            for (int d = 0; d < 8; ++d) {
+            for (int d = 0; d < DK_TILES; ++d) {
                 int d_col = d * 16 + row_in_w;
                 timely_shortx4 v_reg;
                 v_reg[0] = V_lds[(vr0 +  0) * LDS_STRIDE + d_col];
@@ -1143,12 +1147,12 @@ __global__ void timely_flash_prefill_gqa_fused_bf16(
         __syncthreads();
     }
 
-    // 5. Normalize & write O[q_off + q_local, hq, 0..127] ONCE to global HBM
+    // 5. Normalize & write O[q_off + q_local, hq, 0..DH-1] ONCE to global HBM
     if (q_local < M_q) {
         float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
         short* Op = reinterpret_cast<short*>(o_out) + ((int64_t)(q_off + q_local) * Hq + hq) * DH;
         #pragma unroll
-        for (int d = 0; d < 8; ++d) {
+        for (int d = 0; d < DK_TILES; ++d) {
             Op[d * 16 + g +  0] = timely_f32_to_bf16_s(o_acc[d][0] * inv_l);
             Op[d * 16 + g +  4] = timely_f32_to_bf16_s(o_acc[d][1] * inv_l);
             Op[d * 16 + g +  8] = timely_f32_to_bf16_s(o_acc[d][2] * inv_l);
@@ -1158,7 +1162,7 @@ __global__ void timely_flash_prefill_gqa_fused_bf16(
 }
 
 #ifdef TIMELY_HIP_RT_HPP
-/* Host launcher: 1 single kernel launch per layer for Dh=128 causal GQA FlashAttention-2 (ZERO HBM scratch!). */
+/* Host launcher: 1 single kernel launch per layer for Dh=128 or Dh=256 causal GQA FlashAttention-2 (ZERO HBM scratch!). */
 inline void timely_run_flash_prefill_gqa_bf16(
     hipStream_t stream,
     hipblasHandle_t /*blas*/,
@@ -1172,10 +1176,16 @@ inline void timely_run_flash_prefill_gqa_bf16(
     int Hq, int Hk, int Dh, int block_size, float sm_scale
 ) {
     if (M_q <= 0) return;
+    dim3 grid((M_q + 63) / 64, Hq);
     if (Dh == 128) {
-        dim3 grid((M_q + 63) / 64, Hq);
         hipLaunchKernelGGL(
-            timely_flash_prefill_gqa_fused_bf16, grid, dim3(256), 0, stream,
+            (timely_flash_prefill_gqa_fused_bf16<128, 32>), grid, dim3(256), 0, stream,
+            q_in, k_cache_layer, v_cache_layer, block_table_r, o_out,
+            q_off, M_q, q_pos_start, Hq, Hk, block_size, sm_scale
+        );
+    } else if (Dh == 256) {
+        hipLaunchKernelGGL(
+            (timely_flash_prefill_gqa_fused_bf16<256, 16>), grid, dim3(256), 0, stream,
             q_in, k_cache_layer, v_cache_layer, block_table_r, o_out,
             q_off, M_q, q_pos_start, Hq, Hk, block_size, sm_scale
         );

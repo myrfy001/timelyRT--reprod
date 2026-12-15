@@ -1,28 +1,87 @@
-"""L3 Host IR -> Pure-Library Real-Weight 64-Layer Hybrid Qwen3.5-27B C++20/HIP Engine (Audit #3).
+"""L3 Host IR -> AST-Driven Pure-Library 64-Layer Hybrid Qwen3.5-27B C++20/HIP Engine (Round 3 P1-4).
 
-Compiles `qwen35_hybrid.py` into a standalone `.so` (`libtimely_engine.so`) executing ALL 64 layers
-of `/models/Qwen3.8-27B` natively in C++20/HIP (ZERO PyTorch/HuggingFace forward calls!):
-  - 48 GatedDeltaNet linear layers (`l % 4 != 3`):
-      * Register-resident `timely_hybrid_gated_deltanet_bf16` (128 VGPRs/thread -> 0 intermediate HBM
-        traffic on S[48, 128, 128] across the entire prefill chunk!), fused with Q/K L2-norm,
-        softplus decay, and `Qwen3_5RMSNormGated`.
-      * `ring(4)` causal conv1d + SiLU (`timely_hybrid_causal_conv1d_silu_bf16`).
-      * `singleton_snap` GPU-side D2D snapshot clone (`timely_hybrid_snapshot_slot`).
-  - 16 Full-Attention layers (`l % 4 == 3`):
-      * Gemma-style `(1 + w)` RMSNorm (`timely_hybrid_rms_norm_1p_bf16`).
-      * Gated `q_proj` (`[Hq, 2*Dh] -> q + gate`), Partial NeoX RoPE (`rotary_dim=64`, `theta=1e7`),
-        `paged(16)` KV cache (ONLY 16 layers!), Matrix-Core FlashAttention-2 prefill + Split-K decode,
-        and sigmoid output gating (`attn_out *= sigmoid(gate)`).
+Compiles `qwen35_hybrid.py` directly from `L3HostIR.layer_blocks` into a standalone `.so`
+(`libtimely_engine.so`) executing ALL 64 layers of `/models/Qwen3.8-27B` natively in C++20/HIP:
+  - AST-driven layer schedule & kernel selection (`HCFG_IS_FULL[]`, activation kernel `silu_mul`/`gelu_mul`,
+    merged vs separate `gate_proj`/`up_proj`, `qk_norm`, `conv1d_ring` all derived from `host_ir.layer_blocks`).
+  - Real dynamic free-block `paged(16)` KV allocator with reference counting (zero hardcoded slot arithmetic).
+  - Automatic token-hash 3-state Prefix Cache: automatically matches cached prefix hashes, clones GPU
+    `singleton_snap` (`RecState`) + `ring(4)` (`ConvState`), and zero-copy shares `paged(16)` KV blocks.
+  - Multi-request batched decode (`B >= 1`) across both 48 GatedDeltaNet linear layers and 16 Full-Attn layers.
+  - Single-kernel on-chip Matrix-Core `DH=256` FlashAttention-2 prefill (`0 MiB` global HBM scratch).
 """
 
 from __future__ import annotations
 
+from typing import Any, Dict, List
+
 from timelyrt.ir.l3_host import L3HostIR
+
+
+def _inspect_hybrid_ir(host_ir: L3HostIR) -> Dict[str, Any]:
+    mc = host_ir.model_config
+    L = int(mc.get("L", 64))
+    full_indices: List[int] = []
+    lin_indices: List[int] = []
+    full_ops: List[str] = []
+    lin_ops: List[str] = []
+
+    for blk in host_ir.layer_blocks:
+        ltype = blk.get("layer_type", "")
+        idxs = [int(i) for i in blk.get("layer_indices", [])]
+        ops: List[str] = []
+        for o in blk.get("ops", []):
+            oname = str(o.get("op_name", ""))
+            if oname:
+                ops.append(oname)
+            for fo in o.get("fused_ops", []):
+                if fo:
+                    ops.append(str(fo))
+        if ltype == "linear_attention":
+            lin_indices.extend(idxs)
+            lin_ops.extend(ops)
+        else:
+            full_indices.extend(idxs)
+            full_ops.extend(ops)
+
+    if not full_indices and not lin_indices:
+        interval = int(mc.get("FULL_ATTN_INTERVAL", 4))
+        full_indices = [i for i in range(L) if (i + 1) % interval == 0]
+        lin_indices = [i for i in range(L) if (i + 1) % interval != 0]
+
+    full_set = set(full_indices)
+    all_ops = full_ops + lin_ops
+    use_gelu = any("gelu" in op for op in all_ops)
+    merge_gate_up = (
+        any("gate_up" in op for op in all_ops)
+        or (host_ir.timeof_policy != "no_fusion")
+    )
+    if host_ir.timeof_policy == "no_fusion":
+        merge_gate_up = False
+    has_qk_norm = (not full_ops) or any(("q_norm" in op or "qk_norm" in op) for op in full_ops)
+    has_conv1d = (not lin_ops) or any("conv1d" in op for op in lin_ops)
+
+    return {
+        "L": L,
+        "full_indices": sorted(full_set),
+        "lin_indices": sorted(i for i in range(L) if i not in full_set),
+        "is_full_arr": [1 if i in full_set else 0 for i in range(L)],
+        "use_gelu": use_gelu,
+        "act_kernel": "timely_fused_gelu_mul_bf16" if use_gelu else "timely_fused_silu_mul_bf16",
+        "merge_gate_up": merge_gate_up,
+        "has_qk_norm": has_qk_norm,
+        "has_conv1d": has_conv1d,
+        "full_ops": full_ops,
+        "lin_ops": lin_ops,
+    }
 
 
 def emit_hybrid_engine_cpp(host_ir: L3HostIR) -> str:
     mc = host_ir.model_config
-    L = int(mc.get("L", 64))
+    spec = _inspect_hybrid_ir(host_ir)
+    L = spec["L"]
+    L_full = len(spec["full_indices"])
+    L_lin = len(spec["lin_indices"])
     D = int(mc.get("D", 5120))
     I = int(mc.get("I", 17408))
     V = int(mc.get("V", 248320))
@@ -38,9 +97,36 @@ def emit_hybrid_engine_cpp(host_ir: L3HostIR) -> str:
     conv_k = int(mc.get("conv_k", 4))
     rms_eps = float(mc.get("RMS_EPS", 1e-6))
 
-    return f'''// Auto-generated by TimelyRT L3 Host IR -> Pure-Library 64-Layer Hybrid Qwen3.5-27B Engine (Audit #3)
-// Module: {host_ir.module_name} | Arch: {host_ir.model_arch}
-// 48 GatedDeltaNet linear layers (`singleton_snap` + `ring(4)`) + 16 Full-Attn layers (`paged(16)`)
+    is_full_init = ", ".join("true" if x else "false" for x in spec["is_full_arr"])
+    act_kernel = spec["act_kernel"]
+    merge_gate_up_int = 1 if spec["merge_gate_up"] else 0
+    has_qk_norm_int = 1 if spec["has_qk_norm"] else 0
+    has_conv1d_int = 1 if spec["has_conv1d"] else 0
+    full_ops_str = ", ".join(spec["full_ops"][:24])
+    lin_ops_str = ", ".join(spec["lin_ops"][:24])
+
+    if spec["merge_gate_up"]:
+        ffn_gemm_emit = f'''gemm(M_cur, 2 * HCFG_I, HCFG_D, act_norm, lw.gate_up_w, act_gate_up);
+                hipLaunchKernelGGL({act_kernel}, dim3(M_cur), dim3(BLOCK_THREADS), 0, s_comp,
+                    act_gate_up, act_silu, M_cur, HCFG_I);'''
+        ffn_weight_load = '''uint64_t gu_b = 0;
+            lw.gate_up_w = (hip_bfloat16*)loader.load_merged_rows_to_device(
+                {p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight"}, gu_b);'''
+    else:
+        ffn_gemm_emit = f'''gemm(M_cur, HCFG_I, HCFG_D, act_norm, lw.gate_proj, act_gate_up);
+                gemm(M_cur, HCFG_I, HCFG_D, act_norm, lw.up_proj, act_gate_up + (size_t)M_cur * HCFG_I);
+                hipLaunchKernelGGL(timely_hybrid_split_act_mul_bf16, dim3(M_cur), dim3(BLOCK_THREADS), 0, s_comp,
+                    act_gate_up, act_gate_up + (size_t)M_cur * HCFG_I, act_silu, M_cur, HCFG_I, {1 if spec["use_gelu"] else 0});'''
+        ffn_weight_load = '''lw.gate_proj = (hip_bfloat16*)loader.load_to_device(p + "mlp.gate_proj.weight", (uint64_t)HCFG_I * HCFG_D * 2);
+            lw.up_proj = (hip_bfloat16*)loader.load_to_device(p + "mlp.up_proj.weight", (uint64_t)HCFG_I * HCFG_D * 2);'''
+
+    return f'''// Auto-generated by TimelyRT L3 Host IR -> AST-Driven Pure-Library 64-Layer Hybrid Engine (Round 3 P1-4)
+// Module: {host_ir.module_name} | Arch: {host_ir.model_arch} | Policy: {host_ir.timeof_policy}
+// Lowered AST Full-Attn Layers ({L_full}): {spec["full_indices"]}
+// Lowered AST Full-Attn Ops: {full_ops_str}
+// Lowered AST Linear-Attn Layers ({L_lin}): {spec["lin_indices"][:8]}...
+// Lowered AST Linear-Attn Ops: {lin_ops_str}
+// Lowered AST Activation: {act_kernel} | MergeGateUp={merge_gate_up_int} | QKNorm={has_qk_norm_int} | Conv1D={has_conv1d_int}
 
 #include <hip/hip_runtime.h>
 #include <hip/hip_bfloat16.h>
@@ -63,8 +149,9 @@ using namespace timelyrt;
 using namespace timelyrt_kernels;
 
 static constexpr int HCFG_L = {L};
-static constexpr int HCFG_L_FULL = 16;
-static constexpr int HCFG_L_LIN = 48;
+static constexpr int HCFG_L_FULL = {L_full};
+static constexpr int HCFG_L_LIN = {L_lin};
+static constexpr bool HCFG_IS_FULL[HCFG_L] = {{ {is_full_init} }};
 static constexpr int HCFG_D = {D};
 static constexpr int HCFG_I = {I};
 static constexpr int HCFG_V = {V};
@@ -77,12 +164,38 @@ static constexpr int HCFG_HK_LIN = {hk_lin};
 static constexpr int HCFG_HV_LIN = {hv_lin};
 static constexpr int HCFG_DK_LIN = {dk_lin};
 static constexpr int HCFG_DV_LIN = {dv_lin};
-static constexpr int HCFG_QKV_LIN = 2 * HCFG_HK_LIN * HCFG_DK_LIN + HCFG_HV_LIN * HCFG_DV_LIN; // 10240
+static constexpr int HCFG_QKV_LIN = 2 * HCFG_HK_LIN * HCFG_DK_LIN + HCFG_HV_LIN * HCFG_DV_LIN;
 static constexpr int HCFG_CONV_K = {conv_k};
 static constexpr int HCFG_BLOCK_SIZE = 16;
 static constexpr float HCFG_RMS_EPS = {rms_eps}f;
+static constexpr int HCFG_MERGE_GATE_UP = {merge_gate_up_int};
+static constexpr int HCFG_HAS_QK_NORM = {has_qk_norm_int};
+static constexpr int HCFG_HAS_CONV1D = {has_conv1d_int};
+static constexpr int HCFG_MAX_BATCH = 16;
+static constexpr int HCFG_MAX_PREFIX_ENTRIES = 64;
 
 // --- Qwen3.5 Native Hybrid HIP Kernels ---
+
+__global__ void timely_hybrid_split_act_mul_bf16(
+    const hip_bfloat16* __restrict__ gate,
+    const hip_bfloat16* __restrict__ up,
+    hip_bfloat16* __restrict__ out,
+    int M, int I, int use_gelu
+) {{
+    int tok = blockIdx.x;
+    if (tok >= M) return;
+    const hip_bfloat16* g = gate + (int64_t)tok * I;
+    const hip_bfloat16* u = up + (int64_t)tok * I;
+    hip_bfloat16* o = out + (int64_t)tok * I;
+    for (int i = threadIdx.x; i < I; i += blockDim.x) {{
+        float gv = bf16_to_f32(g[i]);
+        float uv = bf16_to_f32(u[i]);
+        float act = use_gelu
+            ? (0.5f * gv * (1.0f + tanhf(0.7978845608f * (gv + 0.044715f * gv * gv * gv))))
+            : (gv / (1.0f + expf(-gv)));
+        o[i] = f32_to_bf16(act * uv);
+    }}
+}}
 
 /* Gemma-style (1 + w) RMSNorm used by Qwen3_5RMSNorm */
 __global__ void timely_hybrid_rms_norm_1p_bf16(
@@ -155,17 +268,17 @@ __global__ void timely_hybrid_res_rms_norm_1p_bf16(
     }}
 }}
 
-/* Qwen3.5 Full-Attn: split q_proj [M, Hq, 2*Dh] -> q + gate, apply (1+w) q_norm/k_norm + Partial NeoX RoPE (64/256) + KV store */
+/* Qwen3.5 Full-Attn: split q_proj [M, Hq, 2*Dh] -> q + gate, optional (1+w) q_norm/k_norm + Partial NeoX RoPE + KV store */
 __global__ void timely_hybrid_full_qk_rope_kv_bf16(
-    const hip_bfloat16* __restrict__ qg_in,   // [M, Hq * 2 * Dh]
-    const hip_bfloat16* __restrict__ k_in,    // [M, Hk * Dh]
-    const hip_bfloat16* __restrict__ v_in,    // [M, Hk * Dh]
-    const hip_bfloat16* __restrict__ q_norm_w,// [Dh]
-    const hip_bfloat16* __restrict__ k_norm_w,// [Dh]
+    const hip_bfloat16* __restrict__ qg_in,
+    const hip_bfloat16* __restrict__ k_in,
+    const hip_bfloat16* __restrict__ v_in,
+    const hip_bfloat16* __restrict__ q_norm_w,
+    const hip_bfloat16* __restrict__ k_norm_w,
     const int32_t* __restrict__ positions,
     const int32_t* __restrict__ slots,
-    hip_bfloat16* __restrict__ q_out,         // [M, Hq, Dh]
-    hip_bfloat16* __restrict__ gate_out,      // [M, Hq, Dh]
+    hip_bfloat16* __restrict__ q_out,
+    hip_bfloat16* __restrict__ gate_out,
     hip_bfloat16* __restrict__ k_cache_layer,
     hip_bfloat16* __restrict__ v_cache_layer,
     int M
@@ -189,12 +302,14 @@ __global__ void timely_hybrid_full_qk_rope_kv_bf16(
             sq = fmaf(v, v, sq);
             dst_g[d] = src_g[d];
         }}
-        float tot = block_reduce_sum(sq, smem);
-        __shared__ float inv;
-        if (tid == 0) inv = rsqrtf(tot / (float)HCFG_DH + HCFG_RMS_EPS);
-        __syncthreads();
-        for (int d = tid; d < HCFG_DH; d += blockDim.x) {{
-            buf[d] = buf[d] * inv * (1.0f + bf16_to_f32(q_norm_w[d]));
+        if constexpr (HCFG_HAS_QK_NORM != 0) {{
+            float tot = block_reduce_sum(sq, smem);
+            __shared__ float inv;
+            if (tid == 0) inv = rsqrtf(tot / (float)HCFG_DH + HCFG_RMS_EPS);
+            __syncthreads();
+            for (int d = tid; d < HCFG_DH; d += blockDim.x) {{
+                buf[d] = buf[d] * inv * (1.0f + bf16_to_f32(q_norm_w[d]));
+            }}
         }}
         __syncthreads();
         hip_bfloat16* dst_q = q_out + ((int64_t)tok * HCFG_HQ + h) * HCFG_DH;
@@ -218,12 +333,14 @@ __global__ void timely_hybrid_full_qk_rope_kv_bf16(
             buf[d] = v;
             sq = fmaf(v, v, sq);
         }}
-        float tot = block_reduce_sum(sq, smem);
-        __shared__ float inv;
-        if (tid == 0) inv = rsqrtf(tot / (float)HCFG_DH + HCFG_RMS_EPS);
-        __syncthreads();
-        for (int d = tid; d < HCFG_DH; d += blockDim.x) {{
-            buf[d] = buf[d] * inv * (1.0f + bf16_to_f32(k_norm_w[d]));
+        if constexpr (HCFG_HAS_QK_NORM != 0) {{
+            float tot = block_reduce_sum(sq, smem);
+            __shared__ float inv;
+            if (tid == 0) inv = rsqrtf(tot / (float)HCFG_DH + HCFG_RMS_EPS);
+            __syncthreads();
+            for (int d = tid; d < HCFG_DH; d += blockDim.x) {{
+                buf[d] = buf[d] * inv * (1.0f + bf16_to_f32(k_norm_w[d]));
+            }}
         }}
         __syncthreads();
         int slot = slots[tok];
@@ -244,7 +361,7 @@ __global__ void timely_hybrid_full_qk_rope_kv_bf16(
     }}
 }}
 
-/* Apply sigmoid output gate to Full-Attention output: out[i] *= sigmoid(gate[i]) */
+/* Apply sigmoid output gate to Full-Attention output */
 __global__ void timely_hybrid_attn_gate_bf16(
     hip_bfloat16* __restrict__ attn_out,
     const hip_bfloat16* __restrict__ gate,
@@ -257,11 +374,11 @@ __global__ void timely_hybrid_attn_gate_bf16(
     attn_out[idx] = f32_to_bf16(a / (1.0f + expf(-g)));
 }}
 
-/* Ring(4) Causal Depthwise Conv1D + SiLU updating conv_state[C, 4] in-place for M sequential tokens */
+/* Ring(4) Causal Depthwise Conv1D + SiLU for sequential M-token prefill of a single slot */
 __global__ void timely_hybrid_causal_conv1d_silu_bf16(
-    hip_bfloat16* __restrict__ qkv,          // [M, C] in-place
-    hip_bfloat16* __restrict__ conv_state,   // [C, 4] (oldest..newest)
-    const hip_bfloat16* __restrict__ conv_w, // [C, 4]
+    hip_bfloat16* __restrict__ qkv,
+    hip_bfloat16* __restrict__ conv_state,
+    const hip_bfloat16* __restrict__ conv_w,
     int M, int C
 ) {{
     int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -278,7 +395,7 @@ __global__ void timely_hybrid_causal_conv1d_silu_bf16(
         float x = bf16_to_f32(qkv[(int64_t)t * C + c]);
         s0 = s1; s1 = s2; s2 = s3; s3 = x;
         float y = s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3;
-        y = y / (1.0f + expf(-y)); // SiLU
+        y = y / (1.0f + expf(-y));
         qkv[(int64_t)t * C + c] = f32_to_bf16(y);
     }}
     conv_state[c * 4 + 0] = f32_to_bf16(s0);
@@ -287,35 +404,64 @@ __global__ void timely_hybrid_causal_conv1d_silu_bf16(
     conv_state[c * 4 + 3] = f32_to_bf16(s3);
 }}
 
-/* Register-Resident GatedDeltaNet Recurrence + Fused L2Norm + Qwen3_5RMSNormGated (1 block per v-head, 128 threads!) */
+/* Batched Ring(4) Causal Conv1D + SiLU across B concurrent decode requests (1 step each) */
+__global__ void timely_hybrid_causal_conv1d_silu_batched_bf16(
+    hip_bfloat16* __restrict__ qkv,         // [B, C]
+    hip_bfloat16* __restrict__ conv_pool,   // [num_slots, L_lin, C, 4]
+    const int32_t* __restrict__ slot_ids,   // [B]
+    const hip_bfloat16* __restrict__ conv_w,// [C, 4]
+    size_t conv_slot_elems, int lin_idx, int B, int C
+) {{
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    int b = blockIdx.y;
+    if (c >= C || b >= B) return;
+    int sid = slot_ids[b];
+    hip_bfloat16* cs = conv_pool + (size_t)sid * conv_slot_elems + (size_t)lin_idx * C * 4;
+    float w0 = bf16_to_f32(conv_w[c * 4 + 0]);
+    float w1 = bf16_to_f32(conv_w[c * 4 + 1]);
+    float w2 = bf16_to_f32(conv_w[c * 4 + 2]);
+    float w3 = bf16_to_f32(conv_w[c * 4 + 3]);
+    float s0 = bf16_to_f32(cs[c * 4 + 1]);
+    float s1 = bf16_to_f32(cs[c * 4 + 2]);
+    float s2 = bf16_to_f32(cs[c * 4 + 3]);
+    float s3 = bf16_to_f32(qkv[(int64_t)b * C + c]);
+    float y = s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3;
+    y = y / (1.0f + expf(-y));
+    qkv[(int64_t)b * C + c] = f32_to_bf16(y);
+    cs[c * 4 + 0] = f32_to_bf16(s0);
+    cs[c * 4 + 1] = f32_to_bf16(s1);
+    cs[c * 4 + 2] = f32_to_bf16(s2);
+    cs[c * 4 + 3] = f32_to_bf16(s3);
+}}
+
+/* Register-Resident GatedDeltaNet Recurrence for sequential M-token prefill (1 block per v-head) */
 __global__ void timely_hybrid_gated_deltanet_bf16(
-    const hip_bfloat16* __restrict__ qkv,    // [M, 10240] = [Q:2048 | K:2048 | V:6144]
-    const hip_bfloat16* __restrict__ z_in,   // [M, 48 * 128]
-    const hip_bfloat16* __restrict__ a_in,   // [M, 48]
-    const hip_bfloat16* __restrict__ b_in,   // [M, 48]
-    const hip_bfloat16* __restrict__ A_log,  // [48]
-    const hip_bfloat16* __restrict__ dt_bias,// [48]
-    const hip_bfloat16* __restrict__ norm_w, // [128]
-    float* __restrict__ rec_state,           // [48, 128, 128] FP32
-    hip_bfloat16* __restrict__ out,          // [M, 48 * 128]
+    const hip_bfloat16* __restrict__ qkv,
+    const hip_bfloat16* __restrict__ z_in,
+    const hip_bfloat16* __restrict__ a_in,
+    const hip_bfloat16* __restrict__ b_in,
+    const hip_bfloat16* __restrict__ A_log,
+    const hip_bfloat16* __restrict__ dt_bias,
+    const hip_bfloat16* __restrict__ norm_w,
+    float* __restrict__ rec_state,
+    hip_bfloat16* __restrict__ out,
     int M
 ) {{
     int hv = blockIdx.x;
-    int dv = threadIdx.x; // 0..127
+    int dv = threadIdx.x;
     if (hv >= HCFG_HV_LIN || dv >= HCFG_DV_LIN) return;
     int hk = hv / (HCFG_HV_LIN / HCFG_HK_LIN);
 
     __shared__ float sq[128], sk[128], smem[4], s_gexp, s_beta;
     float* state_hv = rec_state + (int64_t)hv * 128 * 128;
 
-    // Load column dv of S[128, 128] into VGPRs ONCE for the entire M-token chunk!
     float s_col[128];
     for (int dk = 0; dk < 128; ++dk) s_col[dk] = state_hv[dk * 128 + dv];
 
     float neg_exp_A = -expf(bf16_to_f32(A_log[hv]));
     float dt_b = bf16_to_f32(dt_bias[hv]);
     float nw = bf16_to_f32(norm_w[dv]);
-    constexpr float Q_SCALE = 0.08838834764831845f; // 1 / sqrt(128)
+    constexpr float Q_SCALE = 0.08838834764831845f;
 
     for (int t = 0; t < M; ++t) {{
         const hip_bfloat16* row = qkv + (int64_t)t * HCFG_QKV_LIN;
@@ -323,7 +469,6 @@ __global__ void timely_hybrid_gated_deltanet_bf16(
         float kv = bf16_to_f32(row[2048 + hk * 128 + dv]);
         float vv = bf16_to_f32(row[4096 + hv * 128 + dv]);
 
-        // L2-normalize q & k with eps=1e-6 (matches torch_recurrent_gated_delta_rule)
         float q_sq = block_reduce_sum(qv * qv, smem);
         __syncthreads();
         if (dv == 0) smem[2] = rsqrtf(q_sq + 1e-6f) * Q_SCALE;
@@ -359,7 +504,6 @@ __global__ void timely_hybrid_gated_deltanet_bf16(
             yv = fmaf(s_col[dk], sq[dk], yv);
         }}
 
-        // Fused Qwen3_5RMSNormGated(y, z): weight * rms_norm(y) * silu(z)
         float y_sq = block_reduce_sum(yv * yv, smem);
         __syncthreads();
         if (dv == 0) smem[2] = rsqrtf(y_sq / 128.0f + HCFG_RMS_EPS);
@@ -371,15 +515,95 @@ __global__ void timely_hybrid_gated_deltanet_bf16(
         __syncthreads();
     }}
 
-    // Write final S column back to HBM ONCE!
     for (int dk = 0; dk < 128; ++dk) state_hv[dk * 128 + dv] = s_col[dk];
+}}
+
+/* Batched GatedDeltaNet Decode Step across B concurrent requests: grid=(HCFG_HV_LIN, B), block=(128) */
+__global__ void timely_hybrid_gated_deltanet_batched_bf16(
+    const hip_bfloat16* __restrict__ qkv,
+    const hip_bfloat16* __restrict__ z_in,
+    const hip_bfloat16* __restrict__ a_in,
+    const hip_bfloat16* __restrict__ b_in,
+    const hip_bfloat16* __restrict__ A_log,
+    const hip_bfloat16* __restrict__ dt_bias,
+    const hip_bfloat16* __restrict__ norm_w,
+    float* __restrict__ rec_pool,
+    const int32_t* __restrict__ slot_ids,
+    size_t rec_slot_elems, int lin_idx,
+    hip_bfloat16* __restrict__ out,
+    int B
+) {{
+    int hv = blockIdx.x;
+    int b = blockIdx.y;
+    int dv = threadIdx.x;
+    if (hv >= HCFG_HV_LIN || b >= B || dv >= HCFG_DV_LIN) return;
+    int hk = hv / (HCFG_HV_LIN / HCFG_HK_LIN);
+    int sid = slot_ids[b];
+
+    __shared__ float sq[128], sk[128], smem[4], s_gexp, s_beta;
+    float* state_hv = rec_pool + (size_t)sid * rec_slot_elems
+        + ((size_t)lin_idx * HCFG_HV_LIN + hv) * 128 * 128;
+
+    const hip_bfloat16* row = qkv + (int64_t)b * HCFG_QKV_LIN;
+    float qv = bf16_to_f32(row[hk * 128 + dv]);
+    float kv = bf16_to_f32(row[2048 + hk * 128 + dv]);
+    float vv = bf16_to_f32(row[4096 + hv * 128 + dv]);
+
+    constexpr float Q_SCALE = 0.08838834764831845f;
+    float q_sq = block_reduce_sum(qv * qv, smem);
+    __syncthreads();
+    if (dv == 0) smem[2] = rsqrtf(q_sq + 1e-6f) * Q_SCALE;
+    __syncthreads();
+    sq[dv] = qv * smem[2];
+
+    float k_sq = block_reduce_sum(kv * kv, smem);
+    __syncthreads();
+    if (dv == 0) {{
+        smem[3] = rsqrtf(k_sq + 1e-6f);
+        float neg_exp_A = -expf(bf16_to_f32(A_log[hv]));
+        float x = bf16_to_f32(a_in[b * HCFG_HV_LIN + hv]) + bf16_to_f32(dt_bias[hv]);
+        float sp = (x > 20.0f) ? x : log1pf(expf(x));
+        s_gexp = expf(neg_exp_A * sp);
+        float bv = bf16_to_f32(b_in[b * HCFG_HV_LIN + hv]);
+        s_beta = 1.0f / (1.0f + expf(-bv));
+    }}
+    __syncthreads();
+    sk[dv] = kv * smem[3];
+    __syncthreads();
+
+    float gexp = s_gexp, beta = s_beta;
+    float s_col[128];
+    float kv_mem = 0.0f;
+    #pragma unroll 4
+    for (int dk = 0; dk < 128; ++dk) {{
+        float sv = state_hv[dk * 128 + dv] * gexp;
+        s_col[dk] = sv;
+        kv_mem = fmaf(sv, sk[dk], kv_mem);
+    }}
+    float delta = (vv - kv_mem) * beta;
+    float yv = 0.0f;
+    #pragma unroll 4
+    for (int dk = 0; dk < 128; ++dk) {{
+        float sv = fmaf(sk[dk], delta, s_col[dk]);
+        state_hv[dk * 128 + dv] = sv;
+        yv = fmaf(sv, sq[dk], yv);
+    }}
+
+    float y_sq = block_reduce_sum(yv * yv, smem);
+    __syncthreads();
+    if (dv == 0) smem[2] = rsqrtf(y_sq / 128.0f + HCFG_RMS_EPS);
+    __syncthreads();
+    float yn = bf16_to_f32(f32_to_bf16(yv * smem[2])) * bf16_to_f32(norm_w[dv]);
+    float zv = bf16_to_f32(z_in[(int64_t)b * HCFG_HV_LIN * 128 + hv * 128 + dv]);
+    float z_silu = zv / (1.0f + expf(-zv));
+    out[(int64_t)b * HCFG_HV_LIN * 128 + hv * 128 + dv] = f32_to_bf16(yn * z_silu);
 }}
 
 struct HybridLayerWeights {{
     bool is_full = false;
-    int sub_idx = 0; // 0..15 for full, 0..47 for linear
+    int sub_idx = 0;
     hip_bfloat16 *in_norm = nullptr, *post_norm = nullptr;
-    hip_bfloat16 *gate_up_w = nullptr, *down_proj = nullptr;
+    hip_bfloat16 *gate_up_w = nullptr, *gate_proj = nullptr, *up_proj = nullptr, *down_proj = nullptr;
     // Full attention
     hip_bfloat16 *q_proj = nullptr, *k_proj = nullptr, *v_proj = nullptr;
     hip_bfloat16 *q_norm = nullptr, *k_norm = nullptr, *o_proj = nullptr;
@@ -387,6 +611,24 @@ struct HybridLayerWeights {{
     hip_bfloat16 *in_proj_qkv = nullptr, *in_proj_z = nullptr, *in_proj_a = nullptr, *in_proj_b = nullptr;
     hip_bfloat16 *conv1d_w = nullptr, *A_log = nullptr, *dt_bias = nullptr, *lin_norm = nullptr, *out_proj = nullptr;
 }};
+
+struct HybridPrefixEntry {{
+    bool valid = false;
+    uint64_t hash = 0;
+    int prefix_len = 0;
+    int snap_slot = -1;
+    std::vector<int32_t> kv_blocks;
+    std::vector<int32_t> prefix_toks;
+}};
+
+static inline uint64_t hash_prefix_tokens(const int32_t* toks, int n) {{
+    uint64_t h = 14695981039346656037ULL;
+    for (int i = 0; i < n; ++i) {{
+        h ^= (uint64_t)(uint32_t)toks[i];
+        h *= 1099511628211ULL;
+    }}
+    return h;
+}}
 
 struct TimelyHybridHandle {{
     int dev_id = 0;
@@ -399,9 +641,18 @@ struct TimelyHybridHandle {{
     HybridLayerWeights layers[HCFG_L];
 
     int max_toks = 1024;
-    int num_linear_slots = 8;
-    int num_kv_blocks = 2048; // 32,768 KV tokens across 16 full layers!
+    int num_linear_slots = 12;
+    int num_kv_blocks = 2048;
     int max_blocks_per_req = 256;
+    int snap_boundary = 1024; // Auto-snapshot shared prefixes at 1024-token boundary
+
+    // Dynamic free-block paged KV allocator + linear slot pool + 3-state Prefix Cache
+    std::vector<int32_t> free_kv_blocks;
+    std::vector<int32_t> kv_refcount;
+    std::vector<int32_t> free_lin_slots;
+    std::vector<HybridPrefixEntry> prefix_cache;
+    int total_prefix_hits = 0;
+    int total_prefix_snaps = 0;
 
     // Physical HBM telemetry (measured via hipMemGetInfo!)
     uint64_t phys_weights_bytes = 0, phys_work_bytes = 0, phys_state_pool_bytes = 0;
@@ -416,9 +667,9 @@ struct TimelyHybridHandle {{
     hip_bfloat16 *act_sample_h = nullptr, *act_logits = nullptr;
 
     // Heterogeneous 3-State Pool:
-    //   1. `paged(16)` KV cache for ONLY 16 full-attention layers
-    //   2. `ring(4)` conv_state [num_linear_slots, 48, 10240, 4] BF16
-    //   3. `singleton_snap` rec_state [num_linear_slots, 48, 48, 128, 128] FP32
+    //   1. `paged(16)` KV cache for ONLY Full-Attention layers
+    //   2. `ring(4)` conv_state [num_linear_slots, L_lin, 10240, 4] BF16
+    //   3. `singleton_snap` rec_state [num_linear_slots, L_lin, 48, 128, 128] FP32
     hip_bfloat16 *d_k_cache = nullptr, *d_v_cache = nullptr;
     hip_bfloat16 *d_conv_states = nullptr;
     float *d_rec_states = nullptr;
@@ -426,6 +677,7 @@ struct TimelyHybridHandle {{
     size_t rec_slot_elems = (size_t)HCFG_L_LIN * HCFG_HV_LIN * HCFG_DK_LIN * HCFG_DV_LIN;
 
     int32_t *d_tok_ids = nullptr, *d_positions = nullptr, *d_slots = nullptr, *d_req_idx = nullptr;
+    int32_t *d_lin_slot_ids = nullptr;
     int32_t *d_block_tables = nullptr, *d_samp_rows = nullptr, *d_samp_reqs = nullptr, *d_sampled = nullptr;
 
     void gemm(int M, int N, int K, const hip_bfloat16* A, const hip_bfloat16* B, hip_bfloat16* C) {{
@@ -434,6 +686,52 @@ struct TimelyHybridHandle {{
         }} else {{
             blas_lt.gemm_bf16_nt(s_comp, blas, M, N, K, A, B, C);
         }}
+    }}
+
+    int32_t alloc_kv_block() {{
+        if (free_kv_blocks.empty()) {{
+            fprintf(stderr, "[TimelyHybrid] Out of dynamic KV blocks!\\n");
+            std::abort();
+        }}
+        int32_t blk = free_kv_blocks.back();
+        free_kv_blocks.pop_back();
+        kv_refcount[blk] = 1;
+        return blk;
+    }}
+
+    void release_kv_block(int32_t blk) {{
+        if (blk < 0 || blk >= num_kv_blocks) return;
+        if (--kv_refcount[blk] == 0) {{
+            free_kv_blocks.push_back(blk);
+        }}
+    }}
+
+    int alloc_lin_slot() {{
+        if (free_lin_slots.empty()) {{
+            fprintf(stderr, "[TimelyHybrid] Out of linear state slots!\\n");
+            std::abort();
+        }}
+        int s = free_lin_slots.back();
+        free_lin_slots.pop_back();
+        return s;
+    }}
+
+    void release_lin_slot(int s) {{
+        if (s >= 0 && s < num_linear_slots) free_lin_slots.push_back(s);
+    }}
+
+    void clear_prefix_cache() {{
+        for (auto& e : prefix_cache) {{
+            if (!e.valid) continue;
+            for (int32_t b : e.kv_blocks) release_kv_block(b);
+            if (e.snap_slot >= 0) release_lin_slot(e.snap_slot);
+            e.valid = false;
+            e.kv_blocks.clear();
+            e.prefix_toks.clear();
+            e.snap_slot = -1;
+        }}
+        total_prefix_hits = 0;
+        total_prefix_snaps = 0;
     }}
 
     void init(const std::string& model_dir, int dev, int n_lin_slots) {{
@@ -459,12 +757,10 @@ struct TimelyHybridHandle {{
         for (int l = 0; l < HCFG_L; ++l) {{
             std::string p = "model.language_model.layers." + std::to_string(l) + ".";
             auto& lw = layers[l];
-            lw.is_full = ((l % 4) == 3);
+            lw.is_full = HCFG_IS_FULL[l];
             lw.in_norm = (hip_bfloat16*)loader.load_to_device(p + "input_layernorm.weight", (uint64_t)HCFG_D * 2);
             lw.post_norm = (hip_bfloat16*)loader.load_to_device(p + "post_attention_layernorm.weight", (uint64_t)HCFG_D * 2);
-            uint64_t gu_b = 0;
-            lw.gate_up_w = (hip_bfloat16*)loader.load_merged_rows_to_device(
-                {{p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight"}}, gu_b);
+            {ffn_weight_load}
             lw.down_proj = (hip_bfloat16*)loader.load_to_device(p + "mlp.down_proj.weight", (uint64_t)HCFG_D * HCFG_I * 2);
             if (lw.is_full) {{
                 lw.sub_idx = fi++;
@@ -492,8 +788,7 @@ struct TimelyHybridHandle {{
         phys_weights_bytes = (f0 > f1) ? (f0 - f1) : 0;
         free_after_weights_bytes = f1;
 
-        // Allocate activations & FlashAttention-2 scratch
-        flash_sc.init(HCFG_HQ, HCFG_HK, HCFG_DH);
+        flash_sc.init(HCFG_HQ, HCFG_HK, HCFG_DH); // 0 bytes for single-kernel on-chip MMAC FlashAttn-2!
         size_t T = (size_t)max_toks;
         TIMELY_HIP_CHECK(hipMalloc(&act_hidden,   T * HCFG_D * 2));
         TIMELY_HIP_CHECK(hipMalloc(&act_norm,     T * HCFG_D * 2));
@@ -512,22 +807,23 @@ struct TimelyHybridHandle {{
         TIMELY_HIP_CHECK(hipMalloc(&act_gate_up,  T * 2 * HCFG_I * 2));
         TIMELY_HIP_CHECK(hipMalloc(&act_silu,     T * HCFG_I * 2));
         TIMELY_HIP_CHECK(hipMalloc(&act_down_out, T * HCFG_D * 2));
-        TIMELY_HIP_CHECK(hipMalloc(&act_sample_h, 4ULL * HCFG_D * 2));
-        TIMELY_HIP_CHECK(hipMalloc(&act_logits,   4ULL * HCFG_V * 2));
+        TIMELY_HIP_CHECK(hipMalloc(&act_sample_h, (size_t)HCFG_MAX_BATCH * HCFG_D * 2));
+        TIMELY_HIP_CHECK(hipMalloc(&act_logits,   (size_t)HCFG_MAX_BATCH * HCFG_V * 2));
         TIMELY_HIP_CHECK(hipMalloc(&d_tok_ids, T * 4));
         TIMELY_HIP_CHECK(hipMalloc(&d_positions, T * 4));
         TIMELY_HIP_CHECK(hipMalloc(&d_slots, T * 4));
         TIMELY_HIP_CHECK(hipMalloc(&d_req_idx, T * 4));
-        TIMELY_HIP_CHECK(hipMalloc(&d_block_tables, (size_t)num_linear_slots * max_blocks_per_req * 4));
-        TIMELY_HIP_CHECK(hipMalloc(&d_samp_rows, 16));
-        TIMELY_HIP_CHECK(hipMalloc(&d_samp_reqs, 16));
-        TIMELY_HIP_CHECK(hipMalloc(&d_sampled, 16));
+        TIMELY_HIP_CHECK(hipMalloc(&d_lin_slot_ids, (size_t)HCFG_MAX_BATCH * 4));
+        TIMELY_HIP_CHECK(hipMalloc(&d_block_tables, (size_t)HCFG_MAX_BATCH * max_blocks_per_req * 4));
+        TIMELY_HIP_CHECK(hipMalloc(&d_samp_rows, (size_t)HCFG_MAX_BATCH * 4));
+        TIMELY_HIP_CHECK(hipMalloc(&d_samp_reqs, (size_t)HCFG_MAX_BATCH * 4));
+        TIMELY_HIP_CHECK(hipMalloc(&d_sampled, (size_t)HCFG_MAX_BATCH * 4));
 
         size_t f2 = 0;
         TIMELY_HIP_CHECK(hipMemGetInfo(&f2, &tot));
         phys_work_bytes = (f1 > f2) ? (f1 - f2) : 0;
 
-        // Allocate Heterogeneous 3-State Pool inside remaining HBM!
+        // Allocate Heterogeneous 3-State Pool inside remaining HBM
         size_t lin_bytes = (size_t)num_linear_slots * (conv_slot_elems * 2ULL + rec_slot_elems * 4ULL);
         TIMELY_HIP_CHECK(hipMalloc(&d_conv_states, (size_t)num_linear_slots * conv_slot_elems * 2ULL));
         TIMELY_HIP_CHECK(hipMalloc(&d_rec_states,  (size_t)num_linear_slots * rec_slot_elems * 4ULL));
@@ -535,134 +831,116 @@ struct TimelyHybridHandle {{
         size_t f3 = 0;
         TIMELY_HIP_CHECK(hipMemGetInfo(&f3, &tot));
         uint64_t kv_avail = (f3 > 512ULL * 1024 * 1024) ? (f3 - 512ULL * 1024 * 1024) : (256ULL * 1024 * 1024);
-        uint64_t bytes_per_blk_16l = (uint64_t)HCFG_L_FULL * 2ULL * HCFG_BLOCK_SIZE * HCFG_HK * HCFG_DH * 2ULL;
-        num_kv_blocks = (int)std::min<uint64_t>(kv_avail / bytes_per_blk_16l, 16384ULL);
+        uint64_t bytes_per_blk_full = (uint64_t)HCFG_L_FULL * 2ULL * HCFG_BLOCK_SIZE * HCFG_HK * HCFG_DH * 2ULL;
+        num_kv_blocks = (int)std::min<uint64_t>(kv_avail / bytes_per_blk_full, 32768ULL);
         uint64_t half_kv = (uint64_t)HCFG_L_FULL * num_kv_blocks * HCFG_BLOCK_SIZE * HCFG_HK * HCFG_DH * 2ULL;
         TIMELY_HIP_CHECK(hipMalloc(&d_k_cache, half_kv));
         TIMELY_HIP_CHECK(hipMalloc(&d_v_cache, half_kv));
         size_t f4 = 0;
         TIMELY_HIP_CHECK(hipMemGetInfo(&f4, &tot));
         phys_state_pool_bytes = (f2 > f4) ? (f2 - f4) : (lin_bytes + 2ULL * half_kv);
+
+        // Initialize dynamic free-block stack, linear slot pool, and 3-state prefix cache
+        free_kv_blocks.resize(num_kv_blocks);
+        kv_refcount.assign(num_kv_blocks, 0);
+        for (int b = 0; b < num_kv_blocks; ++b) free_kv_blocks[b] = num_kv_blocks - 1 - b;
+        free_lin_slots.resize(num_linear_slots);
+        for (int s = 0; s < num_linear_slots; ++s) free_lin_slots[s] = num_linear_slots - 1 - s;
+        prefix_cache.resize(HCFG_MAX_PREFIX_ENTRIES);
     }}
 
-    void reset_slot(int slot_id) {{
-        TIMELY_HIP_CHECK(hipSetDevice(dev_id));
-        TIMELY_HIP_CHECK(hipMemsetAsync(d_conv_states + (size_t)slot_id * conv_slot_elems, 0, conv_slot_elems * 2ULL, s_comp));
-        TIMELY_HIP_CHECK(hipMemsetAsync(d_rec_states  + (size_t)slot_id * rec_slot_elems,  0, rec_slot_elems * 4ULL, s_comp));
-        // Identity block table for slot_id: slot_id * 128 .. slot_id * 128 + 127
-        std::vector<int32_t> bt(max_blocks_per_req);
-        for (int b = 0; b < max_blocks_per_req; ++b) bt[b] = (slot_id * 128 + b) % num_kv_blocks;
-        TIMELY_HIP_CHECK(hipMemcpyAsync(d_block_tables + (size_t)slot_id * max_blocks_per_req,
-                                        bt.data(), max_blocks_per_req * 4, hipMemcpyHostToDevice, s_comp));
-    }}
-
-    double snapshot_clone(int src_slot, int dst_slot, int prefix_blocks) {{
-        TIMELY_HIP_CHECK(hipSetDevice(dev_id));
-        TIMELY_HIP_CHECK(hipStreamSynchronize(s_comp));
-        double t0 = now_us();
-        // 1. GPU D2D clone of `ring(4)` conv_state + `singleton_snap` rec_state
+    void upload_req_block_table(int req_row, const std::vector<int32_t>& bt) {{
         TIMELY_HIP_CHECK(hipMemcpyAsync(
-            d_conv_states + (size_t)dst_slot * conv_slot_elems,
-            d_conv_states + (size_t)src_slot * conv_slot_elems,
-            conv_slot_elems * 2ULL, hipMemcpyDeviceToDevice, s_comp));
-        TIMELY_HIP_CHECK(hipMemcpyAsync(
-            d_rec_states + (size_t)dst_slot * rec_slot_elems,
-            d_rec_states + (size_t)src_slot * rec_slot_elems,
-            rec_slot_elems * 4ULL, hipMemcpyDeviceToDevice, s_comp));
-        // 2. Zero-copy sharing of the `prefix_blocks` paged(16) KV blocks for all 16 Full-Attn layers!
-        std::vector<int32_t> bt(max_blocks_per_req);
-        for (int b = 0; b < prefix_blocks; ++b) bt[b] = (src_slot * 128 + b) % num_kv_blocks;
-        for (int b = prefix_blocks; b < max_blocks_per_req; ++b) bt[b] = (dst_slot * 128 + b) % num_kv_blocks;
-        TIMELY_HIP_CHECK(hipMemcpyAsync(d_block_tables + (size_t)dst_slot * max_blocks_per_req,
-                                        bt.data(), max_blocks_per_req * 4, hipMemcpyHostToDevice, s_comp));
-        TIMELY_HIP_CHECK(hipStreamSynchronize(s_comp));
-        return (now_us() - t0) / 1000.0;
+            d_block_tables + (size_t)req_row * max_blocks_per_req,
+            bt.data(), bt.size() * 4, hipMemcpyHostToDevice, s_comp));
     }}
 
-    int32_t forward_tokens(int slot_id, const int32_t* toks, int M, int start_pos, int prefix_blocks_shared) {{
-        TIMELY_HIP_CHECK(hipSetDevice(dev_id));
+    int32_t prefill_single_req(
+        int req_row, int lin_slot, const std::vector<int32_t>& bt,
+        const int32_t* toks, int M, int start_pos, bool sample_last
+    ) {{
         int64_t lkv = (int64_t)num_kv_blocks * HCFG_BLOCK_SIZE * HCFG_HK * HCFG_DH;
         float sm_scale = 1.0f / sqrtf((float)HCFG_DH);
+        upload_req_block_table(req_row, bt);
 
         for (int off = 0; off < M; off += max_toks) {{
-            int chunk = std::min(max_toks, M - off);
-            bool is_last = (off + chunk == M);
-            std::vector<int32_t> pos(chunk), sl(chunk), ri(chunk, slot_id);
-            for (int i = 0; i < chunk; ++i) {{
+            int M_cur = std::min(max_toks, M - off);
+            bool is_last = (off + M_cur == M);
+            std::vector<int32_t> pos(M_cur), sl(M_cur), ri(M_cur, req_row);
+            for (int i = 0; i < M_cur; ++i) {{
                 int p = start_pos + off + i;
-                int blk_idx = p / HCFG_BLOCK_SIZE;
-                int phys_blk = (blk_idx < prefix_blocks_shared ? (0 * 128 + blk_idx) : (slot_id * 128 + blk_idx)) % num_kv_blocks;
+                int phys_blk = bt[p / HCFG_BLOCK_SIZE];
                 pos[i] = p;
                 sl[i] = phys_blk * HCFG_BLOCK_SIZE + (p % HCFG_BLOCK_SIZE);
             }}
-            TIMELY_HIP_CHECK(hipMemcpyAsync(d_tok_ids, toks + off, chunk * 4, hipMemcpyHostToDevice, s_comp));
-            TIMELY_HIP_CHECK(hipMemcpyAsync(d_positions, pos.data(), chunk * 4, hipMemcpyHostToDevice, s_comp));
-            TIMELY_HIP_CHECK(hipMemcpyAsync(d_slots, sl.data(), chunk * 4, hipMemcpyHostToDevice, s_comp));
-            TIMELY_HIP_CHECK(hipMemcpyAsync(d_req_idx, ri.data(), chunk * 4, hipMemcpyHostToDevice, s_comp));
+            TIMELY_HIP_CHECK(hipMemcpyAsync(d_tok_ids, toks + off, M_cur * 4, hipMemcpyHostToDevice, s_comp));
+            TIMELY_HIP_CHECK(hipMemcpyAsync(d_positions, pos.data(), M_cur * 4, hipMemcpyHostToDevice, s_comp));
+            TIMELY_HIP_CHECK(hipMemcpyAsync(d_slots, sl.data(), M_cur * 4, hipMemcpyHostToDevice, s_comp));
+            TIMELY_HIP_CHECK(hipMemcpyAsync(d_req_idx, ri.data(), M_cur * 4, hipMemcpyHostToDevice, s_comp));
 
-            hipLaunchKernelGGL(timely_embed_lookup_bf16, dim3(chunk), dim3(BLOCK_THREADS), 0, s_comp,
-                w_embed, d_tok_ids, nullptr, d_req_idx, nullptr, act_hidden, chunk, HCFG_D);
-            hipLaunchKernelGGL(timely_hybrid_rms_norm_1p_bf16, dim3(chunk), dim3(BLOCK_THREADS), 0, s_comp,
-                act_hidden, layers[0].in_norm, act_norm, chunk, HCFG_D, HCFG_RMS_EPS);
+            hipLaunchKernelGGL(timely_embed_lookup_bf16, dim3(M_cur), dim3(BLOCK_THREADS), 0, s_comp,
+                w_embed, d_tok_ids, nullptr, d_req_idx, nullptr, act_hidden, M_cur, HCFG_D);
+            hipLaunchKernelGGL(timely_hybrid_rms_norm_1p_bf16, dim3(M_cur), dim3(BLOCK_THREADS), 0, s_comp,
+                act_hidden, layers[0].in_norm, act_norm, M_cur, HCFG_D, HCFG_RMS_EPS);
 
-            hip_bfloat16* conv_base = d_conv_states + (size_t)slot_id * conv_slot_elems;
-            float* rec_base = d_rec_states + (size_t)slot_id * rec_slot_elems;
+            hip_bfloat16* conv_base = d_conv_states + (size_t)lin_slot * conv_slot_elems;
+            float* rec_base = d_rec_states + (size_t)lin_slot * rec_slot_elems;
 
             for (int l = 0; l < HCFG_L; ++l) {{
                 const auto& lw = layers[l];
                 if (lw.is_full) {{
                     hip_bfloat16* kl = d_k_cache + (int64_t)lw.sub_idx * lkv;
                     hip_bfloat16* vl = d_v_cache + (int64_t)lw.sub_idx * lkv;
-                    gemm(chunk, HCFG_HQ * 2 * HCFG_DH, HCFG_D, act_norm, lw.q_proj, act_qg);
-                    gemm(chunk, HCFG_HK * HCFG_DH, HCFG_D, act_norm, lw.k_proj, act_k);
-                    gemm(chunk, HCFG_HK * HCFG_DH, HCFG_D, act_norm, lw.v_proj, act_v);
+                    gemm(M_cur, HCFG_HQ * 2 * HCFG_DH, HCFG_D, act_norm, lw.q_proj, act_qg);
+                    gemm(M_cur, HCFG_HK * HCFG_DH, HCFG_D, act_norm, lw.k_proj, act_k);
+                    gemm(M_cur, HCFG_HK * HCFG_DH, HCFG_D, act_norm, lw.v_proj, act_v);
                     hipLaunchKernelGGL(timely_hybrid_full_qk_rope_kv_bf16,
-                        dim3(chunk, HCFG_HQ + HCFG_HK), dim3(BLOCK_THREADS), 0, s_comp,
+                        dim3(M_cur, HCFG_HQ + HCFG_HK), dim3(BLOCK_THREADS), 0, s_comp,
                         act_qg, act_k, act_v, lw.q_norm, lw.k_norm, d_positions, d_slots,
-                        act_q, act_gate, kl, vl, chunk);
-                    if (chunk >= 4) {{
+                        act_q, act_gate, kl, vl, M_cur);
+                    if (M_cur >= 4) {{
                         timely_run_flash_prefill_gqa_bf16(
                             s_comp, blas, flash_sc, act_q, kl, vl,
-                            d_block_tables + (size_t)slot_id * max_blocks_per_req,
-                            act_attn_out, 0, chunk, start_pos + off,
+                            d_block_tables + (size_t)req_row * max_blocks_per_req,
+                            act_attn_out, 0, M_cur, start_pos + off,
                             HCFG_HQ, HCFG_HK, HCFG_DH, HCFG_BLOCK_SIZE, sm_scale);
                     }} else {{
                         hipLaunchKernelGGL(timely_paged_gqa_attention_bf16,
-                            dim3(chunk, HCFG_HQ), dim3(BLOCK_THREADS), 0, s_comp,
+                            dim3(M_cur, HCFG_HQ), dim3(BLOCK_THREADS), 0, s_comp,
                             act_q, kl, vl, d_block_tables, d_req_idx, d_positions,
-                            act_attn_out, chunk, HCFG_HQ, HCFG_HK, HCFG_DH, HCFG_BLOCK_SIZE, max_blocks_per_req, sm_scale);
+                            act_attn_out, M_cur, HCFG_HQ, HCFG_HK, HCFG_DH, HCFG_BLOCK_SIZE, max_blocks_per_req, sm_scale);
                     }}
-                    int total_ao = chunk * HCFG_HQ * HCFG_DH;
+                    int total_ao = M_cur * HCFG_HQ * HCFG_DH;
                     hipLaunchKernelGGL(timely_hybrid_attn_gate_bf16, dim3((total_ao + 255) / 256), dim3(256), 0, s_comp,
                         act_attn_out, act_gate, total_ao);
-                    gemm(chunk, HCFG_D, HCFG_HQ * HCFG_DH, act_attn_out, lw.o_proj, act_proj_out);
+                    gemm(M_cur, HCFG_D, HCFG_HQ * HCFG_DH, act_attn_out, lw.o_proj, act_proj_out);
                 }} else {{
                     hip_bfloat16* c_st = conv_base + (size_t)lw.sub_idx * HCFG_QKV_LIN * HCFG_CONV_K;
                     float* r_st = rec_base + (size_t)lw.sub_idx * HCFG_HV_LIN * HCFG_DK_LIN * HCFG_DV_LIN;
-                    gemm(chunk, HCFG_QKV_LIN, HCFG_D, act_norm, lw.in_proj_qkv, act_qkv_lin);
-                    gemm(chunk, HCFG_HV_LIN * HCFG_DV_LIN, HCFG_D, act_norm, lw.in_proj_z, act_z);
-                    gemm(chunk, HCFG_HV_LIN, HCFG_D, act_norm, lw.in_proj_a, act_a);
-                    gemm(chunk, HCFG_HV_LIN, HCFG_D, act_norm, lw.in_proj_b, act_b);
-                    hipLaunchKernelGGL(timely_hybrid_causal_conv1d_silu_bf16,
-                        dim3((HCFG_QKV_LIN + 255) / 256), dim3(256), 0, s_comp,
-                        act_qkv_lin, c_st, lw.conv1d_w, chunk, HCFG_QKV_LIN);
+                    gemm(M_cur, HCFG_QKV_LIN, HCFG_D, act_norm, lw.in_proj_qkv, act_qkv_lin);
+                    gemm(M_cur, HCFG_HV_LIN * HCFG_DV_LIN, HCFG_D, act_norm, lw.in_proj_z, act_z);
+                    gemm(M_cur, HCFG_HV_LIN, HCFG_D, act_norm, lw.in_proj_a, act_a);
+                    gemm(M_cur, HCFG_HV_LIN, HCFG_D, act_norm, lw.in_proj_b, act_b);
+                    if constexpr (HCFG_HAS_CONV1D != 0) {{
+                        hipLaunchKernelGGL(timely_hybrid_causal_conv1d_silu_bf16,
+                            dim3((HCFG_QKV_LIN + 255) / 256), dim3(256), 0, s_comp,
+                            act_qkv_lin, c_st, lw.conv1d_w, M_cur, HCFG_QKV_LIN);
+                    }}
                     hipLaunchKernelGGL(timely_hybrid_gated_deltanet_bf16,
                         dim3(HCFG_HV_LIN), dim3(HCFG_DV_LIN), 0, s_comp,
-                        act_qkv_lin, act_z, act_a, act_b, lw.A_log, lw.dt_bias, lw.lin_norm, r_st, act_lin_out, chunk);
-                    gemm(chunk, HCFG_D, HCFG_HV_LIN * HCFG_DV_LIN, act_lin_out, lw.out_proj, act_proj_out);
+                        act_qkv_lin, act_z, act_a, act_b, lw.A_log, lw.dt_bias, lw.lin_norm, r_st, act_lin_out, M_cur);
+                    gemm(M_cur, HCFG_D, HCFG_HV_LIN * HCFG_DV_LIN, act_lin_out, lw.out_proj, act_proj_out);
                 }}
-                hipLaunchKernelGGL(timely_hybrid_res_rms_norm_1p_bf16, dim3(chunk), dim3(BLOCK_THREADS), 0, s_comp,
-                    act_hidden, act_proj_out, lw.post_norm, act_norm, chunk, HCFG_D, HCFG_RMS_EPS);
-                gemm(chunk, 2 * HCFG_I, HCFG_D, act_norm, lw.gate_up_w, act_gate_up);
-                hipLaunchKernelGGL(timely_fused_silu_mul_bf16, dim3(chunk), dim3(BLOCK_THREADS), 0, s_comp,
-                    act_gate_up, act_silu, chunk, HCFG_I);
-                gemm(chunk, HCFG_D, HCFG_I, act_silu, lw.down_proj, act_down_out);
+                hipLaunchKernelGGL(timely_hybrid_res_rms_norm_1p_bf16, dim3(M_cur), dim3(BLOCK_THREADS), 0, s_comp,
+                    act_hidden, act_proj_out, lw.post_norm, act_norm, M_cur, HCFG_D, HCFG_RMS_EPS);
+                {ffn_gemm_emit}
+                gemm(M_cur, HCFG_D, HCFG_I, act_silu, lw.down_proj, act_down_out);
                 const hip_bfloat16* nw = (l + 1 < HCFG_L) ? layers[l + 1].in_norm : w_final_norm;
-                hipLaunchKernelGGL(timely_hybrid_res_rms_norm_1p_bf16, dim3(chunk), dim3(BLOCK_THREADS), 0, s_comp,
-                    act_hidden, act_down_out, nw, act_norm, chunk, HCFG_D, HCFG_RMS_EPS);
+                hipLaunchKernelGGL(timely_hybrid_res_rms_norm_1p_bf16, dim3(M_cur), dim3(BLOCK_THREADS), 0, s_comp,
+                    act_hidden, act_down_out, nw, act_norm, M_cur, HCFG_D, HCFG_RMS_EPS);
             }}
-            if (is_last) {{
-                int32_t sr = chunk - 1, sq = 0;
+            if (is_last && sample_last) {{
+                int32_t sr = M_cur - 1, sq = 0;
                 TIMELY_HIP_CHECK(hipMemcpyAsync(d_samp_rows, &sr, 4, hipMemcpyHostToDevice, s_comp));
                 TIMELY_HIP_CHECK(hipMemcpyAsync(d_samp_reqs, &sq, 4, hipMemcpyHostToDevice, s_comp));
                 hipLaunchKernelGGL(timely_gather_rows_bf16, dim3(1), dim3(BLOCK_THREADS), 0, s_comp,
@@ -672,10 +950,229 @@ struct TimelyHybridHandle {{
                     act_logits, d_samp_reqs, d_sampled, d_sampled, 1, HCFG_V);
             }}
         }}
+        if (!sample_last) return -1;
         int32_t tok = 0;
         TIMELY_HIP_CHECK(hipMemcpyAsync(&tok, d_sampled, 4, hipMemcpyDeviceToHost, s_comp));
         TIMELY_HIP_CHECK(hipStreamSynchronize(s_comp));
         return tok;
+    }}
+
+    void decode_batch_step(
+        int B, const int32_t* tok_ids, const int32_t* pos_ids, const int32_t* kv_slots,
+        const int32_t* lin_slots, int32_t* out_next_toks
+    ) {{
+        int M_cur = B;
+        int64_t lkv = (int64_t)num_kv_blocks * HCFG_BLOCK_SIZE * HCFG_HK * HCFG_DH;
+        float sm_scale = 1.0f / sqrtf((float)HCFG_DH);
+
+        std::vector<int32_t> req_rows(B);
+        for (int b = 0; b < B; ++b) req_rows[b] = b;
+
+        TIMELY_HIP_CHECK(hipMemcpyAsync(d_tok_ids, tok_ids, B * 4, hipMemcpyHostToDevice, s_comp));
+        TIMELY_HIP_CHECK(hipMemcpyAsync(d_positions, pos_ids, B * 4, hipMemcpyHostToDevice, s_comp));
+        TIMELY_HIP_CHECK(hipMemcpyAsync(d_slots, kv_slots, B * 4, hipMemcpyHostToDevice, s_comp));
+        TIMELY_HIP_CHECK(hipMemcpyAsync(d_req_idx, req_rows.data(), B * 4, hipMemcpyHostToDevice, s_comp));
+        TIMELY_HIP_CHECK(hipMemcpyAsync(d_lin_slot_ids, lin_slots, B * 4, hipMemcpyHostToDevice, s_comp));
+
+        hipLaunchKernelGGL(timely_embed_lookup_bf16, dim3(B), dim3(BLOCK_THREADS), 0, s_comp,
+            w_embed, d_tok_ids, nullptr, d_req_idx, nullptr, act_hidden, B, HCFG_D);
+        hipLaunchKernelGGL(timely_hybrid_rms_norm_1p_bf16, dim3(B), dim3(BLOCK_THREADS), 0, s_comp,
+            act_hidden, layers[0].in_norm, act_norm, B, HCFG_D, HCFG_RMS_EPS);
+
+        for (int l = 0; l < HCFG_L; ++l) {{
+            const auto& lw = layers[l];
+            if (lw.is_full) {{
+                hip_bfloat16* kl = d_k_cache + (int64_t)lw.sub_idx * lkv;
+                hip_bfloat16* vl = d_v_cache + (int64_t)lw.sub_idx * lkv;
+                gemm(B, HCFG_HQ * 2 * HCFG_DH, HCFG_D, act_norm, lw.q_proj, act_qg);
+                gemm(B, HCFG_HK * HCFG_DH, HCFG_D, act_norm, lw.k_proj, act_k);
+                gemm(B, HCFG_HK * HCFG_DH, HCFG_D, act_norm, lw.v_proj, act_v);
+                hipLaunchKernelGGL(timely_hybrid_full_qk_rope_kv_bf16,
+                    dim3(B, HCFG_HQ + HCFG_HK), dim3(BLOCK_THREADS), 0, s_comp,
+                    act_qg, act_k, act_v, lw.q_norm, lw.k_norm, d_positions, d_slots,
+                    act_q, act_gate, kl, vl, B);
+                hipLaunchKernelGGL(timely_paged_gqa_attention_bf16,
+                    dim3(B, HCFG_HQ), dim3(BLOCK_THREADS), 0, s_comp,
+                    act_q, kl, vl, d_block_tables, d_req_idx, d_positions,
+                    act_attn_out, B, HCFG_HQ, HCFG_HK, HCFG_DH, HCFG_BLOCK_SIZE, max_blocks_per_req, sm_scale);
+                int total_ao = B * HCFG_HQ * HCFG_DH;
+                hipLaunchKernelGGL(timely_hybrid_attn_gate_bf16, dim3((total_ao + 255) / 256), dim3(256), 0, s_comp,
+                    act_attn_out, act_gate, total_ao);
+                gemm(B, HCFG_D, HCFG_HQ * HCFG_DH, act_attn_out, lw.o_proj, act_proj_out);
+            }} else {{
+                gemm(B, HCFG_QKV_LIN, HCFG_D, act_norm, lw.in_proj_qkv, act_qkv_lin);
+                gemm(B, HCFG_HV_LIN * HCFG_DV_LIN, HCFG_D, act_norm, lw.in_proj_z, act_z);
+                gemm(B, HCFG_HV_LIN, HCFG_D, act_norm, lw.in_proj_a, act_a);
+                gemm(B, HCFG_HV_LIN, HCFG_D, act_norm, lw.in_proj_b, act_b);
+                if constexpr (HCFG_HAS_CONV1D != 0) {{
+                    hipLaunchKernelGGL(timely_hybrid_causal_conv1d_silu_batched_bf16,
+                        dim3((HCFG_QKV_LIN + 255) / 256, B), dim3(256), 0, s_comp,
+                        act_qkv_lin, d_conv_states, d_lin_slot_ids, lw.conv1d_w,
+                        conv_slot_elems, lw.sub_idx, B, HCFG_QKV_LIN);
+                }}
+                hipLaunchKernelGGL(timely_hybrid_gated_deltanet_batched_bf16,
+                    dim3(HCFG_HV_LIN, B), dim3(HCFG_DV_LIN), 0, s_comp,
+                    act_qkv_lin, act_z, act_a, act_b, lw.A_log, lw.dt_bias, lw.lin_norm,
+                    d_rec_states, d_lin_slot_ids, rec_slot_elems, lw.sub_idx, act_lin_out, B);
+                gemm(B, HCFG_D, HCFG_HV_LIN * HCFG_DV_LIN, act_lin_out, lw.out_proj, act_proj_out);
+            }}
+            hipLaunchKernelGGL(timely_hybrid_res_rms_norm_1p_bf16, dim3(B), dim3(BLOCK_THREADS), 0, s_comp,
+                act_hidden, act_proj_out, lw.post_norm, act_norm, B, HCFG_D, HCFG_RMS_EPS);
+            {ffn_gemm_emit}
+            gemm(B, HCFG_D, HCFG_I, act_silu, lw.down_proj, act_down_out);
+            const hip_bfloat16* nw = (l + 1 < HCFG_L) ? layers[l + 1].in_norm : w_final_norm;
+            hipLaunchKernelGGL(timely_hybrid_res_rms_norm_1p_bf16, dim3(B), dim3(BLOCK_THREADS), 0, s_comp,
+                act_hidden, act_down_out, nw, act_norm, B, HCFG_D, HCFG_RMS_EPS);
+        }}
+
+        TIMELY_HIP_CHECK(hipMemcpyAsync(d_samp_rows, req_rows.data(), B * 4, hipMemcpyHostToDevice, s_comp));
+        TIMELY_HIP_CHECK(hipMemcpyAsync(d_samp_reqs, req_rows.data(), B * 4, hipMemcpyHostToDevice, s_comp));
+        gemm(B, HCFG_V, HCFG_D, act_norm, w_lm_head, act_logits);
+        hipLaunchKernelGGL(timely_argmax_sample_bf16, dim3(B), dim3(BLOCK_THREADS), 0, s_comp,
+            act_logits, d_samp_reqs, d_sampled, d_sampled, B, HCFG_V);
+        TIMELY_HIP_CHECK(hipMemcpyAsync(out_next_toks, d_sampled, B * 4, hipMemcpyDeviceToHost, s_comp));
+        TIMELY_HIP_CHECK(hipStreamSynchronize(s_comp));
+    }}
+
+    int find_prefix_match(const int32_t* toks, int plen) {{
+        int best_idx = -1, best_len = 0;
+        for (int i = 0; i < (int)prefix_cache.size(); ++i) {{
+            const auto& e = prefix_cache[i];
+            if (!e.valid || e.prefix_len >= plen || e.prefix_len <= best_len) continue;
+            uint64_t h = hash_prefix_tokens(toks, e.prefix_len);
+            if (h == e.hash && std::memcmp(toks, e.prefix_toks.data(), e.prefix_len * 4) == 0) {{
+                best_idx = i;
+                best_len = e.prefix_len;
+            }}
+        }}
+        return best_idx;
+    }}
+
+    void generate_batch_auto(
+        int B, const int32_t* const* prompts, const int32_t* prompt_lens, int gen_len,
+        int32_t* out_tokens, double* out_ttft_ms, double* out_snap_ms,
+        int32_t* out_cache_hit_toks, double* out_decode_tpot_ms
+    ) {{
+        TIMELY_HIP_CHECK(hipSetDevice(dev_id));
+        std::vector<int32_t> lin_slots(B, -1);
+        std::vector<std::vector<int32_t>> bts(B);
+        std::vector<int32_t> cur_toks(B, 0), cur_pos(B, 0);
+
+        // 1. Automatic 3-State Prefix Cache Lookup + Dynamic Block Allocation + Prefill for each request
+        for (int b = 0; b < B; ++b) {{
+            double t0 = now_us();
+            int plen = prompt_lens[b];
+            const int32_t* ptoks = prompts[b];
+            int lin_s = alloc_lin_slot();
+            lin_slots[b] = lin_s;
+
+            int hit_idx = find_prefix_match(ptoks, plen);
+            int total_blks = (plen + gen_len + HCFG_BLOCK_SIZE - 1) / HCFG_BLOCK_SIZE;
+            bts[b].reserve(total_blks);
+            double snap_ms = 0.0;
+            int matched_len = 0;
+
+            if (hit_idx >= 0) {{
+                // AUTOMATIC 3-State Prefix Cache HIT!
+                const auto& e = prefix_cache[hit_idx];
+                matched_len = e.prefix_len;
+                total_prefix_hits++;
+                double ts0 = now_us();
+                TIMELY_HIP_CHECK(hipMemcpyAsync(
+                    d_conv_states + (size_t)lin_s * conv_slot_elems,
+                    d_conv_states + (size_t)e.snap_slot * conv_slot_elems,
+                    conv_slot_elems * 2ULL, hipMemcpyDeviceToDevice, s_comp));
+                TIMELY_HIP_CHECK(hipMemcpyAsync(
+                    d_rec_states + (size_t)lin_s * rec_slot_elems,
+                    d_rec_states + (size_t)e.snap_slot * rec_slot_elems,
+                    rec_slot_elems * 4ULL, hipMemcpyDeviceToDevice, s_comp));
+                TIMELY_HIP_CHECK(hipStreamSynchronize(s_comp));
+                snap_ms = (now_us() - ts0) / 1000.0;
+
+                // Zero-copy share prefix KV blocks & allocate fresh dynamic blocks ONLY for suffix
+                for (int32_t pb : e.kv_blocks) {{
+                    kv_refcount[pb]++;
+                    bts[b].push_back(pb);
+                }}
+                int need_blks = (plen + HCFG_BLOCK_SIZE - 1) / HCFG_BLOCK_SIZE;
+                while ((int)bts[b].size() < need_blks) bts[b].push_back(alloc_kv_block());
+                cur_toks[b] = prefill_single_req(b, lin_s, bts[b], ptoks + matched_len, plen - matched_len, matched_len, true);
+            }} else {{
+                // Cold Miss: zero linear state, dynamically allocate blocks
+                TIMELY_HIP_CHECK(hipMemsetAsync(d_conv_states + (size_t)lin_s * conv_slot_elems, 0, conv_slot_elems * 2ULL, s_comp));
+                TIMELY_HIP_CHECK(hipMemsetAsync(d_rec_states  + (size_t)lin_s * rec_slot_elems,  0, rec_slot_elems * 4ULL, s_comp));
+                int need_blks = (plen + HCFG_BLOCK_SIZE - 1) / HCFG_BLOCK_SIZE;
+                for (int k = 0; k < need_blks; ++k) bts[b].push_back(alloc_kv_block());
+
+                // Automatically snapshot 3-state prefix at snap_boundary if prompt exceeds boundary and a cache slot is free
+                int free_cache_i = -1;
+                if (plen > snap_boundary && (int)free_lin_slots.size() >= (B - b + 1)) {{
+                    for (int i = 0; i < (int)prefix_cache.size(); ++i) {{
+                        if (!prefix_cache[i].valid) {{ free_cache_i = i; break; }}
+                    }}
+                }}
+                if (free_cache_i >= 0) {{
+                    prefill_single_req(b, lin_s, bts[b], ptoks, snap_boundary, 0, false);
+                    int snap_s = alloc_lin_slot();
+                    TIMELY_HIP_CHECK(hipMemcpyAsync(
+                        d_conv_states + (size_t)snap_s * conv_slot_elems,
+                        d_conv_states + (size_t)lin_s * conv_slot_elems,
+                        conv_slot_elems * 2ULL, hipMemcpyDeviceToDevice, s_comp));
+                    TIMELY_HIP_CHECK(hipMemcpyAsync(
+                        d_rec_states + (size_t)snap_s * rec_slot_elems,
+                        d_rec_states + (size_t)lin_s * rec_slot_elems,
+                        rec_slot_elems * 4ULL, hipMemcpyDeviceToDevice, s_comp));
+                    auto& e = prefix_cache[free_cache_i];
+                    e.valid = true;
+                    e.prefix_len = snap_boundary;
+                    e.hash = hash_prefix_tokens(ptoks, snap_boundary);
+                    e.snap_slot = snap_s;
+                    e.prefix_toks.assign(ptoks, ptoks + snap_boundary);
+                    int n_pb = snap_boundary / HCFG_BLOCK_SIZE;
+                    e.kv_blocks.assign(bts[b].begin(), bts[b].begin() + n_pb);
+                    for (int32_t pb : e.kv_blocks) kv_refcount[pb]++;
+                    total_prefix_snaps++;
+                    cur_toks[b] = prefill_single_req(b, lin_s, bts[b], ptoks + snap_boundary, plen - snap_boundary, snap_boundary, true);
+                }} else {{
+                    cur_toks[b] = prefill_single_req(b, lin_s, bts[b], ptoks, plen, 0, true);
+                }}
+            }}
+
+            out_ttft_ms[b] = (now_us() - t0) / 1000.0;
+            out_snap_ms[b] = snap_ms;
+            out_cache_hit_toks[b] = matched_len;
+            out_tokens[b * gen_len + 0] = cur_toks[b];
+            cur_pos[b] = plen;
+        }}
+
+        // 2. Multi-Request Batched Decode (all B requests decoded simultaneously per step!)
+        double dec_t0 = now_us();
+        std::vector<int32_t> kv_slots(B), next_toks(B);
+        for (int s = 1; s < gen_len; ++s) {{
+            for (int b = 0; b < B; ++b) {{
+                int p = cur_pos[b];
+                int blk_i = p / HCFG_BLOCK_SIZE;
+                while ((int)bts[b].size() <= blk_i) {{
+                    bts[b].push_back(alloc_kv_block());
+                    upload_req_block_table(b, bts[b]);
+                }}
+                kv_slots[b] = bts[b][blk_i] * HCFG_BLOCK_SIZE + (p % HCFG_BLOCK_SIZE);
+            }}
+            decode_batch_step(B, cur_toks.data(), cur_pos.data(), kv_slots.data(), lin_slots.data(), next_toks.data());
+            for (int b = 0; b < B; ++b) {{
+                cur_toks[b] = next_toks[b];
+                out_tokens[b * gen_len + s] = next_toks[b];
+                cur_pos[b]++;
+            }}
+        }}
+        double dec_ms = (now_us() - dec_t0) / 1000.0;
+        *out_decode_tpot_ms = (gen_len > 1) ? (dec_ms / (double)(gen_len - 1)) : 0.0;
+
+        // 3. Cleanly release unshared dynamic KV blocks & active linear slots
+        for (int b = 0; b < B; ++b) {{
+            for (int32_t pb : bts[b]) release_kv_block(pb);
+            release_lin_slot(lin_slots[b]);
+        }}
     }}
 }};
 
@@ -689,30 +1186,35 @@ TimelyHybridHandle* timely_hybrid_create(const char* model_dir, int dev, int num
 
 void timely_hybrid_destroy(TimelyHybridHandle* h) {{ delete h; }}
 
+void timely_hybrid_clear_prefix_cache(TimelyHybridHandle* h) {{ h->clear_prefix_cache(); }}
+
 void timely_hybrid_mem_stats(
     TimelyHybridHandle* h, double* phys_w_gib, double* phys_work_mib, double* free_after_w_gib,
-    int* kv_capacity_tokens, int* lin_slots
+    int* kv_capacity_tokens, int* lin_slots, int* free_kv_blks_now, int* prefix_hits, int* prefix_snaps
 ) {{
     *phys_w_gib = h->phys_weights_bytes / (1024.0 * 1024.0 * 1024.0);
     *phys_work_mib = h->phys_work_bytes / (1024.0 * 1024.0);
     *free_after_w_gib = h->free_after_weights_bytes / (1024.0 * 1024.0 * 1024.0);
     *kv_capacity_tokens = h->num_kv_blocks * HCFG_BLOCK_SIZE;
     *lin_slots = h->num_linear_slots;
+    *free_kv_blks_now = (int)h->free_kv_blocks.size();
+    *prefix_hits = h->total_prefix_hits;
+    *prefix_snaps = h->total_prefix_snaps;
 }}
 
-void timely_hybrid_reset_slot(TimelyHybridHandle* h, int slot_id) {{ h->reset_slot(slot_id); }}
-
-double timely_hybrid_snapshot_clone(TimelyHybridHandle* h, int src_slot, int dst_slot, int prefix_blocks) {{
-    return h->snapshot_clone(src_slot, dst_slot, prefix_blocks);
-}}
-
-int32_t timely_hybrid_forward_tokens(
-    TimelyHybridHandle* h, int slot_id, const int32_t* toks, int M, int start_pos, int prefix_blocks_shared, double* out_ms
+void timely_hybrid_generate_auto(
+    TimelyHybridHandle* h,
+    int B,
+    const int32_t* const* prompts,
+    const int32_t* prompt_lens,
+    int gen_len,
+    int32_t* out_tokens,
+    double* out_ttft_ms,
+    double* out_snap_ms,
+    int32_t* out_cache_hit_toks,
+    double* out_decode_tpot_ms
 ) {{
-    double t0 = now_us();
-    int32_t tok = h->forward_tokens(slot_id, toks, M, start_pos, prefix_blocks_shared);
-    *out_ms = (now_us() - t0) / 1000.0;
-    return tok;
+    h->generate_batch_auto(B, prompts, prompt_lens, gen_len, out_tokens, out_ttft_ms, out_snap_ms, out_cache_hit_toks, out_decode_tpot_ms);
 }}
 
 }} // extern "C"

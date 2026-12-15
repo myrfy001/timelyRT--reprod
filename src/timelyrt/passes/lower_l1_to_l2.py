@@ -314,10 +314,11 @@ def _lower_func_ast_to_l2_ops(
         elif name in ("residual_add", "add"):
             _add(f"res_{idx}", "residual_add", "compute_mem", data_ins, outs)
 
-        elif name == "ffn":
-            # Concise spec macro used by hybrid spec: O-proj + res1 + post_norm + SwiGLU + down_proj + res2
+        elif name in ("ffn", "ffn_gelu"):
+            # Concise spec macro used by hybrid spec: O-proj + res1 + post_norm + SwiGLU/GeGLU + down_proj + res2
             h_res = data_ins[0] if len(data_ins) > 0 else "h"
             a_in = data_ins[1] if len(data_ins) > 1 else "a"
+            act_op = "gelu_mul" if name == "ffn_gelu" else "silu_mul"
             o_node = _add(f"o_proj_{idx}", "o_proj", "compute_gemm", (a_in,), (f"proj_out_{idx}",), attrs={"weight": "o_proj"})
             o_var = _maybe_emit_tp_allreduce(o_node, f"o_proj_{idx}")
             _add(f"res1_{idx}", "residual_add", "compute_mem", (h_res, o_var), (f"h_mid_{idx}",))
@@ -328,7 +329,7 @@ def _lower_func_ast_to_l2_ops(
                  attrs={"weight": "gate_proj", "shared_input": f"h_ffn_{idx}", "merge_group": "gate_up"})
             _add(f"up_proj_{idx}", "up_proj", "compute_gemm", (f"h_ffn_{idx}",), (f"u_{idx}",), phase_override=gu_p,
                  attrs={"weight": "up_proj", "shared_input": f"h_ffn_{idx}", "merge_group": "gate_up"})
-            _add(f"silu_mul_{idx}", "silu_mul", "compute_mem", (f"g_{idx}", f"u_{idx}"), (f"act_{idx}",), attrs={"activation": "silu_mul"})
+            _add(f"{act_op}_{idx}", act_op, "compute_mem", (f"g_{idx}", f"u_{idx}"), (f"act_{idx}",), attrs={"activation": act_op})
             d_node = _add(f"down_proj_{idx}", "down_proj", "compute_gemm", (f"act_{idx}",), (f"ffn_raw_{idx}",), attrs={"weight": "down_proj"})
             d_var = _maybe_emit_tp_allreduce(d_node, f"down_proj_{idx}")
             _add(f"res2_{idx}", "residual_add", "compute_mem", (f"h_mid_{idx}", d_var), outs)

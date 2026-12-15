@@ -178,3 +178,31 @@ def test_multi_dcu_backends_are_ast_driven_pure_libraries():
     assert "timely_moe_unpermute_combine_ep2_bf16" in moe_src
     assert "s_exp[k] = create_stream_with_cu_fraction(" in moe_src
     assert "timely_moe_verify_parity" in moe_src
+
+    # Hybrid Qwen3.5-27B: AST mutation (FULL_ATTN_INTERVAL + ffn -> ffn_gelu + no_fusion) changes generated C++!
+    from timelyrt.backends.emit_hybrid_cpp import emit_hybrid_engine_cpp
+    hw1 = (SPECS / "hardware/k500sm_1x.py").read_text(encoding="utf-8")
+    cb_flow = (SPECS / "flows/continuous_batch.py").read_text(encoding="utf-8")
+    hyb_base_text = (SPECS / "models/qwen35_hybrid.py").read_text(encoding="utf-8")
+    hyb_mut_text = hyb_base_text.replace("FULL_ATTN_INTERVAL = 4", "FULL_ATTN_INTERVAL = 8").replace(
+        "timely.ffn(", "timely.ffn_gelu("
+    )
+    l1_hb = parse_source(hyb_base_text + "\n\n" + cb_flow + "\n\n" + hw1, module_name="hyb_base")
+    _, hir_hb, _, ver_hb = run_optimization_pipeline(l1_hb, check_module(l1_hb), timeof_policy="full_fusion")
+    assert ver_hb.ok
+    l1_hm = parse_source(hyb_mut_text + "\n\n" + cb_flow + "\n\n" + hw1, module_name="hyb_mut")
+    _, hir_hm, _, ver_hm = run_optimization_pipeline(l1_hm, check_module(l1_hm), timeof_policy="no_fusion")
+    assert ver_hm.ok
+    hyb_base_cpp = emit_hybrid_engine_cpp(hir_hb)
+    hyb_mut_cpp = emit_hybrid_engine_cpp(hir_hm)
+    assert "int main(" not in hyb_base_cpp
+    assert "static constexpr int HCFG_L_FULL = 16;" in hyb_base_cpp
+    assert "static constexpr int HCFG_L_FULL = 8;" in hyb_mut_cpp
+    assert "timely_fused_silu_mul_bf16" in hyb_base_cpp
+    assert "timely_hybrid_split_act_mul_bf16" in hyb_mut_cpp
+    assert "HCFG_MERGE_GATE_UP = 1" in hyb_base_cpp
+    assert "HCFG_MERGE_GATE_UP = 0" in hyb_mut_cpp
+    assert "HCFG_HAS_QK_NORM = 1" in hyb_base_cpp
+    assert "HCFG_HAS_CONV1D = 1" in hyb_base_cpp
+    assert "timely_hybrid_generate_auto" in hyb_base_cpp
+    assert "timely_hybrid_gated_deltanet_batched_bf16" in hyb_base_cpp

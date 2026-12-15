@@ -1,0 +1,20 @@
+{
+  "engine": "vLLM 0.18.1 (vllm_hcu, enforce_eager=True)",
+  "model": "/models/Qwen3.8-27B",
+  "gpu": "node12-cf HCU 0 (300W, 63.98 GiB)",
+  "supported": true,
+  "returncode": 0,
+  "available_kv_cache_gib": 4.6,
+  "kv_capacity_tokens": 18816,
+  "metrics": {
+    "cold_1088_ttft_ms": 1717.5,
+    "warm_prefix_agent_1024_plus_64_ttft_ms": 841.99,
+    "prefix_agent_speedup_x": 2.04,
+    "decode_tpot_ms": 137.95,
+    "warm_first_token": [
+      198
+    ],
+    "enforce_eager": true
+  },
+  "error_tail": ""
+}
