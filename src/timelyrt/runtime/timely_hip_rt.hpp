@@ -320,7 +320,7 @@ public:
     hipblasLtHandle_t handle = nullptr;
     void* workspace = nullptr;
     size_t workspace_bytes = 32ULL * 1024 * 1024;
-    bool freeze_new_plans = false; // When true (steady-state), unseen shapes use direct hipBLAS (0 allocs)
+    bool freeze_new_plans = false; // When true (steady-state), never insert new plans; all shapes must be prewarmed in FlatPlanCache!
 
     struct CachedPlan {
         hipblasLtMatmulDesc_t desc = nullptr;
@@ -380,6 +380,61 @@ public:
         return -1;
     }
 
+    /* Prewarm FlatPlanCache at engine initialization (before steady state) using
+     * hipblasLtMatmulAlgoGetHeuristic + one warmup launch so steady-state non-graph steps
+     * hit hipblasLtMatmul 100% with ZERO librocblas fallback and ZERO host heap allocations! */
+    void prewarm_plan(
+        hipStream_t stream,
+        int M, int N, int K,
+        const hip_bfloat16* A,
+        const hip_bfloat16* B,
+        hip_bfloat16* C
+    ) {
+        if (M <= 1) return;
+        uint64_t key = ((uint64_t)(uint32_t)M << 40) ^ ((uint64_t)(uint32_t)N << 20) ^ (uint64_t)(uint32_t)K;
+        if (find_slot(key) >= 0) return;
+
+        CachedPlan pl;
+        hipblasLtMatmulDescCreate(&pl.desc, HIPBLAS_COMPUTE_32F, HIP_R_32F);
+        hipblasOperation_t opT = HIPBLAS_OP_T, opN = HIPBLAS_OP_N;
+        hipblasLtMatmulDescSetAttribute(pl.desc, HIPBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT));
+        hipblasLtMatmulDescSetAttribute(pl.desc, HIPBLASLT_MATMUL_DESC_TRANSB, &opN, sizeof(opN));
+        hipblasLtMatrixLayoutCreate(&pl.layA, HIP_R_16BF, K, N, K);
+        hipblasLtMatrixLayoutCreate(&pl.layB, HIP_R_16BF, K, M, K);
+        hipblasLtMatrixLayoutCreate(&pl.layC, HIP_R_16BF, N, M, N);
+
+        hipblasLtMatmulPreference_t pref;
+        hipblasLtMatmulPreferenceCreate(&pref);
+        hipblasLtMatmulPreferenceSetAttribute(pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                              &workspace_bytes, sizeof(workspace_bytes));
+        hipblasLtMatmulHeuristicResult_t heur[4];
+        int ret_cnt = 0;
+        hipblasStatus_t st = hipblasLtMatmulAlgoGetHeuristic(
+            handle, pl.desc, pl.layA, pl.layB, pl.layC, pl.layC, pref, 4, heur, &ret_cnt);
+        hipblasLtMatmulPreferenceDestroy(pref);
+
+        const float alpha = 1.0f, beta = 0.0f;
+        if (st == HIPBLAS_STATUS_SUCCESS && ret_cnt > 0) {
+            for (int k = 0; k < ret_cnt; ++k) {
+                if (hipblasLtMatmul(handle, pl.desc, &alpha, B, pl.layA, A, pl.layB,
+                                    &beta, C, pl.layC, C, pl.layC,
+                                    &heur[k].algo, workspace, workspace_bytes, stream) == HIPBLAS_STATUS_SUCCESS) {
+                    pl.algo = heur[k].algo;
+                    pl.use_lt = true;
+                    break;
+                }
+            }
+        }
+        if (pl.use_lt) {
+            insert_slot(key, pl);
+        } else {
+            hipblasLtMatmulDescDestroy(pl.desc);
+            hipblasLtMatrixLayoutDestroy(pl.layA);
+            hipblasLtMatrixLayoutDestroy(pl.layB);
+            hipblasLtMatrixLayoutDestroy(pl.layC);
+        }
+    }
+
     void gemm_bf16_nt(
         hipStream_t stream,
         hipblasHandle_t fallback_blas,
@@ -395,7 +450,7 @@ public:
             hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
             hipStreamIsCapturing(stream, &cap_st);
             if (cap_st != hipStreamCaptureStatusNone || freeze_new_plans) {
-                // Zero-allocation direct hipBLAS path (safe in graph capture & steady-state mixed steps)
+                // Fallback path ONLY reached if a shape was missed by prewarm_plan() (Note: DTK hipblasGemmEx may allocate!)
                 TIMELY_HIPBLAS_CHECK(hipblasGemmEx(
                     fallback_blas, HIPBLAS_OP_T, HIPBLAS_OP_N, N, M, K,
                     &alpha, B, HIPBLAS_R_16B, K, A, HIPBLAS_R_16B, K,

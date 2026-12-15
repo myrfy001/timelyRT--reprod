@@ -350,6 +350,7 @@ def run_compare_parity() -> None:
             "timelyrt_tput": tr["rates"][rate]["output_tput_tok_s"],
             "sglang_tput": sg["rates"][rate]["output_tput_tok_s"],
             "vllm_tput": vl["rates"][rate]["output_tput_tok_s"],
+            "timelyrt_step_heap_allocs": tr["rates"][rate].get("step_heap_allocs"),
         }
 
     summary["greedy_parity_across_72_requests"] = {

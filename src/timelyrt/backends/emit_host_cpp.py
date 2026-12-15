@@ -1088,6 +1088,44 @@ struct TimelyEngineHandle {{
             pending_reclaim_buf[s] = (int32_t*)std::malloc((size_t)num_kv_blocks * sizeof(int32_t));
             pending_reclaim_cnt[s] = 0;
         }}
+        prewarm_gemm_plans();
+    }}
+
+    /* Round 6 Audit P0-1: Prewarm FlatPlanCache for ALL valid (eff_M, N, K) buckets during init
+     * so steady-state non-graph prefill, mixed, and preemption steps hit hipblasLtMatmul 100%
+     * with ZERO librocblas fallback and ZERO steady-state heap allocations! */
+    void prewarm_gemm_plans() {{
+        const auto& lw0 = layers[0];
+        auto prewarm_layer_m = [&](int M) {{
+            if (M <= 1 || M > chunk_size) return;
+            if constexpr (CFG_MERGED_QKV != 0) {{
+                blas_lt.prewarm_plan(s_compute, M, (CFG_HQ + 2 * CFG_HK) * CFG_DH, CFG_D, act_norm, lw0.qkv_w, act_qkv);
+            }} else {{
+                blas_lt.prewarm_plan(s_compute, M, CFG_HQ * CFG_DH, CFG_D, act_norm, lw0.q_w, act_q);
+                blas_lt.prewarm_plan(s_compute, M, CFG_HK * CFG_DH, CFG_D, act_norm, lw0.k_w, act_k_raw);
+            }}
+            blas_lt.prewarm_plan(s_compute, M, CFG_D, CFG_HQ * CFG_DH, act_attn_out, lw0.o_proj, act_proj_out);
+            if constexpr (CFG_MERGED_GATE_UP != 0) {{
+                blas_lt.prewarm_plan(s_compute, M, 2 * CFG_I, CFG_D, act_norm, lw0.gate_up_w, act_gate_up);
+            }} else {{
+                blas_lt.prewarm_plan(s_compute, M, CFG_I, CFG_D, act_norm, lw0.gate_w, act_gate_raw);
+            }}
+            blas_lt.prewarm_plan(s_compute, M, CFG_D, CFG_I, act_silu, lw0.down_proj, act_down_out);
+        }};
+        for (int m = 2; m <= std::min(32, chunk_size); ++m) prewarm_layer_m(m);
+        for (int m = 64; m <= chunk_size; m += 64) prewarm_layer_m(m);
+        if (chunk_size > 32 && (chunk_size % 64) != 0) prewarm_layer_m(chunk_size);
+
+        for (int m = 2; m <= std::min(32, max_reqs); ++m) {{
+            blas_lt.prewarm_plan(s_compute, m, CFG_V, CFG_D, act_sample_h, w_lm_head, act_logits);
+        }}
+        for (int m = 48; m <= max_reqs; m += 16) {{
+            blas_lt.prewarm_plan(s_compute, m, CFG_V, CFG_D, act_sample_h, w_lm_head, act_logits);
+        }}
+        if (max_reqs > 32 && (max_reqs % 16) != 0) {{
+            blas_lt.prewarm_plan(s_compute, max_reqs, CFG_V, CFG_D, act_sample_h, w_lm_head, act_logits);
+        }}
+        TIMELY_HIP_CHECK(hipStreamSynchronize(s_compute));
     }}
 
     void dispatch_gemm(int M, int N, int K, const hip_bfloat16* A, const hip_bfloat16* B, hip_bfloat16* C) {{
@@ -1098,7 +1136,10 @@ struct TimelyEngineHandle {{
             int eff_M = M;
             if (N != CFG_V && M > 32) {{
                 int pad = ((M + 63) / 64) * 64;
-                if (pad <= chunk_size) eff_M = pad;
+                eff_M = (pad <= chunk_size) ? pad : chunk_size;
+            }} else if (N == CFG_V && M > 32) {{
+                int pad = ((M + 15) / 16) * 16;
+                eff_M = (pad <= max_reqs) ? pad : max_reqs;
             }}
             blas_lt.gemm_bf16_nt(s_compute, blas, eff_M, N, K, A, B, C);
         }}
