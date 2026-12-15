@@ -6,20 +6,50 @@
       "spec_loc": 56,
       "host_loc": 1687,
       "kernel_loc": 764,
-      "check_ms": 5.04,
-      "native_build_s": 12.49,
+      "check_ms": 5.02,
+      "native_build_s": 12.58,
       "exact_match_hf_cpp_py_rust": true,
       "steady_state_step_heap_allocs": 0,
       "phys_weights_mib": 1140.0,
       "phys_working_mem_mib": 82.0,
       "kv_capacity_tokens": 512464,
-      "cpp_lead0_prep_us": 14.27,
-      "cpp_lead0_bubble_us": 84.46,
-      "cpp_lead1_prep_us": 46.27,
-      "cpp_lead1_bubble_us": 13.27,
-      "py_native_host_prep_us": 54.01,
-      "rust_native_host_prep_us": 1.25,
-      "rust_native_host_bubble_us": 14.5,
+      "cpp_lead0_prep_us": 11.72,
+      "cpp_lead0_bubble_us": 85.03,
+      "cpp_lead1_prep_us": 47.15,
+      "cpp_lead1_bubble_us": 13.3,
+      "py_native_host_prep_us": 53.47,
+      "py_native_host_bubble_us": 12.82,
+      "rust_native_host_prep_us": 1.18,
+      "rust_native_host_bubble_us": 12.52,
+      "b32_multi_target_host": {
+        "batch_size": 32,
+        "max_new_tokens": 32,
+        "exact_parity_all_hosts": true,
+        "cpp_lead0": {
+          "cpu_prep_us": 25.0,
+          "gpu_bubble_us": 110.69,
+          "total_ms": 281.8,
+          "throughput_tok_s": 3633.7
+        },
+        "cpp_lead1": {
+          "cpu_prep_us": 62.85,
+          "gpu_bubble_us": 11.62,
+          "total_ms": 263.15,
+          "throughput_tok_s": 3891.2
+        },
+        "rust_native_lead1": {
+          "cpu_prep_us": 3.47,
+          "gpu_bubble_us": 11.57,
+          "total_ms": 267.57,
+          "throughput_tok_s": 3827.1
+        },
+        "python_native_lead1": {
+          "cpu_prep_us": 311.74,
+          "gpu_bubble_us": 11.34,
+          "total_ms": 266.9,
+          "throughput_tok_s": 3836.7
+        }
+      },
       "preemption_stress": {
         "kv_blocks": 13,
         "total_preemptions": 3,
@@ -33,26 +63,56 @@
       "spec_loc": 63,
       "host_loc": 1687,
       "kernel_loc": 764,
-      "check_ms": 8.35,
-      "native_build_s": 12.49,
+      "check_ms": 8.31,
+      "native_build_s": 12.52,
       "exact_match_hf_cpp_py_rust": true,
       "steady_state_step_heap_allocs": 0,
       "phys_weights_mib": 15626.0,
       "phys_working_mem_mib": 98.0,
       "kv_capacity_tokens": 295456,
-      "cpp_lead0_prep_us": 13.91,
-      "cpp_lead0_bubble_us": 92.55,
-      "cpp_lead1_prep_us": 50.96,
-      "cpp_lead1_bubble_us": 12.27,
-      "py_native_host_prep_us": 54.63,
-      "rust_native_host_prep_us": 0.93,
-      "rust_native_host_bubble_us": 11.65,
+      "cpp_lead0_prep_us": 13.15,
+      "cpp_lead0_bubble_us": 93.41,
+      "cpp_lead1_prep_us": 50.35,
+      "cpp_lead1_bubble_us": 12.47,
+      "py_native_host_prep_us": 53.91,
+      "py_native_host_bubble_us": 12.29,
+      "rust_native_host_prep_us": 0.99,
+      "rust_native_host_bubble_us": 12.93,
+      "b32_multi_target_host": {
+        "batch_size": 32,
+        "max_new_tokens": 32,
+        "exact_parity_all_hosts": true,
+        "cpp_lead0": {
+          "cpu_prep_us": 27.05,
+          "gpu_bubble_us": 124.19,
+          "total_ms": 2394.56,
+          "throughput_tok_s": 427.6
+        },
+        "cpp_lead1": {
+          "cpu_prep_us": 77.78,
+          "gpu_bubble_us": 11.67,
+          "total_ms": 2081.0,
+          "throughput_tok_s": 492.1
+        },
+        "rust_native_lead1": {
+          "cpu_prep_us": 4.31,
+          "gpu_bubble_us": 11.3,
+          "total_ms": 1973.67,
+          "throughput_tok_s": 518.8
+        },
+        "python_native_lead1": {
+          "cpu_prep_us": 313.88,
+          "gpu_bubble_us": 12.23,
+          "total_ms": 2015.12,
+          "throughput_tok_s": 508.2
+        }
+      },
       "preemption_stress": null
     }
   ],
   "triton_kernel_verification": {
     "res_norm_max_diff": 0.0,
     "silu_mul_max_diff": 0.003906,
-    "triton_python_launch_us": 55.0
+    "triton_python_launch_us": 55.17
   }
 }

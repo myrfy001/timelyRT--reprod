@@ -146,20 +146,28 @@ def verify_model(name: str, model_spec: Path, model_dir: str, max_new: int = 32)
     PyNativeEngine = host_mod.TimelyPythonNativeHostEngine
     lib_path = res.built_artifacts["lib_so"]
 
-    # 1. C++20 Host LEAD=0 (cold unique prompt!)
+    # 1. C++20 Host LEAD=0 (cold unique prompt B=1 + Paper §7.5 B=32!)
+    prompts_b32 = [prompt_ids for _ in range(32)]
+    dummy_b32 = [dummy_ids for _ in range(32)]
+
     eng0 = CppEngine(lib_path, model_dir, max_reqs=64, max_seq_len=2048, chunk_size=512, lead_steps=0, use_hip_graph=False)
     _ = eng0.generate_batch([dummy_ids], 4)
     eng0.clear_prefix_cache()
     r_lead0 = eng0.generate_batch([prompt_ids], max_new)
+    _ = eng0.generate_batch(dummy_b32, 6)
+    eng0.clear_prefix_cache()
+    r_lead0_b32 = eng0.generate_batch(prompts_b32, max_new)
     allocs_lead0 = eng0.step_alloc_count()
     ms0 = eng0.mem_stats()
     eng0.close()
     assert r_lead0.tokens[0] == ref_toks, f"C++ LEAD=0 mismatch on {name}!"
+    assert all(s == ref_toks for s in r_lead0_b32.tokens), f"C++ LEAD=0 B=32 mismatch on {name}!"
     assert allocs_lead0 == 0, f"Zero-alloc violated in C++ LEAD=0: {allocs_lead0} heap allocs!"
-    print(f"[C++20 LEAD=0] EXACT MATCH | step_heap_allocs={allocs_lead0} | prep={r_lead0.avg_cpu_prep_us:.1f}us, "
-          f"bub={r_lead0.avg_gpu_bubble_us:.1f}us, phys_work={ms0.phys_working_mem_bytes/1024**2:.1f}MiB, kv_toks={ms0.kv_capacity_tokens}")
+    print(f"[C++20 LEAD=0] EXACT MATCH | step_heap_allocs={allocs_lead0} | B=1 prep={r_lead0.avg_cpu_prep_us:.1f}us, "
+          f"bub={r_lead0.avg_gpu_bubble_us:.1f}us | B=32 prep={r_lead0_b32.avg_cpu_prep_us:.1f}us, "
+          f"bub={r_lead0_b32.avg_gpu_bubble_us:.1f}us, tput={32*max_new/(r_lead0_b32.total_ms/1000.0):.1f}tok/s")
 
-    # 2. C++20 Host LEAD=1 + HIPGraph + Prefix Cache + Zero-Alloc check
+    # 2. C++20 Host LEAD=1 + HIPGraph + Prefix Cache + Zero-Alloc check (B=1 + B=32!)
     eng1 = CppEngine(lib_path, model_dir, max_reqs=64, max_seq_len=2048, chunk_size=512, lead_steps=1, use_hip_graph=True)
     _ = eng1.generate_batch([dummy_ids], 6)
     eng1.clear_prefix_cache()
@@ -168,19 +176,30 @@ def verify_model(name: str, model_spec: Path, model_dir: str, max_new: int = 32)
     # Second call exercises Prefix Cache + B=2
     r_prefix = eng1.generate_batch([prompt_ids, prompt_ids], max_new)
     assert r_prefix.tokens[0] == ref_toks and r_prefix.tokens[1] == ref_toks, "Prefix-cache B=2 mismatch!"
+    # Paper §7.5 B=32 batched decode under LEAD=1 + HIPGraph
+    _ = eng1.generate_batch(dummy_b32, 6)
+    eng1.clear_prefix_cache()
+    r_lead1_b32 = eng1.generate_batch(prompts_b32, max_new)
+    assert all(s == ref_toks for s in r_lead1_b32.tokens), f"C++ LEAD=1 B=32 mismatch on {name}!"
     allocs_lead1 = eng1.step_alloc_count()
     eng1.close()
     assert allocs_lead1 == 0, f"Zero-alloc violated in C++ LEAD=1: {allocs_lead1} heap allocs!"
-    print(f"[C++20 LEAD=1+Graph] EXACT MATCH | step_heap_allocs={allocs_lead1} | prep={r_lead1.avg_cpu_prep_us:.1f}us, "
-          f"bub={r_lead1.avg_gpu_bubble_us:.1f}us, cold_ttft={r_lead1.ttft_ms:.2f}ms, prefix_b2_ttft={r_prefix.ttft_ms:.2f}ms")
+    print(f"[C++20 LEAD=1+Graph] EXACT MATCH | step_heap_allocs={allocs_lead1} | B=1 prep={r_lead1.avg_cpu_prep_us:.1f}us, "
+          f"bub={r_lead1.avg_gpu_bubble_us:.1f}us | B=32 prep={r_lead1_b32.avg_cpu_prep_us:.1f}us, "
+          f"bub={r_lead1_b32.avg_gpu_bubble_us:.1f}us, tput={32*max_new/(r_lead1_b32.total_ms/1000.0):.1f}tok/s")
 
     # 3. Independent Pure-Python Single-Table Host (`TimelyPythonNativeHostEngine` -> `timely_gpu_exec_step`)
     eng_py = PyNativeEngine(lib_path, model_dir, max_reqs=64, max_seq_len=2048, chunk_size=512, lead_steps=1, use_hip_graph=True)
     _ = eng_py.generate_batch([dummy_ids], 6)
     r_py = eng_py.generate_batch([prompt_ids], max_new)
+    _ = eng_py.generate_batch(dummy_b32, 6)
+    r_py_b32 = eng_py.generate_batch(prompts_b32, max_new)
     eng_py.close()
     assert r_py.tokens[0] == ref_toks, f"Independent Python Host mismatch on {name}!"
-    print(f"[Independent Python Host] EXACT MATCH | py_prep={r_py.avg_cpu_prep_us:.1f}us, bub={r_py.avg_gpu_bubble_us:.1f}us")
+    assert all(s == ref_toks for s in r_py_b32.tokens), f"Independent Python Host B=32 mismatch on {name}!"
+    print(f"[Independent Python Host] EXACT MATCH | B=1 prep={r_py.avg_cpu_prep_us:.1f}us, bub={r_py.avg_gpu_bubble_us:.1f}us | "
+          f"B=32 prep={r_py_b32.avg_cpu_prep_us:.1f}us, bub={r_py_b32.avg_gpu_bubble_us:.1f}us, "
+          f"tput={32*max_new/(r_py_b32.total_ms/1000.0):.1f}tok/s")
 
     # 4. Independent Memory-Safe Rust Single-Table Host (`RustSingleTableHost` -> `timely_gpu_exec_step`)
     rust_bin = res.built_artifacts["rust_bin"]
@@ -192,7 +211,16 @@ def verify_model(name: str, model_spec: Path, model_dir: str, max_new: int = 32)
     rust_out = json.loads(r_proc.stdout.strip())
     assert rust_out["target"] == "rust_native_host"
     assert rust_out["first_seq"] == ref_toks, f"Independent Rust Host mismatch on {name}!"
-    print(f"[Independent Rust Host]   EXACT MATCH | rs_prep={rust_out['cpu_prep_us']:.1f}us, bub={rust_out['gpu_bubble_us']:.1f}us")
+
+    r_proc_b32 = subprocess.run(
+        [rust_bin, model_dir, "32", str(max_new), "1", csv_ids],
+        capture_output=True, text=True, check=True,
+    )
+    rust_b32 = json.loads(r_proc_b32.stdout.strip())
+    assert rust_b32["target"] == "rust_native_host"
+    assert rust_b32["first_seq"] == ref_toks, f"Independent Rust Host B=32 mismatch on {name}!"
+    print(f"[Independent Rust Host]   EXACT MATCH | B=1 prep={rust_out['cpu_prep_us']:.1f}us, bub={rust_out['gpu_bubble_us']:.1f}us | "
+          f"B=32 prep={rust_b32['cpu_prep_us']:.1f}us, bub={rust_b32['gpu_bubble_us']:.1f}us, tput={rust_b32['throughput_tok_s']:.1f}tok/s")
 
     # 5. Real LIFO Preemption + Prefix Cache LRU Eviction Test (on Qwen3-0.6B with ultra-tight HBM cap!)
     preempt_info = None
@@ -233,8 +261,38 @@ def verify_model(name: str, model_spec: Path, model_dir: str, max_new: int = 32)
         "cpp_lead1_prep_us": round(r_lead1.avg_cpu_prep_us, 2),
         "cpp_lead1_bubble_us": round(r_lead1.avg_gpu_bubble_us, 2),
         "py_native_host_prep_us": round(r_py.avg_cpu_prep_us, 2),
+        "py_native_host_bubble_us": round(r_py.avg_gpu_bubble_us, 2),
         "rust_native_host_prep_us": rust_out["cpu_prep_us"],
         "rust_native_host_bubble_us": rust_out["gpu_bubble_us"],
+        "b32_multi_target_host": {
+            "batch_size": 32,
+            "max_new_tokens": max_new,
+            "exact_parity_all_hosts": True,
+            "cpp_lead0": {
+                "cpu_prep_us": round(r_lead0_b32.avg_cpu_prep_us, 2),
+                "gpu_bubble_us": round(r_lead0_b32.avg_gpu_bubble_us, 2),
+                "total_ms": round(r_lead0_b32.total_ms, 2),
+                "throughput_tok_s": round(32 * max_new / (r_lead0_b32.total_ms / 1000.0), 1),
+            },
+            "cpp_lead1": {
+                "cpu_prep_us": round(r_lead1_b32.avg_cpu_prep_us, 2),
+                "gpu_bubble_us": round(r_lead1_b32.avg_gpu_bubble_us, 2),
+                "total_ms": round(r_lead1_b32.total_ms, 2),
+                "throughput_tok_s": round(32 * max_new / (r_lead1_b32.total_ms / 1000.0), 1),
+            },
+            "rust_native_lead1": {
+                "cpu_prep_us": round(float(rust_b32["cpu_prep_us"]), 2),
+                "gpu_bubble_us": round(float(rust_b32["gpu_bubble_us"]), 2),
+                "total_ms": round(float(rust_b32["total_ms"]), 2),
+                "throughput_tok_s": round(float(rust_b32["throughput_tok_s"]), 1),
+            },
+            "python_native_lead1": {
+                "cpu_prep_us": round(r_py_b32.avg_cpu_prep_us, 2),
+                "gpu_bubble_us": round(r_py_b32.avg_gpu_bubble_us, 2),
+                "total_ms": round(r_py_b32.total_ms, 2),
+                "throughput_tok_s": round(32 * max_new / (r_py_b32.total_ms / 1000.0), 1),
+            },
+        },
         "preemption_stress": preempt_info,
     }
 
