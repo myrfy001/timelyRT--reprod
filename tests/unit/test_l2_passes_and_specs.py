@@ -154,3 +154,34 @@ def test_l3_zero_alloc_verifier_rejects_loop_alloc():
     bad_ver = verify_l3(host_ir, krn_ir)
     assert not bad_ver.ok
     assert any("Zero-alloc violation" in e for e in bad_ver.errors)
+
+
+def test_cost_model_moe_ep2_vs_dense_tp2_schedule_plans():
+    """Round 4 Audit P0-1: Verify real compiler `schedule_plan` selects NB=1 for MoE EP=2 at M<=1024
+    (due to 2x active-expert weight reread & ragged GEMM launches) while selecting NB=2 (switch@512,
+    comm_cu_fraction=0.167 -> 100/20 CUs) for Dense TP=2."""
+    l1_tp = parse_files(
+        [SPECS / "models/qwen3_dense.py", SPECS / "flows/tp_overlap.py", SPECS / "hardware/k500sm_2x_pcie.py"],
+        module_name="plan_tp2",
+    )
+    l2_tp, _, _, ver_tp = run_optimization_pipeline(l1_tp)
+    assert ver_tp.ok
+    assert l2_tp.schedule_plan.nb_large == 2
+    assert l2_tp.schedule_plan.nb_switch_tokens == 512
+    assert abs(l2_tp.schedule_plan.comm_cu_fraction - 0.167) < 0.02
+
+    l1_moe = parse_files(
+        [SPECS / "models/qwen3_moe.py", SPECS / "flows/tp_overlap.py", SPECS / "hardware/k500sm_2x_pcie.py"],
+        module_name="plan_moe_ep2",
+    )
+    l2_moe, _, _, ver_moe = run_optimization_pipeline(l1_moe)
+    assert ver_moe.ok
+    assert (l2_moe.schedule_plan.nb_large == 1) or (l2_moe.schedule_plan.nb_switch_tokens > 1024)
+
+    l1_pd = parse_files(
+        [SPECS / "models/qwen3_dense.py", SPECS / "flows/pd_streaming.py", SPECS / "hardware/k500sm_1p1d.py"],
+        module_name="plan_p1d1",
+    )
+    l2_pd, _, _, ver_pd = run_optimization_pipeline(l1_pd)
+    assert ver_pd.ok
+    assert l2_pd.schedule_plan.pd_stream_granularity == 1

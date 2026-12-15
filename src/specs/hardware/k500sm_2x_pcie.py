@@ -1,4 +1,4 @@
-"""Hardware spec: 2x Hygon DCU K500SM_AI over PCIe Gen3 x16 (3-hop NUMA)."""
+"""Hardware spec: 2x Hygon DCU K500SM_AI over PCIe Gen4 x16 (16.0 GT/s x16 sysfs; 13.46 GB/s cross-root NUMA P2P)."""
 
 import timely
 

@@ -86,22 +86,33 @@ def estimate_step_time(
     # Per-layer weight bytes per rank (QKV + O + FFN)
     qkv_params = D * (Hq + 2 * Hk) * Dh // tp
     o_params = (Hq * Dh // tp) * D
+    local_experts = max(1, num_experts // ep) if is_moe else 1
+
+    def _layer_params_and_floor(tok_cnt: int) -> Tuple[int, float, int]:
+        if is_moe:
+            # After full EP All-to-All dispatch, each rank receives ~tok_cnt * top_k pairs across local_experts
+            pairs_per_rank = max(1.0, float(tok_cnt * top_k))
+            # Occupancy probability for Zipf/uniform routing across local_experts
+            exp_active = min(float(local_experts), pairs_per_rank)
+            ffn_p = int(exp_active * 3 * D * I)
+            m_eff = max(1, int(round(pairs_per_rank / max(1.0, exp_active))))
+            # 2 attn GEMMs + 2*exp_active ragged expert GEMMs scheduled across 4 parallel CU-masked streams
+            floor_ms = (2.0 + (2.0 * exp_active) / 4.0) * per_gemm_floor_ms
+            return (qkv_params + o_params + ffn_p) * dtype_bytes, floor_ms, m_eff
+        ffn_p = 3 * D * (I // tp)
+        return (qkv_params + o_params + ffn_p) * dtype_bytes, 4.0 * per_gemm_floor_ms, tok_cnt
+
     if is_moe:
-        # Active expert weights touched depends on batch tokens (up to all local experts)
-        expected_active_experts = min(num_experts / ep, max(1.0, tokens * top_k / ep))
-        ffn_params = int(expected_active_experts * 3 * D * I)
         ffn_flops_per_tok = 2 * top_k * 3 * D * I
     else:
-        ffn_params = 3 * D * (I // tp)
         ffn_flops_per_tok = 2 * 3 * D * (I // tp)
 
-    layer_weight_bytes = (qkv_params + o_params + ffn_params) * dtype_bytes
     layer_flops_per_tok = 2 * (qkv_params + o_params) + ffn_flops_per_tok
 
     # Effective hardware compute & bandwidth (calibrated against K500SM microbenchmarks)
     eff_tflops = hw.bf16_tflops * float(hw.attrs.get("gemm_efficiency", 0.49))
     eff_hbm_gbps = hw.hbm_bw_gbps * float(hw.attrs.get("hbm_efficiency", 0.83))
-    # Per-layer fixed hipBLAS GEMM launch + small-M underutilization floor (calibrated: ~0.68ms/layer at M<=32 on K500SM TP=2)
+    # Per-layer fixed hipBLAS GEMM launch + small-M underutilization floor (calibrated on K500SM)
     per_gemm_floor_ms = float(hw.attrs.get("gemm_floor_ms", 0.14))
 
     # Effective communication per layer (2 AllReduces per TP layer, or 2 AllToAlls per EP layer)
@@ -126,20 +137,22 @@ def estimate_step_time(
     bw_policy = hw.contention_policy("hbm_bw", "compute", "comm")
 
     if cand.nb == 1:
-        eff_toks = min(tokens, cand.chunk_size) if cand.chunk_size > 0 else tokens
+        layer_weight_bytes, gemm_floor_ms, m_eff = _layer_params_and_floor(tokens)
+        eff_toks = min(m_eff, cand.chunk_size) if cand.chunk_size > 0 else m_eff
         wave_eff = _wave_efficiency(eff_toks, cand.tile_m, hw.num_cus)
         # Non-tile-aligned chunk size incurs extra tail-wave penalty
         if cand.chunk_size > 0 and (cand.chunk_size % cand.tile_m != 0):
             wave_eff *= 0.90
         comp_layer_ms = ((tokens * layer_flops_per_tok) / (eff_tflops * 1e12 * wave_eff)) * 1000.0
-        mem_layer_ms = max((layer_weight_bytes / (eff_hbm_gbps * 1e9)) * 1000.0, 4.0 * per_gemm_floor_ms)
+        mem_layer_ms = max((layer_weight_bytes / (eff_hbm_gbps * 1e9)) * 1000.0, gemm_floor_ms)
         exec_layer_ms = max(comp_layer_ms, mem_layer_ms) + 0.15 * min(comp_layer_ms, mem_layer_ms)
         total_layer_ms = exec_layer_ms + comm_layer_ms
         exposed_comm = comm_layer_ms
     else:
-        # NB>=2 microbatching: splits tokens into NB chunks -> reads weights NB times!
+        # NB>=2 microbatching: splits tokens into NB chunks -> reads active weights & launches ragged GEMMs NB times!
         nb_val = max(2, cand.nb)
         mb_tokens = max(1, tokens // nb_val)
+        mb_weight_bytes, mb_gemm_floor_ms, mb_m_eff = _layer_params_and_floor(mb_tokens)
         if sm_policy == "partition" and cand.comm_cu_frac > 0.0:
             comp_cu_frac = max(0.5, 1.0 - cand.comm_cu_frac)
             contention_penalty = 1.0
@@ -148,7 +161,7 @@ def estimate_step_time(
             contention_penalty = 1.15 if comm_layer_ms > 0 else 1.0
 
         bw_penalty = 1.05 if (bw_policy == "shared" and comm_layer_ms > 0) else 1.0
-        wave_eff = _wave_efficiency(mb_tokens, cand.tile_m, int(hw.num_cus * comp_cu_frac))
+        wave_eff = _wave_efficiency(mb_m_eff, cand.tile_m, int(hw.num_cus * comp_cu_frac))
         if cand.chunk_size > 0 and (cand.chunk_size % cand.tile_m != 0):
             wave_eff *= 0.90
 
@@ -156,7 +169,7 @@ def estimate_step_time(
             (mb_tokens * layer_flops_per_tok)
             / (eff_tflops * 1e12 * comp_cu_frac * wave_eff)
         ) * 1000.0
-        mb_mem_ms = max((layer_weight_bytes / (eff_hbm_gbps * 1e9)) * 1000.0, 4.0 * per_gemm_floor_ms) * bw_penalty
+        mb_mem_ms = max((mb_weight_bytes / (eff_hbm_gbps * 1e9)) * 1000.0, mb_gemm_floor_ms) * bw_penalty
         mb_exec_ms = (max(mb_comp_ms, mb_mem_ms) + 0.15 * min(mb_comp_ms, mb_mem_ms)) * contention_penalty
 
         if tp > 1 or ep > 1:

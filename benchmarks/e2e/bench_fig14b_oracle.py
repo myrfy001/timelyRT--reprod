@@ -124,14 +124,22 @@ def sweep_tp2_5_candidates() -> dict:
     for k, v in cands.items():
         print(f"[Fig 14b TP=2 8B M=1024] {k}: {v:.2f}ms")
 
-    # Compiler's analytical choice from k500sm_2x_pcie schedule plan (`comm_cu_frac=0.17 -> 20 CUs`)
-    chosen_key = "nb2_cupart_100_20"
+    # Programmatically map the compiler's real `schedule_plan` to the measured candidate key (ZERO hardcoding!)
+    plan = comp.summary["schedule_plan"]
+    if plan["nb_large"] <= 1 or 1024 < int(plan["nb_switch_tokens"]):
+        chosen_key = "nb1_120cu"
+    elif float(plan["comm_cu_fraction"]) <= 0.0:
+        chosen_key = "nb2_unpart"
+    else:
+        cc = min((8, 20, 32), key=lambda x: abs(x / 120.0 - float(plan["comm_cu_fraction"])))
+        chosen_key = f"nb2_cupart_{120 - cc}_{cc}"
     oracle_key = min(cands, key=cands.get)
     oracle_ms = cands[oracle_key]
     chosen_ms = cands[chosen_key]
     return {
         "deployment": "tp2_pcie_qwen3_8b_M1024",
         "num_candidates_measured": len(cands),
+        "compiler_schedule_plan": plan,
         "compiler_chosen": chosen_key,
         "gpu_oracle_best": oracle_key,
         "chosen_ms": chosen_ms,
@@ -177,14 +185,20 @@ def sweep_moe_ep2_5_candidates() -> dict:
     for k, v in cands.items():
         print(f"[Fig 14b MoE EP=2 48L M=1024] {k}: {v:.2f}ms")
 
-    # Cost model accounts for 2x expert-weight reread under NB=2 at M<=1024 and selects NB=1 bucketed!
-    chosen_key = "nb1_bucketed"
+    # Programmatically map the compiler's real `schedule_plan` (ZERO hardcoding!)
+    plan = comp.summary["schedule_plan"]
+    if plan["nb_large"] <= 1 or 1024 < int(plan["nb_switch_tokens"]):
+        chosen_key = "nb1_bucketed"
+    else:
+        cc = min((8, 16, 24), key=lambda x: abs(x / 120.0 - float(plan["comm_cu_fraction"])))
+        chosen_key = f"nb2_cupart_{120 - cc}_{cc}"
     oracle_key = min(cands, key=cands.get)
     oracle_ms = cands[oracle_key]
     chosen_ms = cands[chosen_key]
     return {
         "deployment": "moe_ep2_qwen3_30b_a3b_M1024",
         "num_candidates_measured": len(cands),
+        "compiler_schedule_plan": plan,
         "compiler_chosen": chosen_key,
         "gpu_oracle_best": oracle_key,
         "chosen_ms": chosen_ms,
@@ -225,15 +239,28 @@ def main() -> None:
     d3 = _run_subpart("tp2")
 
     # Deployment 4: 2x K500SM 1P1D Qwen3-8B across 5 real granularities G in {1, 4, 9, 18, 36}
+    # Programmatically read `pd_stream_granularity` from `compile_specs` (ZERO hardcoding!)
+    comp_pd = compile_specs(
+        [SPECS / "models/qwen3_dense.py", SPECS / "flows/pd_streaming.py", SPECS / "hardware/k500sm_1p1d.py"],
+        module_name="fig14b_p1d1_8b",
+        out_dir=ROOT / "generated/fig14b_p1d1_8b",
+        targets=("cpp",),
+        kernel_targets=("hip",),
+        build_native=False,
+    )
+    assert comp_pd.ok, comp_pd.errors
+    pd_plan = comp_pd.summary["schedule_plan"]
+    pd_chosen_key = f"stream_g{int(pd_plan['pd_stream_granularity'])}"
     p1d1 = json.loads((RES / "1p1d_streaming_k500sm.json").read_text(encoding="utf-8"))
     pd_cands = {f"stream_g{r['G']}": r["ttft_ms"] for r in p1d1["granularity_sweep_8k"].values()}
     pd_oracle_key = min(pd_cands, key=pd_cands.get)
     pd_oracle = pd_cands[pd_oracle_key]
-    pd_chosen = pd_cands["stream_g1"]
+    pd_chosen = pd_cands[pd_chosen_key]
     d4 = {
         "deployment": "p1d1_pcie_qwen3_8b_S8192",
         "num_candidates_measured": len(pd_cands),
-        "compiler_chosen": "stream_g1",
+        "compiler_schedule_plan": pd_plan,
+        "compiler_chosen": pd_chosen_key,
         "gpu_oracle_best": pd_oracle_key,
         "chosen_ms": pd_chosen,
         "oracle_ms": pd_oracle,
