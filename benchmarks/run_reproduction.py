@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
-"""Master Reproduction Scorecard Generator & JSON-to-Doc Consistency Gate (Audit #14).
+"""Master Reproduction Scorecard Generator & JSON-to-Doc Consistency Gate (Round 1 + Round 2 Audit).
 
 Aggregates all verified K500SM JSON artifacts in `logs/results/` plus live
-414-candidate L1 schedule space pruning (`search_414_l1_schedule_space()`) into
-`logs/results/reproduction_scorecard.json`.
+full-depth 36-layer L1 schedule space pruning (`search_full_depth_l1_schedule_space()`)
+into `logs/results/reproduction_scorecard.json`.
 
 Run with `--verify-docs` to enforce that `README.md` and `docs/reproduction_report.md`
-match every authoritative JSON artifact and contain zero stale/unverified claims.
+match every authoritative JSON artifact and contain ZERO stale Round 1 or Round 2 claims.
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any, List, Tuple
@@ -35,13 +36,14 @@ def _ratio(a: float | None, b: float | None) -> float | None:
 
 def build_scorecard() -> dict[str, Any]:
     from timelyrt.ir.l1_domain import ContentionRuleIR, L1Hardware
-    from timelyrt.passes.cost_model import search_414_l1_schedule_space
+    from timelyrt.passes.cost_model import search_full_depth_l1_schedule_space
 
     cal = _load("k500sm_calibration.json") or {}
     par = _load("k500sm_parity_verification.json") or {}
     sgl_06 = (_load("sglang_baseline_0.6b.json") or {}).get("qwen3_06b", {})
     sgl_8b = (_load("sglang_baseline_8b.json") or {}).get("qwen3_8b", {})
     sgl_tp2 = _load("sglang_tp2_baseline_8b.json") or {}
+    sgl_tight = _load("sglang_tight_vram_19_7g.json") or {}
     vllm_06 = (_load("vllm_baseline_0.6b.json") or {}).get("qwen3_06b", {})
     vllm_8b = (_load("vllm_baseline_8b.json") or {}).get("qwen3_8b", {})
     vllm_tight = _load("vllm_tight_vram_19_7g.json") or {}
@@ -50,15 +52,18 @@ def build_scorecard() -> dict[str, Any]:
     p1d1 = _load("1p1d_streaming_k500sm.json") or {}
     hyb = _load("hybrid_27b_k500sm.json") or {}
     moe = _load("moe_ep2_k500sm.json") or {}
+    pois_tr = _load("online_poisson_timelyrt_8b.json") or {}
+    pois_sg = _load("online_poisson_sglang_8b.json") or {}
+    pois_vl = _load("online_poisson_vllm_8b.json") or {}
+    fig14b = _load("fig14b_multi_deploy_oracle.json") or {}
 
     tr_06 = single.get("fig13d_qwen3_06b_regimes", {})
     tr_8b = single.get("fig9_qwen3_8b_regimes", {})
     tbl3 = single.get("table3_tight_vram_qwen3_8b", {})
     tbl4 = single.get("table4_fusion_qwen3_8b", {})
-    fig8 = single.get("fig8_online_poisson_qwen3_8b", {})
     fig13 = single.get("fig13ab_host_bubble_qwen3_8b", {})
 
-    # Live 414-candidate L1 schedule space pruning check (Audit #13)
+    # Live full-depth 36-layer L1 schedule space pruning check (Audit #7, ZERO [:23] slicing)
     hw_2x = L1Hardware(
         name="k500sm_2x",
         num_devices=2,
@@ -71,13 +76,15 @@ def build_scorecard() -> dict[str, Any]:
             ContentionRuleIR("hbm_bw", ("compute", "comm"), "shared"),
         ],
     )
-    search_414 = search_414_l1_schedule_space(
+    search_36l = search_full_depth_l1_schedule_space(
         hw_2x, {"L": 36, "D": 4096, "I": 12288, "Hq": 32, "Hk": 8, "Dh": 128, "TP": 2}, tokens=1024
     )
 
     par_models = par.get("models", []) if isinstance(par, dict) else []
     tp2_hw = tp2.get("hw_sweep_2x_k500sm_pcie", {})
     tp2_sweep = tp2_hw.get("sweep", [])
+    tp2_syncfree = tp2_hw.get("live_syncfree_dynamic_trace", {})
+    hyb_pa = hyb.get("native_64layer_prefix_agent_1024_plus_64", {})
 
     scorecard: dict[str, Any] = {
         "hardware": (
@@ -88,8 +95,9 @@ def build_scorecard() -> dict[str, Any]:
             "node11_cf_hcu0_w": 300,
             "node11_cf_hcu1_2_3_w": 100,
             "node12_cf_hcu0_w": 300,
-            "single_dcu_matched_300w": True,
-            "multi_dcu_symmetric_pair": "node11-cf HCU 2 + HCU 3 (100W symmetric)",
+            "single_dcu_matched_300w_41_6g": True,
+            "tp2_moe_symmetric_pair": "node11-cf HCU 2 + HCU 3 (100W symmetric)",
+            "p1d1_prefill_decode_pair": f"node11-cf HCU {p1d1.get('dev_p', 0)} (300W) -> HCU {p1d1.get('dev_d', 2)} (100W)",
         },
         "parity_and_multi_target_hosts": {
             "verified_models": [m["model"] for m in par_models if m.get("exact_match_hf_cpp_py_rust")],
@@ -130,22 +138,42 @@ def build_scorecard() -> dict[str, Any]:
             ),
             "triton_kernel_verification": par.get("triton_kernel_verification", {}),
         },
-        "schedule_search_414": {
-            "total_candidates": search_414["total_candidates"],
-            "pruned_invalid": search_414["pruned_candidates"],
-            "valid_candidates": search_414["valid_candidates"],
-            "pruned_pct": search_414["pruned_pct"],
-            "static_check_ms": search_414["static_check_ms"],
-            "rank_ms": search_414["rank_ms"],
-            "search_ms": search_414["total_search_ms"],
+        "schedule_search_full_depth_36l": {
+            "model_layers": search_36l["model_layers"],
+            "total_candidates": search_36l["total_candidates"],
+            "pruned_invalid": search_36l["pruned_candidates"],
+            "valid_candidates": search_36l["valid_candidates"],
+            "pruned_pct": search_36l["pruned_pct"],
+            "static_check_ms": search_36l["static_check_ms"],
+            "rank_ms": search_36l["rank_ms"],
+            "search_ms": search_36l["total_search_ms"],
+        },
+        "fig14b_multi_deploy_oracle": {
+            "mean_pct_gpu_oracle_across_4_deployments": fig14b.get("mean_pct_gpu_oracle_across_4_deployments"),
+            "deployments": [
+                {
+                    "deployment": d["deployment"],
+                    "num_candidates": d["num_candidates_measured"],
+                    "compiler_chosen": d["compiler_chosen"],
+                    "gpu_oracle_best": d["gpu_oracle_best"],
+                    "pct_gpu_oracle": d["pct_gpu_oracle"],
+                }
+                for d in fig14b.get("deployments", [])
+            ],
         },
         "table3_tight_vram_19_7g": {
             "timelyrt_phys_weights_gib": tbl3.get("phys_weights_gib"),
             "timelyrt_phys_working_mem_mib": tbl3.get("phys_working_mem_mib"),
             "timelyrt_phys_kv_pool_mib": tbl3.get("phys_kv_pool_mib"),
             "timelyrt_kv_tokens": tbl3.get("kv_capacity_tokens"),
+            "sglang_kv_tokens": sgl_tight.get("kv_capacity_tokens"),
             "vllm_kv_tokens": vllm_tight.get("kv_capacity_tokens"),
             "vllm_available_kv_gib": vllm_tight.get("available_kv_cache_gib"),
+            "kv_gain_vs_sglang_pct": round(
+                (tbl3.get("kv_capacity_tokens", 0) / sgl_tight.get("kv_capacity_tokens", 1) - 1.0) * 100.0, 1
+            )
+            if tbl3.get("kv_capacity_tokens") and sgl_tight.get("kv_capacity_tokens")
+            else None,
             "kv_gain_vs_vllm_pct": round(
                 (tbl3.get("kv_capacity_tokens", 0) / vllm_tight.get("kv_capacity_tokens", 1) - 1.0) * 100.0, 1
             )
@@ -178,9 +206,13 @@ def build_scorecard() -> dict[str, Any]:
             "warm_c64_timelyrt": tr_06.get("warm_shared_prefix", {}).get("64", {}).get("output_tput_tok_s"),
             "warm_c64_sglang": sgl_06.get("warm_shared_prefix", {}).get("64", {}).get("output_tput_tok_s"),
             "warm_c64_vllm": vllm_06.get("warm_shared_prefix", {}).get("64", {}).get("output_tput_tok_s"),
+            "stop_c32_timelyrt_tokens": tr_06.get("cold_with_stop_string", {}).get("32", {}).get("output_tokens"),
+            "stop_c32_vllm_tokens": vllm_06.get("cold_with_stop_string", {}).get("32", {}).get("output_tokens"),
             "stop_c32_timelyrt": tr_06.get("cold_with_stop_string", {}).get("32", {}).get("output_tput_tok_s"),
             "stop_c32_sglang": sgl_06.get("cold_with_stop_string", {}).get("32", {}).get("output_tput_tok_s"),
             "stop_c32_vllm": vllm_06.get("cold_with_stop_string", {}).get("32", {}).get("output_tput_tok_s"),
+            "stop_c64_timelyrt_tokens": tr_06.get("cold_with_stop_string", {}).get("64", {}).get("output_tokens"),
+            "stop_c64_vllm_tokens": vllm_06.get("cold_with_stop_string", {}).get("64", {}).get("output_tokens"),
             "stop_c64_timelyrt": tr_06.get("cold_with_stop_string", {}).get("64", {}).get("output_tput_tok_s"),
             "stop_c64_sglang": sgl_06.get("cold_with_stop_string", {}).get("64", {}).get("output_tput_tok_s"),
             "stop_c64_vllm": vllm_06.get("cold_with_stop_string", {}).get("64", {}).get("output_tput_tok_s"),
@@ -199,9 +231,11 @@ def build_scorecard() -> dict[str, Any]:
             "warm_c64_timelyrt": tr_8b.get("warm_shared_prefix", {}).get("64", {}).get("output_tput_tok_s"),
             "warm_c64_sglang": sgl_8b.get("warm_shared_prefix", {}).get("64", {}).get("output_tput_tok_s"),
             "warm_c64_vllm": vllm_8b.get("warm_shared_prefix", {}).get("64", {}).get("output_tput_tok_s"),
-            "online_poisson_tput_tok_s": fig8.get("output_tput_tok_s"),
-            "online_poisson_p95_ttft_ms": fig8.get("p95_ttft_ms"),
-            "online_poisson_p95_tpot_ms": fig8.get("p95_tpot_ms"),
+        },
+        "fig8_online_poisson_3way_41_6g": {
+            "timelyrt": pois_tr.get("rates", {}),
+            "sglang": pois_sg.get("rates", {}),
+            "vllm": pois_vl.get("rates", {}),
         },
         "tp2_real_weights_hcu2_3": {
             "weights_gib_per_rank": tp2_hw.get("weights_gib_per_rank"),
@@ -209,13 +243,19 @@ def build_scorecard() -> dict[str, Any]:
             "nb_switch_tokens": tp2.get("compiler_plan", {}).get("nb_switch_tokens"),
             "avg_pct_gpu_oracle": tp2.get("compiler_plan", {}).get("avg_pct_gpu_oracle"),
             "peak_cu_part_speedup": max((r["speedup_part"] for r in tp2_sweep), default=None),
-            "adaptive_mean_ms": tp2_hw.get("live_dynamic_trace", {}).get("timelyrt_adaptive", {}).get("mean_ms"),
-            "static_nb1_mean_ms": tp2_hw.get("live_dynamic_trace", {}).get("static_nb1", {}).get("mean_ms"),
-            "static_nb2_mean_ms": tp2_hw.get("live_dynamic_trace", {}).get("static_nb2_part", {}).get("mean_ms"),
+            "adaptive_mean_ms": tp2_syncfree.get("timelyrt_adaptive", {}).get("mean_ms"),
+            "static_nb1_mean_ms": tp2_syncfree.get("static_nb1", {}).get("mean_ms"),
+            "static_nb2_mean_ms": tp2_syncfree.get("static_nb2_part", {}).get("mean_ms"),
+            "switch_bubble_us": tp2_syncfree.get("timelyrt_adaptive", {}).get("avg_switch_bubble_us"),
+            "timelyrt_e2e_cold_unique": tp2.get("e2e_cold_unique_256in_128out", {}),
             "sglang_tp2_cold_unique": sgl_tp2.get("cold_unique", {}),
         },
-        "p1d1_real_weights_hcu2_3": {
+        "p1d1_real_weights_flashattn2": {
+            "dev_p": p1d1.get("dev_p"),
+            "dev_d": p1d1.get("dev_d"),
             "parity_g1_vs_g36_exact": p1d1.get("parity_g1_vs_g36_exact"),
+            "prefill_4k_ms": next((p["bulk_g36"]["prefill_ms"] for p in p1d1.get("prompts", []) if p["prompt_len"] == 4096), None),
+            "prefill_16k_ms": next((p["bulk_g36"]["prefill_ms"] for p in p1d1.get("prompts", []) if p["prompt_len"] == 16384), None),
             "wait_4k_bulk_vs_stream_ms": next(
                 ([p["bulk_g36"]["kv_wait_ms"], p["stream_g1"]["kv_wait_ms"]] for p in p1d1.get("prompts", []) if p["prompt_len"] == 4096),
                 None,
@@ -230,18 +270,24 @@ def build_scorecard() -> dict[str, Any]:
             ),
             "concurrent_decode_512": p1d1.get("concurrent_decode_512", {}),
         },
-        "hybrid_27b_real_64layer": {
+        "hybrid_27b_native_compiled_64layer": {
             "phys_weights_gib_measured": hyb.get("phys_weights_gib_measured"),
+            "phys_working_mem_mib_measured": hyb.get("phys_working_mem_mib_measured"),
+            "exact_token_match_vs_hf": hyb.get("parity_vs_huggingface_64layer", {}).get("exact_token_match_vs_hf"),
             "kv_capacity_gain_x": hyb.get("honest_capacity_k500sm_64g", {}).get("kv_capacity_gain_x"),
             "timely_kv_tokens": hyb.get("honest_capacity_k500sm_64g", {}).get("timely_kv_tokens"),
             "uniform_kv_tokens": hyb.get("honest_capacity_k500sm_64g", {}).get("uniform_kv_tokens"),
-            "exact_token_parity": hyb.get("real_64layer_prefix_agent_1024_plus_64", {}).get("exact_token_parity_cold_vs_snap"),
-            "end_to_end_ttft_speedup_x": hyb.get("real_64layer_prefix_agent_1024_plus_64", {}).get("end_to_end_ttft_speedup_x"),
-            "cold_ttft_ms": hyb.get("real_64layer_prefix_agent_1024_plus_64", {}).get("cold_full_prefill_ttft_ms"),
-            "snap_suffix_ttft_ms": hyb.get("real_64layer_prefix_agent_1024_plus_64", {}).get("snap_restore_plus_64tok_suffix_ttft_ms"),
+            "exact_token_parity_cold_vs_snap": hyb_pa.get("exact_token_parity_cold_vs_snap"),
+            "end_to_end_ttft_speedup_x": hyb_pa.get("end_to_end_ttft_speedup_x"),
+            "cold_ttft_ms": hyb_pa.get("cold_full_prefill_ttft_ms"),
+            "snap_clone_d2d_ms": hyb_pa.get("snap_clone_d2d_ms"),
+            "snap_suffix_ttft_ms": hyb_pa.get("snap_restore_plus_64tok_suffix_ttft_ms"),
+            "native_decode_tpot_ms": hyb_pa.get("native_64layer_decode_tpot_ms"),
         },
-        "moe_ep2_ragged_zipf": {
+        "moe_ep2_ragged_exact": {
             "weights_source": moe.get("weights_source"),
+            "routing": moe.get("routing"),
+            "numerical_parity_verified": moe.get("numerical_parity_verified", {}),
             "skew_range": [
                 min((r["load_skew_max_over_mean"] for r in moe.get("sweep", [])), default=None),
                 max((r["load_skew_max_over_mean"] for r in moe.get("sweep", [])), default=None),
@@ -249,6 +295,10 @@ def build_scorecard() -> dict[str, Any]:
             "bucketed_speedup_range": [
                 min((r["bucketed_speedup_vs_serial"] for r in moe.get("sweep", [])), default=None),
                 max((r["bucketed_speedup_vs_serial"] for r in moe.get("sweep", [])), default=None),
+            ],
+            "nb2_overlap_speedup_range": [
+                min((r["nb2_overlap_speedup_vs_serial"] for r in moe.get("sweep", [])), default=None),
+                max((r["nb2_overlap_speedup_vs_serial"] for r in moe.get("sweep", [])), default=None),
             ],
         },
     }
@@ -261,9 +311,7 @@ def verify_docs(scorecard: dict[str, Any]) -> Tuple[bool, List[str]]:
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     report = (ROOT / "docs/reproduction_report.md").read_text(encoding="utf-8")
 
-    import re
-
-    # 1. Forbidden stale Iteration 6/7 numbers that must NEVER reappear!
+    # 1. Forbidden stale Round 1 & Round 2 numbers that must NEVER reappear!
     forbidden = [
         (r"\b9,?709\b", "stale synthetic Hybrid 27B TTFT speedup"),
         (r"\b3\.79[×x]", "stale cold-vs-warm SGLang 0.6B bias"),
@@ -271,6 +319,11 @@ def verify_docs(scorecard: dict[str, Any]) -> Tuple[bool, List[str]]:
         (r"\b96\.39%", "stale old switch@128 TP=2 oracle number"),
         (r"\bauto_slo\b", "forbidden synthetic midpoint SLO gaming"),
         (r"(?<!\d)2\.21\s*ms\b", "stale 1P1D synthetic non-attention 16K wait"),
+        (r"\b142,?092\b", "stale pathological un-tiled 1P1D 16K prefill"),
+        (r"\b7,?563\b", "stale broken [198,198] stop-string token count"),
+        (r"\b2,?978\.9\b", "stale broken [198,198] stop-string C=64 tok/s"),
+        (r"\b2,?440\.42\b", "stale PyTorch Eager HF Hybrid 27B cold TTFT"),
+        (r"\b2\.76[×x]", "stale PyTorch Eager HF Hybrid 27B speedup"),
     ]
     for doc_name, txt in [("README.md", readme), ("docs/reproduction_report.md", report)]:
         for pattern, reason in forbidden:
@@ -282,30 +335,42 @@ def verify_docs(scorecard: dict[str, Any]) -> Tuple[bool, List[str]]:
 
     # 2. Required authoritative JSON-grounded numbers in docs/reproduction_report.md
     tp2 = scorecard["tp2_real_weights_hcu2_3"]
-    hyb = scorecard["hybrid_27b_real_64layer"]
+    hyb = scorecard["hybrid_27b_native_compiled_64layer"]
     t3 = scorecard["table3_tight_vram_19_7g"]
     s06 = scorecard["single_dcu_300w_qwen3_06b"]
     s8 = scorecard["single_dcu_300w_qwen3_8b"]
-    p1d1 = scorecard["p1d1_real_weights_hcu2_3"]
-    moe = scorecard["moe_ep2_ragged_zipf"]
-    s414 = scorecard["schedule_search_414"]
+    p1d1 = scorecard["p1d1_real_weights_flashattn2"]
+    moe = scorecard["moe_ep2_ragged_exact"]
+    s36 = scorecard["schedule_search_full_depth_36l"]
+    f14 = scorecard["fig14b_multi_deploy_oracle"]
+    p3 = scorecard["fig8_online_poisson_3way_41_6g"]
 
     required_report = [
         (f"{t3['timelyrt_kv_tokens']:,}", "Table 3 TimelyRT KV tokens"),
+        (f"{t3['sglang_kv_tokens']:,}", "Table 3 SGLang KV tokens"),
         (f"{t3['vllm_kv_tokens']:,}", "Table 3 vLLM KV tokens"),
         (f"{t3['timelyrt_phys_working_mem_mib']:.1f}", "Table 3 real physical working mem MiB"),
+        (f"{s06['stop_c64_timelyrt_tokens']:,}", "Qwen3-0.6B UTF-8 Stop-String C=64 exact token count"),
         (f"{s06['stop_c64_timelyrt']:,.1f}", "Qwen3-0.6B Stop-String C=64 TimelyRT tok/s"),
         (f"{s06['stop_c64_sglang']:,.1f}", "Qwen3-0.6B Stop-String C=64 SGLang tok/s"),
         (f"{s8['cold_c64_timelyrt']:,.1f}", "Qwen3-8B Cold C=64 TimelyRT tok/s"),
         (f"{s8['warm_c64_timelyrt']:,.1f}", "Qwen3-8B Warm-Prefix C=64 TimelyRT tok/s"),
+        (f"{p3['timelyrt']['8.0']['output_tput_tok_s']:.1f}", "Online Poisson 8.0 req/s TimelyRT tok/s"),
+        (f"{p3['sglang']['8.0']['output_tput_tok_s']:.1f}", "Online Poisson 8.0 req/s SGLang tok/s"),
+        (f"{p3['vllm']['8.0']['output_tput_tok_s']:.1f}", "Online Poisson 8.0 req/s vLLM tok/s"),
         (f"{tp2['avg_pct_gpu_oracle']:.2f}%", "TP=2 real-weight GPU oracle %"),
-        (f"{tp2['adaptive_mean_ms']:.2f}", "TP=2 adaptive dynamic trace mean ms"),
+        (f"{tp2['adaptive_mean_ms']:.2f}", "TP=2 sync-free adaptive trace mean ms"),
+        (f"{tp2['timelyrt_e2e_cold_unique']['64']['output_tput_tok_s']:.1f}", "TP=2 E2E C=64 TimelyRT tok/s"),
+        (f"{p1d1['prefill_4k_ms']:,.1f}", "1P1D 300W FlashAttn2 4K prefill ms"),
         (f"{p1d1['wait_16k_bulk_vs_stream_ms'][0]:.2f}", "1P1D 16K bulk wait ms"),
-        (f"{hyb['end_to_end_ttft_speedup_x']:.2f}", "Hybrid 27B real 64-layer TTFT speedup"),
-        (f"{hyb['kv_capacity_gain_x']:.2f}", "Hybrid 27B honest KV capacity gain"),
-        (f"{moe['bucketed_speedup_range'][0]:.2f}", "MoE ragged bucketed min speedup"),
-        (f"{s414['total_candidates']}", "414-candidate L1 schedule space count"),
-        (f"{s414['pruned_pct']:.1f}", "414-candidate static pruning pct"),
+        (f"{hyb['end_to_end_ttft_speedup_x']:.2f}", "Native Hybrid 27B 64-layer TTFT speedup"),
+        (f"{hyb['snap_suffix_ttft_ms']:.2f}", "Native Hybrid 27B 64-layer snap+suffix TTFT ms"),
+        (f"{hyb['kv_capacity_gain_x']:.2f}", "Native Hybrid 27B honest KV capacity gain"),
+        (f"{moe['bucketed_speedup_range'][1]:.2f}", "MoE exact ragged bucketed peak speedup"),
+        (f"{moe['nb2_overlap_speedup_range'][1]:.2f}", "MoE exact NB=2 overlap speedup"),
+        (f"{s36['total_candidates']}", "Full-depth 36-layer L1 schedule space count"),
+        (f"{s36['pruned_pct']:.2f}", "Full-depth 36-layer static pruning pct"),
+        (f"{f14['mean_pct_gpu_oracle_across_4_deployments']:.2f}%", "Fig. 14b 4-deploy real GPU Oracle mean %"),
     ]
     for needle, desc in required_report:
         if not _has_num(report, needle):
@@ -313,9 +378,11 @@ def verify_docs(scorecard: dict[str, Any]) -> Tuple[bool, List[str]]:
 
     required_readme = [
         (f"{t3['timelyrt_kv_tokens']:,}", "Table 3 TimelyRT KV tokens"),
+        (f"{t3['sglang_kv_tokens']:,}", "Table 3 SGLang KV tokens"),
         (f"{tp2['avg_pct_gpu_oracle']:.2f}%", "TP=2 real-weight GPU oracle %"),
-        (f"{hyb['end_to_end_ttft_speedup_x']:.2f}", "Hybrid 27B real TTFT speedup"),
-        (f"{s06['stop_c64_timelyrt']:,.1f}", "Qwen3-0.6B Stop-String C=64 TimelyRT tok/s"),
+        (f"{hyb['end_to_end_ttft_speedup_x']:.2f}", "Native Hybrid 27B real TTFT speedup"),
+        (f"{s06['stop_c64_timelyrt']:,.1f}", "Qwen3-0.6B UTF-8 Stop-String C=64 TimelyRT tok/s"),
+        (f"{f14['mean_pct_gpu_oracle_across_4_deployments']:.2f}%", "Fig. 14b 4-deploy real GPU Oracle mean %"),
     ]
     for needle, desc in required_readme:
         if not _has_num(readme, needle):

@@ -143,3 +143,33 @@ Every iteration records: Git commit goal, what was implemented/changed, exact co
 - **Real-Weight `1P1D` (`Qwen3-8B`, full $O(S^2)$ causal attention, `timeof(K_pre[l])`)**: **`100.0%` KV wait cut** at 4K/8K/16K (`182.11 -> 0.00 ms`), 100% token parity, `<0.6%` concurrent decode interference.
 - **Ragged Zipf `MoE EP=2` (`12` slabs `2.25 GiB/rank`, `2.47×–3.38×` skew)**: **`1.54×–1.94×`** bucketed grouped speedup over ragged serial.
 - Implemented `--verify-docs` consistency gate in `benchmarks/run_reproduction.py` — **PASSED** along with **48/48** compiler tests.
+
+---
+
+## Round 2 First-Principles Audit Closure (Iterations 11–15)
+
+### Iteration 11 (Commit `d3d0bf9`) — FlashAttention-2 Prefill, Zero-Alloc UTF-8 Stop-String, Unmasked `FlatPlanCache` Verifier, Matched `41.6 GiB` Pool
+- Implemented Matrix-Core FlashAttention-2 causal prefill (`timely_run_flash_prefill_gqa_bf16`, bounded `19.1 MiB` `FlashPrefillScratch`), open-addressing `FlatPlanCache` + flat `decode_graphs[2][513]`, unmasked `g_in_steady_step` on non-graph/prefill steps, and zero-alloc static UTF-8 substring Stop-String matcher (`timely_engine_set_stop_utf8`).
+- Re-ran parity & single-DCU suites on 300W `HCU 0` under matched `41.6 GiB` / `19.7 GiB` pools:
+  - **UTF-8 Stop-String (`Qwen3-0.6B C=64`)**: **`4,725 == 4,725`** exact token match vs vLLM (`C=32`: `2,391` vs `2,392` = `99.96%`), **`2,185.8 tok/s`** (`2,161.7 ms`) vs SGLang `1,906.1 tok/s` (`2,384.9 ms`, **`1.15×`** faster on identical tokens, `allocs = 0`).
+  - **FlashAttention-2 Single-DCU**: `Qwen3-8B Cold C=64` TTFT cut `3,297.8 → 2,478.9 ms`, tput `382.1 → 425.3 tok/s`.
+  - **Table 3 (`19.7 GiB`)**: TimelyRT `phys_work = 116.0 MiB` → **`28,768` KV tokens** (`11` preemptions, `207` evictions in overload stress).
+
+### Iteration 12 (Commit `7997b7d`) — Pure-Library AST-Driven Multi-DCU Backends (`TP=2`, `1P1D`, Exact Ragged `MoE EP=2`)
+- Converted `emit_tp2_engine_cpp`, `emit_1p1d_engine_cpp`, and `emit_moe_ep2_engine_cpp` into AST-driven pure libraries exporting C ABIs (removed all hardcoded benchmark `main()` and benchmark-side `HARNESS_CPP`; added AST mutation test -> **49/49 tests PASS**).
+- **`TP=2` (`HCU 2 + HCU 3`, `8.788 GiB/rank`)**: Strictly staggered 1× `100-CU` `s_comp` + 1× `20-CU` `s_comm` (RCCL stream-safe); `NB=1 == NB=2` exact parity; `1.245×` at `M=1024`; **`100.00%`** mean GPU oracle (`switch@512`); TRUE sync-free GPU-event dynamic trace **`158.48 ms`** (`22.32 µs` switch bubble); fair E2E `256-in/128-out` `C=1: 28.7 vs 17.3 tok/s` (`1.66×` SGLang TP=2), `C=64: 617.7 vs 706.5 tok/s`.
+- **Exact Ragged `MoE EP=2` (`HCU 2 + HCU 3`)**: Randomly shuffled non-adjacent expert IDs (skew `3.09×–3.68×`); replaced slow DTK `hipblasGemmBatchedEx` with largest-first 4-stream parallel `hipBLASLt` + single fused `silu_mul` + `NB=2` CU-masked AllToAll overlap; verified **`max_abs_diff = 0.000000`** (serial vs bucketed) and **`0.000085`** (vs `NB=2` overlap); `1.39×` at `M=64`, **`1.24×`** (`NB=2` overtaking `NB=1`) at `M=1024`.
+
+### Iteration 13 (Commit `9929222`) — Compiled Native C++20/HIP 64-Layer Hybrid `Qwen3.5-27B` Engine
+- Built `src/timelyrt/backends/emit_hybrid_cpp.py` (`spec_loc=65, host_loc=624, krn_loc=734, build=11.03s`) loading real `50.10 GiB` `/models/Qwen3.8-27B` weights natively in C++20/HIP (48 GatedDeltaNet + 16 Full-Attn layers, ZERO PyTorch forward!).
+- Verified **100% exact 64-layer greedy parity vs HuggingFace** (`' 11, 12,'`), **`12.04×`** native Prefix-Agent (`1024+64`) TTFT speedup (`3,693.09 → 306.86 ms`, `0.61 ms` GPU snap clone, `EXACT_COLD_VS_SNAP=True`), `116.79 ms/tok` native decode TPOT, and **`3.51×`** equal-pool (`9.46 GiB`) KV capacity (`136,096` vs `38,752` tok).
+
+### Iteration 14 (Commit `f2dcc99`) — 3-Way Online Poisson (Fig. 8), Table 3 SGLang `19.7 GiB`, Natural 36L Search + 4-Deploy Fig. 14b Oracle, 300W `1P1D`
+- **Table 3 SGLang `19.7 GiB` (`sglang_tight_vram_19_7g.json`)**: Measured **`23,608` KV tokens** → TimelyRT (`28,768`) leads SGLang by **`+21.9%`** and vLLM (`22,000`) by **`+30.8%`**.
+- **3-Way Online Poisson (`41.6 GiB` cap, 300W `HCU 0`)**: Identical `2.0 / 4.0 / 8.0 req/s` trace: TimelyRT **`141.7 / 185.4 / 267.0 tok/s`** beats SGLang `128.2 / 175.2 / 251.1 tok/s` on throughput, p50/p95 TTFT, and p50/p95 TPOT at all 3 rates (vLLM `vllm_hcu`: `164.5 / 248.9 / 394.5 tok/s`).
+- **Full-Depth 36-Layer Schedule Search + Fig. 14b Real GPU Oracle**: Removed `[:23]` slicing & 2-op toys (`336` natural full 36L candidates, `304` pruned = **`90.48%`**); swept 17 compiled candidates across 4 real K500SM deployments → **`99.94%`** mean of exhaustive GPU Oracle.
+- **300W `1P1D` FlashAttention-2 (`HCU 0 → HCU 2`)**: `4K: 1,903.4 ms`, `8K: 5,895.8 ms`, `16K: 20,152.4 ms` (`7.05×` faster than un-tiled `142s`), `100.0%` KV wait cut (`181.19 → 0.00 ms`), `260` sustained concurrent Decode@512 steps (`+0.8% p50 / +2.0% p95`), 100% parity.
+
+### Iteration 15 — Final Scorecard, Documentation Rewrite, & `--verify-docs` Gate
+- Upgraded `benchmarks/run_reproduction.py` with Round 2 forbidden-stale-claim checks and required JSON-grounded assertions across all 14 JSON artifacts.
+- Rewrote `docs/reproduction_report.md`, `README.md`, `docs/paper_audit.md`, and `docs/experiment_log.md`; verified `--verify-docs` **PASSED** and `49/49` compiler tests **PASSED**.
