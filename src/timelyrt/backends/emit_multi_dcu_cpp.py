@@ -840,8 +840,9 @@ struct P1D1Node {{
     FullLayerWeights layers[CFG_L];
 
     int max_toks = 1024;
-    int num_kv_blocks = 1280; // 20,480 tokens (>16K)
+    int num_kv_blocks = 2304; // 36,864 tokens (16K prefill + B=32x512 batched decode!)
     int max_blocks_per_req = 1280;
+    static constexpr int MAX_DEC_REQS = 64;
 
     hip_bfloat16 *act_hidden = nullptr, *act_norm = nullptr, *act_qkv = nullptr;
     hip_bfloat16 *act_q = nullptr, *act_attn_out = nullptr, *act_proj_out = nullptr;
@@ -894,8 +895,8 @@ struct P1D1Node {{
         TIMELY_HIP_CHECK(hipMalloc(&act_gate_up,  T * 2 * CFG_I * 2));
         TIMELY_HIP_CHECK(hipMalloc(&act_silu,     T * CFG_I * 2));
         TIMELY_HIP_CHECK(hipMalloc(&act_down_out, T * CFG_D * 2));
-        TIMELY_HIP_CHECK(hipMalloc(&act_sample_h, 4ULL * CFG_D * 2));
-        TIMELY_HIP_CHECK(hipMalloc(&act_logits,   4ULL * CFG_V * 2));
+        TIMELY_HIP_CHECK(hipMalloc(&act_sample_h, (size_t)MAX_DEC_REQS * CFG_D * 2));
+        TIMELY_HIP_CHECK(hipMalloc(&act_logits,   (size_t)MAX_DEC_REQS * CFG_V * 2));
 
         uint64_t half_kv = (uint64_t)CFG_L * num_kv_blocks * CFG_BLOCK_SIZE * CFG_HK * CFG_DH * 2ULL;
         TIMELY_HIP_CHECK(hipMalloc(&d_k_cache, half_kv));
@@ -905,13 +906,18 @@ struct P1D1Node {{
         TIMELY_HIP_CHECK(hipMalloc(&d_positions, T * 4));
         TIMELY_HIP_CHECK(hipMalloc(&d_slots, T * 4));
         TIMELY_HIP_CHECK(hipMalloc(&d_req_idx, T * 4));
-        TIMELY_HIP_CHECK(hipMalloc(&d_block_tables, (size_t)max_blocks_per_req * 4));
-        TIMELY_HIP_CHECK(hipMalloc(&d_samp_rows, 16));
-        TIMELY_HIP_CHECK(hipMalloc(&d_samp_reqs, 16));
-        TIMELY_HIP_CHECK(hipMalloc(&d_sampled, 16));
+        TIMELY_HIP_CHECK(hipMalloc(&d_block_tables, (size_t)MAX_DEC_REQS * max_blocks_per_req * 4));
+        TIMELY_HIP_CHECK(hipMalloc(&d_samp_rows, MAX_DEC_REQS * 4));
+        TIMELY_HIP_CHECK(hipMalloc(&d_samp_reqs, MAX_DEC_REQS * 4));
+        TIMELY_HIP_CHECK(hipMalloc(&d_sampled, MAX_DEC_REQS * 4));
 
-        std::vector<int32_t> btbl(max_blocks_per_req);
-        for (int i = 0; i < max_blocks_per_req; ++i) btbl[i] = i;
+        std::vector<int32_t> btbl((size_t)MAX_DEC_REQS * max_blocks_per_req, 0);
+        // Req 0: blocks [0..1087] for up to 16K prefill/decode; Reqs 1..32: disjoint 36-block pools [1152..] for B=32x512!
+        for (int i = 0; i < 1088 && i < max_blocks_per_req; ++i) btbl[i] = i;
+        for (int r = 1; r <= 32; ++r) {{
+            int base = 1152 + (r - 1) * 36;
+            for (int b = 0; b < 36; ++b) btbl[(size_t)r * max_blocks_per_req + b] = base + b;
+        }}
         TIMELY_HIP_CHECK(hipMemcpy(d_block_tables, btbl.data(), btbl.size() * 4, hipMemcpyHostToDevice));
     }}
 
@@ -976,6 +982,63 @@ struct P1D1Node {{
         TIMELY_HIP_CHECK(hipStreamSynchronize(s_comp));
         return out_tok;
     }}
+
+    /* Round 3 Audit P1-6: Batched Decode step (B=1 or B=32 concurrent requests at ctx=pos) on node_d! */
+    void run_decode_batch(int B, int pos) {{
+        TIMELY_HIP_CHECK(hipSetDevice(dev_id));
+        std::vector<int32_t> toks(B, 888), poss(B, pos), slots(B), ridx(B), srows(B), sreqs(B);
+        for (int i = 0; i < B; ++i) {{
+            int req_id = (B == 1) ? 0 : (1 + i);
+            ridx[i] = req_id;
+            int blk_base = (B == 1) ? 0 : (1152 + i * 36);
+            slots[i] = (blk_base + (pos / CFG_BLOCK_SIZE)) * CFG_BLOCK_SIZE + (pos % CFG_BLOCK_SIZE);
+            srows[i] = i; sreqs[i] = i;
+        }}
+        TIMELY_HIP_CHECK(hipMemcpyAsync(d_tok_ids, toks.data(), B * 4, hipMemcpyHostToDevice, s_comp));
+        TIMELY_HIP_CHECK(hipMemcpyAsync(d_positions, poss.data(), B * 4, hipMemcpyHostToDevice, s_comp));
+        TIMELY_HIP_CHECK(hipMemcpyAsync(d_slots, slots.data(), B * 4, hipMemcpyHostToDevice, s_comp));
+        TIMELY_HIP_CHECK(hipMemcpyAsync(d_req_idx, ridx.data(), B * 4, hipMemcpyHostToDevice, s_comp));
+        TIMELY_HIP_CHECK(hipMemcpyAsync(d_samp_rows, srows.data(), B * 4, hipMemcpyHostToDevice, s_comp));
+        TIMELY_HIP_CHECK(hipMemcpyAsync(d_samp_reqs, sreqs.data(), B * 4, hipMemcpyHostToDevice, s_comp));
+
+        hipLaunchKernelGGL(timely_embed_lookup_bf16, dim3(B), dim3(BLOCK_THREADS), 0, s_comp,
+            w_embed, d_tok_ids, nullptr, d_req_idx, nullptr, act_hidden, B, CFG_D);
+        hipLaunchKernelGGL(timely_rms_norm_bf16, dim3(B), dim3(BLOCK_THREADS), 0, s_comp,
+            act_hidden, layers[0].in_norm, act_norm, B, CFG_D, CFG_RMS_EPS);
+
+        int64_t lkv = (int64_t)num_kv_blocks * CFG_BLOCK_SIZE * CFG_HK * CFG_DH;
+        float sm_scale = 1.0f / sqrtf((float)CFG_DH);
+        for (int l = 0; l < CFG_L; ++l) {{
+            const auto& lw = layers[l];
+            hip_bfloat16* kl = d_k_cache + (int64_t)l * lkv;
+            hip_bfloat16* vl = d_v_cache + (int64_t)l * lkv;
+            gemm(B, (CFG_HQ + 2 * CFG_HK) * CFG_DH, CFG_D, act_norm, lw.qkv_w, act_qkv);
+            hipLaunchKernelGGL({qk_kernel},
+                dim3(B, CFG_HQ + CFG_HK), dim3(WF_SIZE), 0, s_comp,
+                act_qkv, {qk_args}d_positions, d_slots,
+                act_q, kl, vl, B, CFG_HQ, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, {qk_eps}CFG_ROPE_THETA);
+            hipLaunchKernelGGL(timely_paged_gqa_attention_bf16,
+                dim3(B, CFG_HQ), dim3(BLOCK_THREADS), 0, s_comp,
+                act_q, kl, vl, d_block_tables, d_req_idx, d_positions,
+                act_attn_out, B, CFG_HQ, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, max_blocks_per_req, sm_scale);
+            gemm(B, CFG_D, CFG_HQ * CFG_DH, act_attn_out, lw.o_proj, act_proj_out);
+            hipLaunchKernelGGL(timely_fused_residual_rms_norm_bf16, dim3(B), dim3(BLOCK_THREADS), 0, s_comp,
+                act_hidden, act_proj_out, lw.post_norm, act_norm, B, CFG_D, CFG_RMS_EPS);
+            gemm(B, 2 * CFG_I, CFG_D, act_norm, lw.gate_up_w, act_gate_up);
+            hipLaunchKernelGGL({act_kernel}, dim3(B), dim3(BLOCK_THREADS), 0, s_comp,
+                act_gate_up, act_silu, B, CFG_I);
+            gemm(B, CFG_D, CFG_I, act_silu, lw.down_proj, act_down_out);
+            const hip_bfloat16* nw = (l + 1 < CFG_L) ? layers[l + 1].in_norm : w_final_norm;
+            hipLaunchKernelGGL(timely_fused_residual_rms_norm_bf16, dim3(B), dim3(BLOCK_THREADS), 0, s_comp,
+                act_hidden, act_down_out, nw, act_norm, B, CFG_D, CFG_RMS_EPS);
+        }}
+        hipLaunchKernelGGL(timely_gather_rows_bf16, dim3(B), dim3(BLOCK_THREADS), 0, s_comp,
+            act_norm, d_samp_rows, act_sample_h, B, CFG_D);
+        gemm(B, CFG_V, CFG_D, act_sample_h, w_lm_head, act_logits);
+        hipLaunchKernelGGL(timely_argmax_sample_bf16, dim3(B), dim3(BLOCK_THREADS), 0, s_comp,
+            act_logits, d_samp_reqs, d_sampled, d_sampled, B, CFG_V);
+        TIMELY_HIP_CHECK(hipStreamSynchronize(s_comp));
+    }}
 }};
 
 struct Timely1P1DHandle {{
@@ -1015,10 +1078,12 @@ void timely_1p1d_destroy(Timely1P1DHandle* h) {{
 
 int timely_1p1d_p2p_capable(Timely1P1DHandle* h) {{ return h ? h->can_p2p : 0; }}
 
-void timely_1p1d_prefill_and_transfer(
-    Timely1P1DHandle* h, const int32_t* prompt, int S, int stream_g1,
+void timely_1p1d_prefill_and_transfer_g(
+    Timely1P1DHandle* h, const int32_t* prompt, int S, int granularity_G,
     double* out_pre_ms, double* out_wait_ms, int32_t* out_first_tok
 ) {{
+    int G = (granularity_G <= 0) ? CFG_L : std::min(granularity_G, CFG_L);
+    bool stream_mode = (G < CFG_L);
     TIMELY_HIP_CHECK(hipSetDevice(h->dev_p));
     auto& np = h->node_p;
     auto& nd = h->node_d;
@@ -1048,8 +1113,6 @@ void timely_1p1d_prefill_and_transfer(
             const auto& lw = np.layers[l];
             hip_bfloat16* kl_p = np.d_k_cache + (int64_t)l * lkv;
             hip_bfloat16* vl_p = np.d_v_cache + (int64_t)l * lkv;
-            hip_bfloat16* kl_d = nd.d_k_cache + (int64_t)l * lkv;
-            hip_bfloat16* vl_d = nd.d_v_cache + (int64_t)l * lkv;
 
             np.gemm(chunk, (CFG_HQ + 2 * CFG_HK) * CFG_DH, CFG_D, np.act_norm, lw.qkv_w, np.act_qkv);
             hipLaunchKernelGGL({qk_kernel},
@@ -1057,16 +1120,22 @@ void timely_1p1d_prefill_and_transfer(
                 np.act_qkv, {qk_args}np.d_positions, np.d_slots,
                 np.act_q, kl_p, vl_p, chunk, CFG_HQ, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, {qk_eps}CFG_ROPE_THETA);
 
-            if (stream_g1) {{
-                // Exact `timeof(K_pre[l], V_pre[l])`: trigger P2P IMMEDIATELY after KV-store (BEFORE FlashAttn & FFN!)
+            if (stream_mode && (((l + 1) % G == 0) || (l == CFG_L - 1))) {{
+                int l_start = (l / G) * G;
                 TIMELY_HIP_CHECK(hipEventRecord(h->ev_kv_ready[l], np.s_comp));
                 TIMELY_HIP_CHECK(hipStreamWaitEvent(np.s_tx, h->ev_kv_ready[l], 0));
-                TIMELY_HIP_CHECK(hipMemcpyPeerAsync(kl_d + chunk_kv_off, h->dev_d, kl_p + chunk_kv_off, h->dev_p, chunk_kv_bytes, np.s_tx));
-                TIMELY_HIP_CHECK(hipMemcpyPeerAsync(vl_d + chunk_kv_off, h->dev_d, vl_p + chunk_kv_off, h->dev_p, chunk_kv_bytes, np.s_tx));
-                TIMELY_HIP_CHECK(hipEventRecord(h->ev_kv_done[l], np.s_tx));
+                for (int ll = l_start; ll <= l; ++ll) {{
+                    hip_bfloat16* s_k = np.d_k_cache + (int64_t)ll * lkv + chunk_kv_off;
+                    hip_bfloat16* s_v = np.d_v_cache + (int64_t)ll * lkv + chunk_kv_off;
+                    hip_bfloat16* d_k = nd.d_k_cache + (int64_t)ll * lkv + chunk_kv_off;
+                    hip_bfloat16* d_v = nd.d_v_cache + (int64_t)ll * lkv + chunk_kv_off;
+                    TIMELY_HIP_CHECK(hipMemcpyPeerAsync(d_k, h->dev_d, s_k, h->dev_p, chunk_kv_bytes, np.s_tx));
+                    TIMELY_HIP_CHECK(hipMemcpyPeerAsync(d_v, h->dev_d, s_v, h->dev_p, chunk_kv_bytes, np.s_tx));
+                    TIMELY_HIP_CHECK(hipEventRecord(h->ev_kv_done[ll], np.s_tx));
+                }}
             }}
 
-            // Audit #1: Fast Matrix-Core FlashAttention-2 Causal Prefill!
+            // Round 3 Audit P1-6: Single-Kernel On-Chip MMAC FlashAttention-2 Causal Prefill!
             timely_run_flash_prefill_gqa_bf16(
                 np.s_comp, np.blas, np.flash_sc, np.act_q, kl_p, vl_p,
                 np.d_block_tables, np.act_attn_out, 0, chunk, off,
@@ -1095,7 +1164,7 @@ void timely_1p1d_prefill_and_transfer(
         }}
     }}
     TIMELY_HIP_CHECK(hipEventRecord(h->ev_pre_end, np.s_comp));
-    if (!stream_g1) {{
+    if (!stream_mode) {{
         TIMELY_HIP_CHECK(hipStreamWaitEvent(np.s_tx, h->ev_pre_end, 0));
         size_t total_layer_kv = (size_t)S * CFG_HK * CFG_DH * 2ULL;
         for (int l = 0; l < CFG_L; ++l) {{
@@ -1119,34 +1188,42 @@ void timely_1p1d_prefill_and_transfer(
     TIMELY_HIP_CHECK(hipMemcpy(out_first_tok, np.d_sampled, 4, hipMemcpyDeviceToHost));
 }}
 
+void timely_1p1d_prefill_and_transfer(
+    Timely1P1DHandle* h, const int32_t* prompt, int S, int stream_g1,
+    double* out_pre_ms, double* out_wait_ms, int32_t* out_first_tok
+) {{
+    timely_1p1d_prefill_and_transfer_g(h, prompt, S, stream_g1 ? 1 : CFG_L, out_pre_ms, out_wait_ms, out_first_tok);
+}}
+
 int32_t timely_1p1d_decode_step(Timely1P1DHandle* h, int32_t tok_id, int pos, int wait_g1, int wait_g36) {{
     return h->node_d.run_decode_token(tok_id, pos, wait_g1 ? h->ev_kv_done : nullptr, wait_g36 ? h->ev_tx_end : nullptr);
 }}
 
-/* Audit #1: Sustained full-prefill concurrent Decode@512 interference measurement! */
-void timely_1p1d_concurrent_interference(
-    Timely1P1DHandle* h, int prefill_len, int dec_ctx_len,
+/* Round 3 Audit P1-6: Sustained full-prefill concurrent Decode interference for BOTH B=1 and B=32! */
+void timely_1p1d_concurrent_interference_batched(
+    Timely1P1DHandle* h, int prefill_len, int dec_ctx_len, int batch_B,
     double* out_iso_p50, double* out_iso_p95, double* out_conc_p50, double* out_conc_p95, int* out_conc_steps
 ) {{
+    for (int w = 0; w < 4; ++w) h->node_d.run_decode_batch(batch_B, dec_ctx_len);
     std::vector<double> iso_ms, conc_ms;
     for (int s = 0; s < 24; ++s) {{
         double t0 = now_us();
-        (void)h->node_d.run_decode_token(888, dec_ctx_len + (s % 64), nullptr, nullptr);
+        h->node_d.run_decode_batch(batch_B, dec_ctx_len + (s % 32));
         iso_ms.push_back((now_us() - t0) / 1000.0);
     }}
     std::vector<int32_t> p(prefill_len, 888);
     std::atomic<bool> pre_done{{false}};
     double pre_c = 0.0, wait_c = 0.0; int32_t ft_c = 0;
     std::thread pre_thr([&]() {{
-        // Run 2 back-to-back streaming prefills to keep sustained high-bandwidth PCIe P2P traffic active!
-        timely_1p1d_prefill_and_transfer(h, p.data(), prefill_len, 1, &pre_c, &wait_c, &ft_c);
-        timely_1p1d_prefill_and_transfer(h, p.data(), prefill_len, 1, &pre_c, &wait_c, &ft_c);
+        for (int k = 0; k < 4; ++k) {{
+            timely_1p1d_prefill_and_transfer(h, p.data(), prefill_len, 1, &pre_c, &wait_c, &ft_c);
+        }}
         pre_done.store(true);
     }});
     int step = 0;
     while (!pre_done.load()) {{
         double t0 = now_us();
-        (void)h->node_d.run_decode_token(888, dec_ctx_len + (step % 64), nullptr, nullptr);
+        h->node_d.run_decode_batch(batch_B, dec_ctx_len + (step % 32));
         conc_ms.push_back((now_us() - t0) / 1000.0);
         ++step;
     }}
@@ -1158,6 +1235,14 @@ void timely_1p1d_concurrent_interference(
     *out_conc_p50 = conc_ms[conc_ms.size() / 2];
     *out_conc_p95 = conc_ms[std::min(conc_ms.size() - 1, (size_t)(conc_ms.size() * 0.95))];
     *out_conc_steps = (int)conc_ms.size();
+}}
+
+void timely_1p1d_concurrent_interference(
+    Timely1P1DHandle* h, int prefill_len, int dec_ctx_len,
+    double* out_iso_p50, double* out_iso_p95, double* out_conc_p50, double* out_conc_p95, int* out_conc_steps
+) {{
+    timely_1p1d_concurrent_interference_batched(h, prefill_len, dec_ctx_len, 1,
+        out_iso_p50, out_iso_p95, out_conc_p50, out_conc_p95, out_conc_steps);
 }}
 
 }} // extern "C"

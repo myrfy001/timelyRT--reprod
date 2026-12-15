@@ -164,14 +164,14 @@ def _emit_layer_forward_cpp(ir_info: Dict[str, Any]) -> str:
             lines.append("            if (cur_num_dec_toks > 0) {")
             lines.append("                hipLaunchKernelGGL(timely_paged_gqa_attention_bf16,")
             lines.append("                    dim3(cur_num_dec_toks, CFG_HQ), dim3(BLOCK_THREADS), 0, s_compute,")
-            lines.append("                    act_q, k_layer, v_layer, d_block_tables, d_req_idx, d_positions,")
+            lines.append("                    act_q, k_layer, v_layer, d_block_tables[slot], d_req_idx, d_positions,")
             lines.append("                    act_attn_out, cur_num_dec_toks, CFG_HQ, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, max_blocks_per_req, sm_scale);")
             lines.append("            }")
             lines.append("            for (int ps = 0; ps < cur_num_prefill_segs; ++ps) {")
             lines.append("                const auto& seg = cur_prefill_segs[ps];")
             lines.append("                timely_run_flash_prefill_gqa_bf16(")
             lines.append("                    s_compute, blas, flash_sc, act_q, k_layer, v_layer,")
-            lines.append("                    d_block_tables + (size_t)seg.req_id * max_blocks_per_req,")
+            lines.append("                    d_block_tables[slot] + (size_t)seg.req_id * max_blocks_per_req,")
             lines.append("                    act_attn_out, seg.tok_off, seg.num_toks, seg.q_pos_start,")
             lines.append("                    CFG_HQ, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, sm_scale);")
             lines.append("            }")
@@ -683,8 +683,9 @@ struct TimelyEngineHandle {{
     // Pinned host + device block tables
     int32_t* h_block_tables = nullptr;
     size_t block_tables_bytes = 0;
-    int32_t* d_block_tables = nullptr;
-    bool block_tables_dirty = true;
+    int32_t* d_block_tables[2] = {{nullptr, nullptr}};
+    bool block_tables_dirty[2] = {{true, true}};
+    inline void mark_bt_dirty() {{ block_tables_dirty[0] = true; block_tables_dirty[1] = true; }}
 
     // Pinned host + device ring buffers for 1-copy H2D step metadata & sampled tokens
     PackedStepMeta meta_layout;
@@ -768,7 +769,7 @@ struct TimelyEngineHandle {{
         req_seq_len[victim] = 0;
         req_has_gpu_tok[victim] = 0;
         req_status[victim] = REQ_PREEMPTED;
-        block_tables_dirty = true;
+        mark_bt_dirty();
         ++total_preemptions;
         return true;
     }}
@@ -1040,11 +1041,12 @@ struct TimelyEngineHandle {{
         block_tables_bytes = (size_t)max_reqs * max_blocks_per_req * sizeof(int32_t);
         TIMELY_HIP_CHECK(hipHostMalloc(&h_block_tables, block_tables_bytes));
         std::memset(h_block_tables, 0, block_tables_bytes);
-        TIMELY_HIP_CHECK(hipMalloc(&d_block_tables, block_tables_bytes));
+        TIMELY_HIP_CHECK(hipMalloc(&d_block_tables[0], block_tables_bytes));
+        TIMELY_HIP_CHECK(hipMalloc(&d_block_tables[1], block_tables_bytes));
 
         flash_sc.init(CFG_HQ, CFG_HK, CFG_DH);
         working_mem_bytes = scratch_bytes + flash_sc.total_bytes + blas_lt.workspace_bytes +
-                            (uint64_t)ring_slots * (mb + max_reqs * 8) + block_tables_bytes;
+                            (uint64_t)ring_slots * (mb + max_reqs * 8) + 2 * block_tables_bytes;
 
         size_t free_after_work = 0, tot_mem2 = 0;
         TIMELY_HIP_CHECK(hipMemGetInfo(&free_after_work, &tot_mem2));
@@ -1263,7 +1265,8 @@ void timely_engine_destroy(TimelyEngineHandle* eng) {{
     hipFree(eng->d_scratch);
     hipFree(eng->d_k_cache);
     hipFree(eng->d_v_cache);
-    hipFree(eng->d_block_tables);
+    hipFree(eng->d_block_tables[0]);
+    hipFree(eng->d_block_tables[1]);
     if (eng->h_block_tables) hipHostFree(eng->h_block_tables);
     for (int s = 0; s < eng->ring_slots; ++s) {{
         hipHostFree(eng->h_meta_ring[s]);
@@ -1420,7 +1423,7 @@ int32_t timely_engine_submit(
                     eng->req_num_blocks[r] = bi + 1;
                     eng->req_prompt_pos[r] = (bi + 1) * CFG_BLOCK_SIZE;
                     eng->req_seq_len[r] = (bi + 1) * CFG_BLOCK_SIZE;
-                    eng->block_tables_dirty = true;
+                    eng->mark_bt_dirty();
                     p_hash = bh;
                 }} else {{
                     break;
@@ -1514,7 +1517,7 @@ int32_t timely_engine_step(
             if (blk < 0) continue;
             eng->h_block_tables[(size_t)r * eng->max_blocks_per_req + need_blk] = blk;
             eng->req_num_blocks[r] = need_blk + 1;
-            eng->block_tables_dirty = true;
+            eng->mark_bt_dirty();
         }}
         int32_t phys_blk = eng->h_block_tables[(size_t)r * eng->max_blocks_per_req + need_blk];
         h_tok_ids[num_tokens] = eng->req_last_tok[r];
@@ -1559,7 +1562,7 @@ int32_t timely_engine_step(
                 if (blk < 0) break;
                 eng->h_block_tables[(size_t)r * eng->max_blocks_per_req + need_blk] = blk;
                 eng->req_num_blocks[r] = need_blk + 1;
-                eng->block_tables_dirty = true;
+                eng->mark_bt_dirty();
             }}
             int32_t phys_blk = eng->h_block_tables[(size_t)r * eng->max_blocks_per_req + need_blk];
             h_tok_ids[num_tokens] = pbuf[pos];
@@ -1635,19 +1638,25 @@ int32_t timely_engine_step(
         return emitted;
     }}
 
-    // 2. Async pinned H2D metadata upload on s_compute (100% serialized with prev_slot d_block_tables reads & hipGraphLaunch!)
+    // 2. Round 3 Audit P1-5: Real double-buffered async H2D upload on dedicated `s_h2d` stream under LEAD=1!
+    // Overlaps step `t+1` pinned metadata & block_table H2D transfer with step `t` execution on `s_compute`.
     int h2d_copies = 1;
+    hipStream_t h2d_stream = (eng->lead_steps >= 1) ? eng->s_h2d : eng->s_compute;
     TIMELY_HIP_CHECK(hipMemcpyAsync(
         eng->d_meta_ring[slot], eng->h_meta_ring[slot],
-        eng->meta_layout.total_bytes(), hipMemcpyHostToDevice, eng->s_compute
+        eng->meta_layout.total_bytes(), hipMemcpyHostToDevice, h2d_stream
     ));
-    if (eng->block_tables_dirty) {{
+    if (eng->block_tables_dirty[slot]) {{
         TIMELY_HIP_CHECK(hipMemcpyAsync(
-            eng->d_block_tables, eng->h_block_tables,
-            eng->block_tables_bytes, hipMemcpyHostToDevice, eng->s_compute
+            eng->d_block_tables[slot], eng->h_block_tables,
+            eng->block_tables_bytes, hipMemcpyHostToDevice, h2d_stream
         ));
-        eng->block_tables_dirty = false;
+        eng->block_tables_dirty[slot] = false;
         h2d_copies = 2;
+    }}
+    if (eng->lead_steps >= 1) {{
+        TIMELY_HIP_CHECK(hipEventRecord(eng->ev_h2d_done[slot], eng->s_h2d));
+        TIMELY_HIP_CHECK(hipStreamWaitEvent(eng->s_compute, eng->ev_h2d_done[slot], 0));
     }}
 
     double t_cpu_prep = now_us() - t_cpu0;
@@ -1839,9 +1848,13 @@ int32_t timely_gpu_exec_step(
     ));
     if (block_tables_dirty && block_tables) {{
         std::memcpy(eng->h_block_tables, block_tables, eng->block_tables_bytes);
+        eng->mark_bt_dirty();
+    }}
+    if (eng->block_tables_dirty[slot]) {{
         TIMELY_HIP_CHECK(hipMemcpyAsync(
-            eng->d_block_tables, eng->h_block_tables, eng->block_tables_bytes, hipMemcpyHostToDevice, eng->s_compute
+            eng->d_block_tables[slot], eng->h_block_tables, eng->block_tables_bytes, hipMemcpyHostToDevice, eng->s_compute
         ));
+        eng->block_tables_dirty[slot] = false;
     }}
 
     TIMELY_HIP_CHECK(hipEventRecord(eng->ev_step_start[slot], eng->s_compute));

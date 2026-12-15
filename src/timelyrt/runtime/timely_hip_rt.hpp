@@ -491,44 +491,12 @@ public:
     }
 };
 
-/* Pre-allocated fixed-size scratch pool for Matrix-Core FlashAttention-2 Causal Prefill (Audit #1).
- * Uses O(B_q * B_k) bounded memory (~19 MiB for Hq=32, B_q=256, B_k=256, Dh=128) — zero O(S^2) HBM! */
+/* Zero-HBM-scratch handle for Single-Kernel On-Chip LDS/Register Fused FlashAttention-2 (Round 3 Audit P1-6).
+ * All Q/K/V tiling and online softmax run 100% on-chip (LDS + VGPRs) -> 0 bytes global scratch! */
 struct FlashPrefillScratch {
-    static constexpr int BQ = 256;
-    static constexpr int BK = 256;
-    hip_bfloat16* q_t = nullptr;     // [Hq * BQ * Dh]
-    hip_bfloat16* k_t = nullptr;     // [Hk * BK * Dh]
-    hip_bfloat16* v_t = nullptr;     // [Hk * BK * Dh]
-    float* scores = nullptr;         // [Hq * BQ * BK]
-    hip_bfloat16* probs = nullptr;   // [Hq * BQ * BK]
-    float* o_acc = nullptr;          // [Hq * BQ * Dh]
-    float* m_row = nullptr;          // [Hq * BQ]
-    float* l_row = nullptr;          // [Hq * BQ]
     size_t total_bytes = 0;
-
-    void init(int Hq, int Hk, int Dh) {
-        size_t b_q = (size_t)Hq * BQ * Dh * sizeof(hip_bfloat16);
-        size_t b_kv = (size_t)Hk * BK * Dh * sizeof(hip_bfloat16);
-        size_t b_s = (size_t)Hq * BQ * BK * sizeof(float);
-        size_t b_p = (size_t)Hq * BQ * BK * sizeof(hip_bfloat16);
-        size_t b_o = (size_t)Hq * BQ * Dh * sizeof(float);
-        size_t b_ml = (size_t)Hq * BQ * sizeof(float);
-        TIMELY_HIP_CHECK(hipMalloc(&q_t, b_q));
-        TIMELY_HIP_CHECK(hipMalloc(&k_t, b_kv));
-        TIMELY_HIP_CHECK(hipMalloc(&v_t, b_kv));
-        TIMELY_HIP_CHECK(hipMalloc(&scores, b_s));
-        TIMELY_HIP_CHECK(hipMalloc(&probs, b_p));
-        TIMELY_HIP_CHECK(hipMalloc(&o_acc, b_o));
-        TIMELY_HIP_CHECK(hipMalloc(&m_row, b_ml));
-        TIMELY_HIP_CHECK(hipMalloc(&l_row, b_ml));
-        total_bytes = b_q + 2 * b_kv + b_s + b_p + b_o + 2 * b_ml;
-    }
-
-    void destroy() {
-        auto f = [](auto*& p) { if (p) { hipFree(p); p = nullptr; } };
-        f(q_t); f(k_t); f(v_t); f(scores); f(probs); f(o_acc); f(m_row); f(l_row);
-        total_bytes = 0;
-    }
+    void init(int /*Hq*/, int /*Hk*/, int /*Dh*/) { total_bytes = 0; }
+    void destroy() { total_bytes = 0; }
 };
 
 /* Row-major BF16 GEMM wrapper: C[M, N] = A[M, K] * B[N, K]^T via hipBLAS fallback. */

@@ -57,10 +57,14 @@ def main() -> None:
         ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.c_int, ctypes.c_int,
         ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_int32),
     ]
+    lib.timely_1p1d_prefill_and_transfer_g.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.c_int, ctypes.c_int,
+        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_int32),
+    ]
     lib.timely_1p1d_decode_step.restype = ctypes.c_int32
     lib.timely_1p1d_decode_step.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.c_int, ctypes.c_int, ctypes.c_int]
-    lib.timely_1p1d_concurrent_interference.argtypes = [
-        ctypes.c_void_p, ctypes.c_int, ctypes.c_int,
+    lib.timely_1p1d_concurrent_interference_batched.argtypes = [
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
         ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
         ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
         ctypes.POINTER(ctypes.c_int),
@@ -127,32 +131,54 @@ def main() -> None:
         print(f"  Prompt {S:5d} ({kv_mb:6.1f} MiB KV): Bulk G=36 wait={wb.value:6.2f}ms (pre={pb.value:7.1f}ms) | "
               f"Stream G=1 wait={ws.value:5.2f}ms (pre={ps.value:7.1f}ms) | cut={red:6.2f}% | match={row['tok_match']}")
 
-    # 3. Sustained Full-Prefill Concurrent Decode@512 Interference (8K back-to-back streaming!)
-    ip50, ip95, cp50, cp95, csteps = ctypes.c_double(), ctypes.c_double(), ctypes.c_double(), ctypes.c_double(), ctypes.c_int()
-    lib.timely_1p1d_concurrent_interference(
-        h, 8192, 512, ctypes.byref(ip50), ctypes.byref(ip95), ctypes.byref(cp50), ctypes.byref(cp95), ctypes.byref(csteps)
-    )
-    conc = {
-        "prefill_stream_len": 8192,
-        "concurrent_decode_steps_measured": int(csteps.value),
-        "isolated_p50_ms": round(ip50.value, 2),
-        "isolated_p95_ms": round(ip95.value, 2),
-        "concurrent_p50_ms": round(cp50.value, 2),
-        "concurrent_p95_ms": round(cp95.value, 2),
-    }
-    print("  Sustained Concurrent Decode@512 (during 2x8K streaming):", conc)
+    # 3. Granularity Sweep G in {1, 4, 9, 18, 36} at S=8192 (feeds Fig. 14b 5-deploy Oracle!)
+    gran_sweep_8k = {}
+    arr8k = (ctypes.c_int32 * 8192)(*[500 + ((i * 17) % 20000) for i in range(8192)])
+    for G in (1, 4, 9, 18, 36):
+        pg, wg, ftg = ctypes.c_double(), ctypes.c_double(), ctypes.c_int32()
+        lib.timely_1p1d_prefill_and_transfer_g(h, arr8k, 8192, G, ctypes.byref(pg), ctypes.byref(wg), ctypes.byref(ftg))
+        gran_sweep_8k[f"G={G}"] = {
+            "G": G,
+            "prefill_ms": round(pg.value, 2),
+            "kv_wait_ms": round(wg.value, 2),
+            "ttft_ms": round(pg.value + wg.value, 2),
+        }
+        print(f"  [8K Granularity G={G:2d}] pre={pg.value:6.1f}ms, wait={wg.value:6.2f}ms, ttft={pg.value+wg.value:6.1f}ms")
+
+    # 4. Sustained Full-Prefill Concurrent Decode Interference: BOTH B=1 AND B=32 (ctx=512)!
+    conc_by_b = {}
+    for B in (1, 32):
+        ip50, ip95, cp50, cp95, csteps = ctypes.c_double(), ctypes.c_double(), ctypes.c_double(), ctypes.c_double(), ctypes.c_int()
+        lib.timely_1p1d_concurrent_interference_batched(
+            h, 8192, 512, B, ctypes.byref(ip50), ctypes.byref(ip95), ctypes.byref(cp50), ctypes.byref(cp95), ctypes.byref(csteps)
+        )
+        conc_by_b[f"B={B}"] = {
+            "batch_B": B,
+            "prefill_stream_len": 8192,
+            "dec_ctx_len": 512,
+            "concurrent_decode_steps_measured": int(csteps.value),
+            "isolated_p50_ms": round(ip50.value, 2),
+            "isolated_p95_ms": round(ip95.value, 2),
+            "concurrent_p50_ms": round(cp50.value, 2),
+            "concurrent_p95_ms": round(cp95.value, 2),
+            "p50_delta_pct": round((cp50.value / ip50.value - 1.0) * 100.0, 2),
+            "p95_delta_pct": round((cp95.value / ip95.value - 1.0) * 100.0, 2),
+        }
+        print(f"  Sustained Concurrent Decode (B={B:2d}, ctx=512, during 4x8K streaming):", conc_by_b[f"B={B}"])
 
     lib.timely_1p1d_destroy(h)
 
     res = {
-        "model": "Qwen3-8B_1P1D_real_weights_FlashAttn2",
+        "model": "Qwen3-8B_1P1D_real_weights_FusedMMAC_FlashAttn2",
         "dev_p": dev_p,
         "dev_d": dev_d,
         "p2p_capable": p2p_ok,
         "parity_g1_vs_g36_exact": parity_ok,
         "decoded_tokens": dec_g1,
         "prompts": prompts_res,
-        "concurrent_decode_512": conc,
+        "granularity_sweep_8k": gran_sweep_8k,
+        "concurrent_decode_512": conc_by_b["B=1"],
+        "concurrent_decode_b32_512": conc_by_b["B=32"],
         "build_summary": comp.summary,
     }
     out_json = ROOT / "logs/results/1p1d_streaming_k500sm.json"
