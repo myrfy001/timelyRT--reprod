@@ -60,7 +60,9 @@ def run_collective_rewrites(l2: L2Module) -> L2Module:
                 i += 2
                 continue
 
-            # 3. Fuse post-collective residual_add (+ rms_norm if already fused) into comm epilogue
+            # 3. Annotate cross-stream handoff: AllReduce/ReduceScatter completes on `s_comm`,
+            #    signals GPU event, and `s_compute` executes fused `residual_add + rms_norm`
+            #    (keeping compute-bound norm off the small 20-CU communication partition!).
             if (
                 op.kind == "comm"
                 and op.op_name in ("all_reduce", "reduce_scatter")
@@ -73,21 +75,12 @@ def run_collective_rewrites(l2: L2Module) -> L2Module:
                 )
             ):
                 nxt = lb.ops[i + 1]
-                epilogue_ops = nxt.fused_ops if nxt.fused_ops else (nxt.op_name,)
-                fused_comm = L2OpNode(
-                    node_id=f"{op.node_id}_fused_epilogue",
-                    op_name=f"{op.op_name}_add_norm",
-                    kind="comm",
-                    stream=op.stream,
-                    inputs=op.inputs,
-                    outputs=nxt.outputs,
-                    launch_time=op.launch_time,
-                    phase_order=op.phase_order,
-                    fused_ops=(op.op_name,) + epilogue_ops,
-                    attrs={**op.attrs, "fused_epilogue": epilogue_ops},
-                )
-                new_ops.append(fused_comm)
-                rewrites.append(f"{lb.name}:fuse_post_collective({op.node_id}+{nxt.node_id})")
+                handoff_ev = f"ev_{op.node_id}_done"
+                op.attrs = {**op.attrs, "signal_event": handoff_ev, "epilogue_handoff": nxt.node_id}
+                nxt.attrs = {**nxt.attrs, "wait_event": handoff_ev, "post_collective_epilogue": True}
+                new_ops.append(op)
+                new_ops.append(nxt)
+                rewrites.append(f"{lb.name}:cross_stream_handoff({op.node_id}->{handoff_ev}->{nxt.node_id})")
                 i += 2
                 continue
 

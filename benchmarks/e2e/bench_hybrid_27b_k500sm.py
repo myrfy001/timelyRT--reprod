@@ -72,6 +72,7 @@ def main() -> None:
         out_dir=out_dir,
         targets=("cpp",),
         kernel_targets=("hip",),
+        hbm_cap_bytes=int(round(MATCHED_CAP_GB * (1024**3))),
         build_native=True,
     )
     if not comp.ok:
@@ -285,6 +286,7 @@ def main() -> None:
         "layers_linear": 48,
         "layers_full_attention": 16,
         "build_summary": comp.summary,
+        "l2_merged_gemm_launches_saved": int(comp.summary.get("fusion_stats", {}).get("merged_gemm_launches_saved", 0)),
         "phys_weights_gib_measured": round(ms0["pw"], 2),
         "phys_working_mem_mib_measured": round(ms0["pwork"], 1),
         "allocated_kv_tokens_actual": ms0["kv_cap"],

@@ -202,9 +202,81 @@ def test_multi_dcu_backends_are_ast_driven_pure_libraries():
     assert "timely_hybrid_split_act_mul_bf16" in hyb_mut_cpp
     assert "HCFG_MERGE_GATE_UP = 1" in hyb_base_cpp
     assert "HCFG_MERGE_GATE_UP = 0" in hyb_mut_cpp
+    assert "HCFG_MERGE_FULL_QKV = 1" in hyb_base_cpp
+    assert "HCFG_MERGE_FULL_QKV = 0" in hyb_mut_cpp
+    assert "HCFG_MERGE_LIN_IN = 1" in hyb_base_cpp
+    assert "HCFG_MERGE_LIN_IN = 0" in hyb_mut_cpp
     assert "HCFG_HAS_QK_NORM = 1" in hyb_base_cpp
     assert "HCFG_HAS_CONV1D = 1" in hyb_base_cpp
     assert "timely_hybrid_generate_auto" in hyb_base_cpp
     assert "timely_hybrid_create_capped" in hyb_base_cpp
     assert "snap_stride = 256" in hyb_base_cpp
     assert "timely_hybrid_gated_deltanet_batched_bf16" in hyb_base_cpp
+
+
+def test_round5_l2_backend_alignment_hybrid_memory_and_unfused_multi_dcu():
+    """Round 5 P1-2:
+    1. Hybrid L2 `memory_plan` at 58.86 GiB accurately matches physical 50.10 GiB weights & ~51K KV tokens,
+       and L2 `fusion_stats` merges 16*(3->1) + 48*(4->1) + 64*(2->1) = 240 GEMM launches per step!
+    2. `collective_opt.py` records genuine cross-stream `all_reduce -> event -> fused_residual_add_rms_norm`
+       handoff (never fictitious `all_reduce_add_norm` on `s_comm`).
+    3. Unfused (`no_fusion`) L2 IR drives `emit_tp2_engine_cpp` and `emit_1p1d_engine_cpp` to emit
+       separate Q/K/V, Gate/Up, and unfused `timely_residual_add_bf16` + `timely_rms_norm_bf16`!
+    """
+    from timelyrt.backends.emit_multi_dcu_cpp import emit_1p1d_engine_cpp, emit_tp2_engine_cpp
+
+    hw1 = (SPECS / "hardware/k500sm_1x.py").read_text(encoding="utf-8")
+    cb_flow = (SPECS / "flows/continuous_batch.py").read_text(encoding="utf-8")
+    hyb_text = (SPECS / "models/qwen35_hybrid.py").read_text(encoding="utf-8")
+    l1_hyb = parse_source(hyb_text + "\n\n" + cb_flow + "\n\n" + hw1, module_name="hyb_mem")
+    l2_hyb, _, _, ver_hyb = run_optimization_pipeline(
+        l1_hyb, check_module(l1_hyb), hbm_cap_bytes=int(round(58.86 * (1024**3)))
+    )
+    assert ver_hyb.ok and l2_hyb.memory_plan is not None
+    w_gib = l2_hyb.memory_plan.weights_bytes / (1024**3)
+    assert 49.8 <= w_gib <= 50.4, f"Expected ~50.10 GiB hybrid weights, got {w_gib:.3f}"
+    assert 45_000 <= l2_hyb.memory_plan.kv_capacity_tokens <= 56_000, (
+        f"Expected ~51K KV tokens at 58.86 GiB, got {l2_hyb.memory_plan.kv_capacity_tokens}"
+    )
+    assert l2_hyb.fusion_stats["merged_gemm_launches_saved"] == 240, l2_hyb.fusion_stats
+
+    hw2 = (SPECS / "hardware/k500sm_2x_pcie.py").read_text(encoding="utf-8")
+    tp_sched = (SPECS / "flows/tp_overlap.py").read_text(encoding="utf-8")
+    pd_sched = (SPECS / "flows/pd_streaming.py").read_text(encoding="utf-8")
+    dense_text = (SPECS / "models/qwen3_dense.py").read_text(encoding="utf-8")
+
+    l1_tp = parse_source(dense_text + "\n\n" + tp_sched + "\n\n" + hw2, module_name="tp_align")
+    l2_tp_fus, hir_tp_fus, _, ver_tp_fus = run_optimization_pipeline(l1_tp, check_module(l1_tp), timeof_policy="full_fusion")
+    assert ver_tp_fus.ok
+    assert not any(op.op_name == "all_reduce_add_norm" for blk in l2_tp_fus.layer_blocks for op in blk.ops)
+    assert any("cross_stream_handoff(" in r for r in l2_tp_fus.collective_rewrites), l2_tp_fus.collective_rewrites
+    assert any(
+        op.op_name == "all_reduce" and op.attrs.get("signal_event") and op.attrs.get("epilogue_handoff")
+        for blk in l2_tp_fus.layer_blocks
+        for op in blk.ops
+    )
+    assert any(
+        op.attrs.get("post_collective_epilogue") is True and op.attrs.get("wait_event")
+        for blk in l2_tp_fus.layer_blocks
+        for op in blk.ops
+    )
+    _, hir_tp_unf, _, ver_tp_unf = run_optimization_pipeline(
+        l1_tp, check_module(l1_tp), timeof_policy="no_fusion", enable_cross_layer_res_norm=False
+    )
+    assert ver_tp_unf.ok
+    tp_fus_cpp = emit_tp2_engine_cpp(hir_tp_fus)
+    tp_unf_cpp = emit_tp2_engine_cpp(hir_tp_unf)
+    assert "CFG_MERGED_QKV = 1" in tp_fus_cpp and "CFG_FUSE_RES_NORM = 1" in tp_fus_cpp
+    assert "CFG_MERGED_QKV = 0" in tp_unf_cpp and "CFG_MERGED_GATE_UP = 0" in tp_unf_cpp
+    assert "CFG_FUSE_RES_NORM = 0" in tp_unf_cpp
+    assert "timely_residual_add_bf16" in tp_unf_cpp
+    assert "gemm_strided_c(st, bh, ln, Q_DIM" in tp_unf_cpp
+
+    l1_pd = parse_source(dense_text + "\n\n" + pd_sched + "\n\n" + hw2, module_name="pd_align")
+    _, hir_pd_unf, _, ver_pd_unf = run_optimization_pipeline(
+        l1_pd, check_module(l1_pd), timeof_policy="no_fusion", enable_cross_layer_res_norm=False
+    )
+    assert ver_pd_unf.ok
+    pd_unf_cpp = emit_1p1d_engine_cpp(hir_pd_unf)
+    assert "CFG_MERGED_QKV = 0" in pd_unf_cpp and "CFG_FUSE_RES_NORM = 0" in pd_unf_cpp
+    assert "timely_residual_add_bf16" in pd_unf_cpp

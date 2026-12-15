@@ -85,11 +85,22 @@ def run_host_kernel_coplan(l2: L2Module, *, hbm_cap_bytes: int | None = None) ->
         embed_w = 2 * V * D * dtype_bytes
         weights_bytes = attn_w + moe_w + embed_w
     elif model_arch == "qwen35_hybrid":
-        # Qwen3.5-27B: 48 linear_attention + 16 full_attention
+        # Exact Qwen3.5-27B parameter layout: 48 GatedDeltaNet linear + 16 gated Full-Attn layers (~50.10 GiB BF16)
         L_full = sum(len(lb.layer_indices) for lb in l2.layer_blocks if lb.layer_type == "full_attention")
         L_lin = sum(len(lb.layer_indices) for lb in l2.layer_blocks if lb.layer_type == "linear_attention")
-        full_w = L_full * (D * (Hq + 2 * Hk) * Dh + Hq * Dh * D + 3 * D * I) * dtype_bytes // tp
-        lin_w = L_lin * (D * (3 * D) + D * D + 3 * D * I) * dtype_bytes // tp
+        hk_lin = int(c.get("LINEAR_NUM_K_HEADS", 16))
+        hv_lin = int(c.get("LINEAR_NUM_V_HEADS", 48))
+        dk_lin = int(c.get("LINEAR_KEY_DIM", 128))
+        dv_lin = int(c.get("LINEAR_VAL_DIM", 128))
+        conv_w = int(c.get("CONV_WINDOW", 4))
+        qkv_lin_dim = int(c.get("CONV_DIM", 2 * hk_lin * dk_lin + hv_lin * dv_lin))
+        # Full-Attn: gated q_proj (Hq*2*Dh*D) + k_proj + v_proj + o_proj + SwiGLU MLP (3*D*I)
+        full_layer_params = D * (2 * Hq + 2 * Hk) * Dh + (Hq * Dh) * D + 3 * D * I
+        # Linear-Attn: in_proj_{qkv,z,a,b} + conv1d + out_proj + SwiGLU MLP (3*D*I)
+        lin_in_dim = qkv_lin_dim + hv_lin * dv_lin + 2 * hv_lin
+        lin_layer_params = lin_in_dim * D + qkv_lin_dim * conv_w + D * (hv_lin * dv_lin) + 3 * D * I
+        full_w = L_full * full_layer_params * dtype_bytes // tp
+        lin_w = L_lin * lin_layer_params * dtype_bytes // tp
         embed_w = 2 * V * D * dtype_bytes
         weights_bytes = full_w + lin_w + embed_w
     else:
@@ -128,20 +139,22 @@ def run_host_kernel_coplan(l2: L2Module, *, hbm_cap_bytes: int | None = None) ->
     if model_arch == "qwen35_hybrid":
         L_kv = sum(len(lb.layer_indices) for lb in l2.layer_blocks if lb.layer_type == "full_attention")
         L_lin = sum(len(lb.layer_indices) for lb in l2.layer_blocks if lb.layer_type == "linear_attention")
-        linear_active_slots = int(c.get("LINEAR_ACTIVE_SLOTS", 32))
-        linear_snap_slots = int(c.get("LINEAR_SNAP_SLOTS", 32))
-        # GatedDeltaNet recurrent state: (Hk_lin, Dv, Dk) bf16 + conv1d ring(4) state per layer per slot
-        # Typical Qwen3.5-27B: 48 linear layers, 48 heads * 128 * 128 * 2B = 1.5 MiB/layer -> ~72 MiB/slot?
-        # Using exact config if present; else paper-aligned ~48 MiB/slot -> 64 slots = ~3.0 GiB!
+        linear_active_slots = int(c.get("LINEAR_ACTIVE_SLOTS", 8))
+        linear_snap_slots = int(c.get("LINEAR_SNAP_SLOTS", 4))
+        # Exact runtime state layout: FP32 RecState (4B) [48, 128, 128] + BF16 ConvState (2B) [10240, 4] = 147.75 MiB/slot
+        hk_lin = int(c.get("LINEAR_NUM_K_HEADS", 16))
         lin_heads = int(c.get("LINEAR_NUM_V_HEADS", 48))
         lin_dk = int(c.get("LINEAR_KEY_DIM", 128))
         lin_dv = int(c.get("LINEAR_VAL_DIM", 128))
         conv_w = int(c.get("CONV_WINDOW", 4))
-        per_slot_bytes = L_lin * (lin_heads * lin_dk * lin_dv * dtype_bytes + conv_w * D * dtype_bytes)
+        conv_dim = int(c.get("CONV_DIM", 2 * hk_lin * lin_dk + lin_heads * lin_dv))
+        per_slot_bytes = L_lin * (lin_heads * lin_dk * lin_dv * 4 + conv_w * conv_dim * dtype_bytes)
         linear_state_bytes = (linear_active_slots + linear_snap_slots) * per_slot_bytes
         l2.buffers["linear_recurrent_state"] = L2Buffer(
-            "linear_recurrent_state", "bf16", linear_state_bytes, "hbm_state", num_slots=1
+            "linear_recurrent_state", "fp32", linear_state_bytes, "hbm_state", num_slots=1
         )
+        # ROCm/HIP driver + hipBLASLt runtime context overhead (~3.65 GiB on K500SM DTK 26.04)
+        hip_graph_pool_bytes = max(hip_graph_pool_bytes, int(3.65 * 1024**3))
 
     non_kv_bytes = weights_bytes + scratch_shared + workspace_bytes + hip_graph_pool_bytes + linear_state_bytes
     kv_pool_bytes = max(0, total_hbm - non_kv_bytes)

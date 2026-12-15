@@ -336,9 +336,25 @@ def _lower_func_ast_to_l2_ops(
 
         elif name == "gated_delta_net":
             h_in = data_ins[0] if data_ins else "h_n"
-            _add(f"qkv_lin_{idx}", "qkv_proj", "compute_gemm", (h_in,), (f"qkv_lin_{idx}",), attrs={"weight": "in_proj_qkv"})
+            gdn_p = phase
+            phase += 1
+            for pn, po in (
+                ("in_proj_qkv", f"qkv_lin_{idx}"),
+                ("in_proj_z", f"z_lin_{idx}"),
+                ("in_proj_a", f"a_lin_{idx}"),
+                ("in_proj_b", f"b_lin_{idx}"),
+            ):
+                _add(
+                    f"{pn}_{idx}",
+                    pn,
+                    "compute_gemm",
+                    (h_in,),
+                    (po,),
+                    phase_override=gdn_p,
+                    attrs={"weight": pn, "shared_input": h_in, "merge_group": "gdn_in"},
+                )
             _add(f"conv_ring_{idx}", "conv1d_ring", "compute_mem", (f"qkv_lin_{idx}",), (f"qkv_conv_{idx}",))
-            _add(f"gdn_{idx}", "gated_delta_net", "compute_attn", (f"qkv_conv_{idx}",), outs, attrs=dict(op.attrs))
+            _add(f"gdn_{idx}", "gated_delta_net", "compute_attn", (f"qkv_conv_{idx}", f"z_lin_{idx}", f"a_lin_{idx}", f"b_lin_{idx}"), outs, attrs=dict(op.attrs))
 
         elif name == "moe_ffn":
             h_in = data_ins[0] if data_ins else "h_ffn"

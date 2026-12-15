@@ -54,10 +54,16 @@ def _inspect_hybrid_ir(host_ir: L3HostIR) -> Dict[str, Any]:
     use_gelu = any("gelu" in op for op in all_ops)
     merge_gate_up = (
         any("gate_up" in op for op in all_ops)
-        or (host_ir.timeof_policy != "no_fusion")
+        and (host_ir.timeof_policy != "no_fusion")
     )
-    if host_ir.timeof_policy == "no_fusion":
-        merge_gate_up = False
+    merge_full_qkv = (
+        any("qkv_proj" in op for op in full_ops)
+        and (host_ir.timeof_policy != "no_fusion")
+    )
+    merge_lin_in = (
+        any("gdn_in_proj" in op for op in lin_ops)
+        and (host_ir.timeof_policy != "no_fusion")
+    )
     has_qk_norm = (not full_ops) or any(("q_norm" in op or "qk_norm" in op) for op in full_ops)
     has_conv1d = (not lin_ops) or any("conv1d" in op for op in lin_ops)
 
@@ -69,6 +75,8 @@ def _inspect_hybrid_ir(host_ir: L3HostIR) -> Dict[str, Any]:
         "use_gelu": use_gelu,
         "act_kernel": "timely_fused_gelu_mul_bf16" if use_gelu else "timely_fused_silu_mul_bf16",
         "merge_gate_up": merge_gate_up,
+        "merge_full_qkv": merge_full_qkv,
+        "merge_lin_in": merge_lin_in,
         "has_qk_norm": has_qk_norm,
         "has_conv1d": has_conv1d,
         "full_ops": full_ops,
@@ -100,10 +108,122 @@ def emit_hybrid_engine_cpp(host_ir: L3HostIR) -> str:
     is_full_init = ", ".join("true" if x else "false" for x in spec["is_full_arr"])
     act_kernel = spec["act_kernel"]
     merge_gate_up_int = 1 if spec["merge_gate_up"] else 0
+    merge_full_qkv_int = 1 if spec["merge_full_qkv"] else 0
+    merge_lin_in_int = 1 if spec["merge_lin_in"] else 0
     has_qk_norm_int = 1 if spec["has_qk_norm"] else 0
     has_conv1d_int = 1 if spec["has_conv1d"] else 0
     full_ops_str = ", ".join(spec["full_ops"][:24])
     lin_ops_str = ", ".join(spec["lin_ops"][:24])
+
+    if spec["merge_full_qkv"]:
+        full_w_load = '''uint64_t qkv_b = 0;
+                lw.qkv_w = (hip_bfloat16*)loader.load_merged_rows_to_device(
+                    {p + "self_attn.q_proj.weight", p + "self_attn.k_proj.weight", p + "self_attn.v_proj.weight"}, qkv_b);'''
+        full_qkv_emit_prefill = '''gemm(M_cur, HCFG_FULL_QKV, HCFG_D, act_norm, lw.qkv_w, act_full_qkv);
+                    hipLaunchKernelGGL(timely_hybrid_full_qk_rope_kv_bf16,
+                        dim3(M_cur, HCFG_HQ + HCFG_HK), dim3(BLOCK_THREADS), 0, s_comp,
+                        act_full_qkv, act_full_qkv + HCFG_FULL_QG, act_full_qkv + HCFG_FULL_QG + HCFG_FULL_KV,
+                        HCFG_FULL_QKV, HCFG_FULL_QKV, HCFG_FULL_QKV,
+                        lw.q_norm, lw.k_norm, d_positions, d_slots,
+                        act_q, act_gate, kl, vl, M_cur);'''
+        full_qkv_emit_decode = '''gemm(B, HCFG_FULL_QKV, HCFG_D, act_norm, lw.qkv_w, act_full_qkv);
+                hipLaunchKernelGGL(timely_hybrid_full_qk_rope_kv_bf16,
+                    dim3(B, HCFG_HQ + HCFG_HK), dim3(BLOCK_THREADS), 0, s_comp,
+                    act_full_qkv, act_full_qkv + HCFG_FULL_QG, act_full_qkv + HCFG_FULL_QG + HCFG_FULL_KV,
+                    HCFG_FULL_QKV, HCFG_FULL_QKV, HCFG_FULL_QKV,
+                    lw.q_norm, lw.k_norm, d_positions, d_slots,
+                    act_q, act_gate, kl, vl, B);'''
+    else:
+        full_w_load = '''lw.q_proj = (hip_bfloat16*)loader.load_to_device(p + "self_attn.q_proj.weight", (uint64_t)HCFG_FULL_QG * HCFG_D * 2);
+                lw.k_proj = (hip_bfloat16*)loader.load_to_device(p + "self_attn.k_proj.weight", (uint64_t)HCFG_FULL_KV * HCFG_D * 2);
+                lw.v_proj = (hip_bfloat16*)loader.load_to_device(p + "self_attn.v_proj.weight", (uint64_t)HCFG_FULL_KV * HCFG_D * 2);'''
+        full_qkv_emit_prefill = '''gemm(M_cur, HCFG_FULL_QG, HCFG_D, act_norm, lw.q_proj, act_qg);
+                    gemm(M_cur, HCFG_FULL_KV, HCFG_D, act_norm, lw.k_proj, act_k);
+                    gemm(M_cur, HCFG_FULL_KV, HCFG_D, act_norm, lw.v_proj, act_v);
+                    hipLaunchKernelGGL(timely_hybrid_full_qk_rope_kv_bf16,
+                        dim3(M_cur, HCFG_HQ + HCFG_HK), dim3(BLOCK_THREADS), 0, s_comp,
+                        act_qg, act_k, act_v,
+                        HCFG_FULL_QG, HCFG_FULL_KV, HCFG_FULL_KV,
+                        lw.q_norm, lw.k_norm, d_positions, d_slots,
+                        act_q, act_gate, kl, vl, M_cur);'''
+        full_qkv_emit_decode = '''gemm(B, HCFG_FULL_QG, HCFG_D, act_norm, lw.q_proj, act_qg);
+                gemm(B, HCFG_FULL_KV, HCFG_D, act_norm, lw.k_proj, act_k);
+                gemm(B, HCFG_FULL_KV, HCFG_D, act_norm, lw.v_proj, act_v);
+                hipLaunchKernelGGL(timely_hybrid_full_qk_rope_kv_bf16,
+                    dim3(B, HCFG_HQ + HCFG_HK), dim3(BLOCK_THREADS), 0, s_comp,
+                    act_qg, act_k, act_v,
+                    HCFG_FULL_QG, HCFG_FULL_KV, HCFG_FULL_KV,
+                    lw.q_norm, lw.k_norm, d_positions, d_slots,
+                    act_q, act_gate, kl, vl, B);'''
+
+    if spec["merge_lin_in"]:
+        lin_w_load = '''uint64_t lin_b = 0;
+                lw.in_proj_all = (hip_bfloat16*)loader.load_merged_rows_to_device(
+                    {p + "linear_attn.in_proj_qkv.weight", p + "linear_attn.in_proj_z.weight",
+                     p + "linear_attn.in_proj_a.weight", p + "linear_attn.in_proj_b.weight"}, lin_b);'''
+        lin_proj_emit_prefill = '''gemm(M_cur, HCFG_LIN_ALL, HCFG_D, act_norm, lw.in_proj_all, act_lin_all);
+                    if constexpr (HCFG_HAS_CONV1D != 0) {
+                        hipLaunchKernelGGL(timely_hybrid_causal_conv1d_silu_bf16,
+                            dim3((HCFG_QKV_LIN + 255) / 256), dim3(256), 0, s_comp,
+                            act_lin_all, c_st, lw.conv1d_w, M_cur, HCFG_QKV_LIN, HCFG_LIN_ALL);
+                    }
+                    hipLaunchKernelGGL(timely_hybrid_gated_deltanet_bf16,
+                        dim3(HCFG_HV_LIN), dim3(HCFG_DV_LIN), 0, s_comp,
+                        act_lin_all, act_lin_all + HCFG_QKV_LIN,
+                        act_lin_all + HCFG_QKV_LIN + HCFG_LIN_Z,
+                        act_lin_all + HCFG_QKV_LIN + HCFG_LIN_Z + HCFG_HV_LIN,
+                        HCFG_LIN_ALL, HCFG_LIN_ALL, HCFG_LIN_ALL, HCFG_LIN_ALL,
+                        lw.A_log, lw.dt_bias, lw.lin_norm, r_st, act_lin_out, M_cur);'''
+        lin_proj_emit_decode = '''gemm(B, HCFG_LIN_ALL, HCFG_D, act_norm, lw.in_proj_all, act_lin_all);
+                if constexpr (HCFG_HAS_CONV1D != 0) {
+                    hipLaunchKernelGGL(timely_hybrid_causal_conv1d_silu_batched_bf16,
+                        dim3((HCFG_QKV_LIN + 255) / 256, B), dim3(256), 0, s_comp,
+                        act_lin_all, d_conv_states, d_lin_slot_ids, lw.conv1d_w,
+                        conv_slot_elems, lw.sub_idx, B, HCFG_QKV_LIN, HCFG_LIN_ALL);
+                }
+                hipLaunchKernelGGL(timely_hybrid_gated_deltanet_batched_bf16,
+                    dim3(HCFG_HV_LIN, B), dim3(HCFG_DV_LIN), 0, s_comp,
+                    act_lin_all, act_lin_all + HCFG_QKV_LIN,
+                    act_lin_all + HCFG_QKV_LIN + HCFG_LIN_Z,
+                    act_lin_all + HCFG_QKV_LIN + HCFG_LIN_Z + HCFG_HV_LIN,
+                    HCFG_LIN_ALL, HCFG_LIN_ALL, HCFG_LIN_ALL, HCFG_LIN_ALL,
+                    lw.A_log, lw.dt_bias, lw.lin_norm,
+                    d_rec_states, d_lin_slot_ids, rec_slot_elems, lw.sub_idx, act_lin_out, B);'''
+    else:
+        lin_w_load = '''lw.in_proj_qkv = (hip_bfloat16*)loader.load_to_device(p + "linear_attn.in_proj_qkv.weight", (uint64_t)HCFG_QKV_LIN * HCFG_D * 2);
+                lw.in_proj_z = (hip_bfloat16*)loader.load_to_device(p + "linear_attn.in_proj_z.weight", (uint64_t)HCFG_LIN_Z * HCFG_D * 2);
+                lw.in_proj_a = (hip_bfloat16*)loader.load_to_device(p + "linear_attn.in_proj_a.weight", (uint64_t)HCFG_HV_LIN * HCFG_D * 2);
+                lw.in_proj_b = (hip_bfloat16*)loader.load_to_device(p + "linear_attn.in_proj_b.weight", (uint64_t)HCFG_HV_LIN * HCFG_D * 2);'''
+        lin_proj_emit_prefill = '''gemm(M_cur, HCFG_QKV_LIN, HCFG_D, act_norm, lw.in_proj_qkv, act_qkv_lin);
+                    gemm(M_cur, HCFG_LIN_Z, HCFG_D, act_norm, lw.in_proj_z, act_z);
+                    gemm(M_cur, HCFG_HV_LIN, HCFG_D, act_norm, lw.in_proj_a, act_a);
+                    gemm(M_cur, HCFG_HV_LIN, HCFG_D, act_norm, lw.in_proj_b, act_b);
+                    if constexpr (HCFG_HAS_CONV1D != 0) {
+                        hipLaunchKernelGGL(timely_hybrid_causal_conv1d_silu_bf16,
+                            dim3((HCFG_QKV_LIN + 255) / 256), dim3(256), 0, s_comp,
+                            act_qkv_lin, c_st, lw.conv1d_w, M_cur, HCFG_QKV_LIN, HCFG_QKV_LIN);
+                    }
+                    hipLaunchKernelGGL(timely_hybrid_gated_deltanet_bf16,
+                        dim3(HCFG_HV_LIN), dim3(HCFG_DV_LIN), 0, s_comp,
+                        act_qkv_lin, act_z, act_a, act_b,
+                        HCFG_QKV_LIN, HCFG_LIN_Z, HCFG_HV_LIN, HCFG_HV_LIN,
+                        lw.A_log, lw.dt_bias, lw.lin_norm, r_st, act_lin_out, M_cur);'''
+        lin_proj_emit_decode = '''gemm(B, HCFG_QKV_LIN, HCFG_D, act_norm, lw.in_proj_qkv, act_qkv_lin);
+                gemm(B, HCFG_LIN_Z, HCFG_D, act_norm, lw.in_proj_z, act_z);
+                gemm(B, HCFG_HV_LIN, HCFG_D, act_norm, lw.in_proj_a, act_a);
+                gemm(B, HCFG_HV_LIN, HCFG_D, act_norm, lw.in_proj_b, act_b);
+                if constexpr (HCFG_HAS_CONV1D != 0) {
+                    hipLaunchKernelGGL(timely_hybrid_causal_conv1d_silu_batched_bf16,
+                        dim3((HCFG_QKV_LIN + 255) / 256, B), dim3(256), 0, s_comp,
+                        act_qkv_lin, d_conv_states, d_lin_slot_ids, lw.conv1d_w,
+                        conv_slot_elems, lw.sub_idx, B, HCFG_QKV_LIN, HCFG_QKV_LIN);
+                }
+                hipLaunchKernelGGL(timely_hybrid_gated_deltanet_batched_bf16,
+                    dim3(HCFG_HV_LIN, B), dim3(HCFG_DV_LIN), 0, s_comp,
+                    act_qkv_lin, act_z, act_a, act_b,
+                    HCFG_QKV_LIN, HCFG_LIN_Z, HCFG_HV_LIN, HCFG_HV_LIN,
+                    lw.A_log, lw.dt_bias, lw.lin_norm,
+                    d_rec_states, d_lin_slot_ids, rec_slot_elems, lw.sub_idx, act_lin_out, B);'''
 
     if spec["merge_gate_up"]:
         ffn_gemm_emit = f'''gemm(M_cur, 2 * HCFG_I, HCFG_D, act_norm, lw.gate_up_w, act_gate_up);
@@ -165,10 +285,17 @@ static constexpr int HCFG_HV_LIN = {hv_lin};
 static constexpr int HCFG_DK_LIN = {dk_lin};
 static constexpr int HCFG_DV_LIN = {dv_lin};
 static constexpr int HCFG_QKV_LIN = 2 * HCFG_HK_LIN * HCFG_DK_LIN + HCFG_HV_LIN * HCFG_DV_LIN;
+static constexpr int HCFG_LIN_Z = HCFG_HV_LIN * HCFG_DV_LIN;
+static constexpr int HCFG_LIN_ALL = HCFG_QKV_LIN + HCFG_LIN_Z + 2 * HCFG_HV_LIN;
+static constexpr int HCFG_FULL_QG = HCFG_HQ * 2 * HCFG_DH;
+static constexpr int HCFG_FULL_KV = HCFG_HK * HCFG_DH;
+static constexpr int HCFG_FULL_QKV = HCFG_FULL_QG + 2 * HCFG_FULL_KV;
 static constexpr int HCFG_CONV_K = {conv_k};
 static constexpr int HCFG_BLOCK_SIZE = 16;
 static constexpr float HCFG_RMS_EPS = {rms_eps}f;
 static constexpr int HCFG_MERGE_GATE_UP = {merge_gate_up_int};
+static constexpr int HCFG_MERGE_FULL_QKV = {merge_full_qkv_int};
+static constexpr int HCFG_MERGE_LIN_IN = {merge_lin_in_int};
 static constexpr int HCFG_HAS_QK_NORM = {has_qk_norm_int};
 static constexpr int HCFG_HAS_CONV1D = {has_conv1d_int};
 static constexpr int HCFG_MAX_BATCH = 16;
@@ -268,11 +395,12 @@ __global__ void timely_hybrid_res_rms_norm_1p_bf16(
     }}
 }}
 
-/* Qwen3.5 Full-Attn: split q_proj [M, Hq, 2*Dh] -> q + gate, optional (1+w) q_norm/k_norm + Partial NeoX RoPE + KV store */
+/* Qwen3.5 Full-Attn: split strided q/k/v -> q + gate, optional (1+w) q_norm/k_norm + Partial NeoX RoPE + KV store */
 __global__ void timely_hybrid_full_qk_rope_kv_bf16(
     const hip_bfloat16* __restrict__ qg_in,
     const hip_bfloat16* __restrict__ k_in,
     const hip_bfloat16* __restrict__ v_in,
+    int qg_stride, int k_stride, int v_stride,
     const hip_bfloat16* __restrict__ q_norm_w,
     const hip_bfloat16* __restrict__ k_norm_w,
     const int32_t* __restrict__ positions,
@@ -292,7 +420,7 @@ __global__ void timely_hybrid_full_qk_rope_kv_bf16(
     constexpr int HALF_ROT = HCFG_ROT_DIM / 2;
 
     if (h < HCFG_HQ) {{
-        const hip_bfloat16* src_q = qg_in + ((int64_t)tok * HCFG_HQ + h) * (2 * HCFG_DH);
+        const hip_bfloat16* src_q = qg_in + (int64_t)tok * qg_stride + (int64_t)h * (2 * HCFG_DH);
         const hip_bfloat16* src_g = src_q + HCFG_DH;
         hip_bfloat16* dst_g = gate_out + ((int64_t)tok * HCFG_HQ + h) * HCFG_DH;
         float sq = 0.0f;
@@ -325,8 +453,8 @@ __global__ void timely_hybrid_full_qk_rope_kv_bf16(
         }}
     }} else {{
         int kh = h - HCFG_HQ;
-        const hip_bfloat16* src_k = k_in + ((int64_t)tok * HCFG_HK + kh) * HCFG_DH;
-        const hip_bfloat16* src_v = v_in + ((int64_t)tok * HCFG_HK + kh) * HCFG_DH;
+        const hip_bfloat16* src_k = k_in + (int64_t)tok * k_stride + (int64_t)kh * HCFG_DH;
+        const hip_bfloat16* src_v = v_in + (int64_t)tok * v_stride + (int64_t)kh * HCFG_DH;
         float sq = 0.0f;
         for (int d = tid; d < HCFG_DH; d += blockDim.x) {{
             float v = bf16_to_f32(src_k[d]);
@@ -379,7 +507,7 @@ __global__ void timely_hybrid_causal_conv1d_silu_bf16(
     hip_bfloat16* __restrict__ qkv,
     hip_bfloat16* __restrict__ conv_state,
     const hip_bfloat16* __restrict__ conv_w,
-    int M, int C
+    int M, int C, int qkv_stride
 ) {{
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= C) return;
@@ -392,11 +520,11 @@ __global__ void timely_hybrid_causal_conv1d_silu_bf16(
     float s2 = bf16_to_f32(conv_state[c * 4 + 2]);
     float s3 = bf16_to_f32(conv_state[c * 4 + 3]);
     for (int t = 0; t < M; ++t) {{
-        float x = bf16_to_f32(qkv[(int64_t)t * C + c]);
+        float x = bf16_to_f32(qkv[(int64_t)t * qkv_stride + c]);
         s0 = s1; s1 = s2; s2 = s3; s3 = x;
         float y = s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3;
         y = y / (1.0f + expf(-y));
-        qkv[(int64_t)t * C + c] = f32_to_bf16(y);
+        qkv[(int64_t)t * qkv_stride + c] = f32_to_bf16(y);
     }}
     conv_state[c * 4 + 0] = f32_to_bf16(s0);
     conv_state[c * 4 + 1] = f32_to_bf16(s1);
@@ -406,11 +534,11 @@ __global__ void timely_hybrid_causal_conv1d_silu_bf16(
 
 /* Batched Ring(4) Causal Conv1D + SiLU across B concurrent decode requests (1 step each) */
 __global__ void timely_hybrid_causal_conv1d_silu_batched_bf16(
-    hip_bfloat16* __restrict__ qkv,         // [B, C]
+    hip_bfloat16* __restrict__ qkv,         // [B, qkv_stride]
     hip_bfloat16* __restrict__ conv_pool,   // [num_slots, L_lin, C, 4]
     const int32_t* __restrict__ slot_ids,   // [B]
     const hip_bfloat16* __restrict__ conv_w,// [C, 4]
-    size_t conv_slot_elems, int lin_idx, int B, int C
+    size_t conv_slot_elems, int lin_idx, int B, int C, int qkv_stride
 ) {{
     int c = blockIdx.x * blockDim.x + threadIdx.x;
     int b = blockIdx.y;
@@ -424,10 +552,10 @@ __global__ void timely_hybrid_causal_conv1d_silu_batched_bf16(
     float s0 = bf16_to_f32(cs[c * 4 + 1]);
     float s1 = bf16_to_f32(cs[c * 4 + 2]);
     float s2 = bf16_to_f32(cs[c * 4 + 3]);
-    float s3 = bf16_to_f32(qkv[(int64_t)b * C + c]);
+    float s3 = bf16_to_f32(qkv[(int64_t)b * qkv_stride + c]);
     float y = s0 * w0 + s1 * w1 + s2 * w2 + s3 * w3;
     y = y / (1.0f + expf(-y));
-    qkv[(int64_t)b * C + c] = f32_to_bf16(y);
+    qkv[(int64_t)b * qkv_stride + c] = f32_to_bf16(y);
     cs[c * 4 + 0] = f32_to_bf16(s0);
     cs[c * 4 + 1] = f32_to_bf16(s1);
     cs[c * 4 + 2] = f32_to_bf16(s2);
@@ -440,6 +568,7 @@ __global__ void timely_hybrid_gated_deltanet_bf16(
     const hip_bfloat16* __restrict__ z_in,
     const hip_bfloat16* __restrict__ a_in,
     const hip_bfloat16* __restrict__ b_in,
+    int qkv_stride, int z_stride, int a_stride, int b_stride,
     const hip_bfloat16* __restrict__ A_log,
     const hip_bfloat16* __restrict__ dt_bias,
     const hip_bfloat16* __restrict__ norm_w,
@@ -464,7 +593,7 @@ __global__ void timely_hybrid_gated_deltanet_bf16(
     constexpr float Q_SCALE = 0.08838834764831845f;
 
     for (int t = 0; t < M; ++t) {{
-        const hip_bfloat16* row = qkv + (int64_t)t * HCFG_QKV_LIN;
+        const hip_bfloat16* row = qkv + (int64_t)t * qkv_stride;
         float qv = bf16_to_f32(row[hk * 128 + dv]);
         float kv = bf16_to_f32(row[2048 + hk * 128 + dv]);
         float vv = bf16_to_f32(row[4096 + hv * 128 + dv]);
@@ -479,10 +608,10 @@ __global__ void timely_hybrid_gated_deltanet_bf16(
         __syncthreads();
         if (dv == 0) {{
             smem[3] = rsqrtf(k_sq + 1e-6f);
-            float x = bf16_to_f32(a_in[t * HCFG_HV_LIN + hv]) + dt_b;
+            float x = bf16_to_f32(a_in[(int64_t)t * a_stride + hv]) + dt_b;
             float sp = (x > 20.0f) ? x : log1pf(expf(x));
             s_gexp = expf(neg_exp_A * sp);
-            float bv = bf16_to_f32(b_in[t * HCFG_HV_LIN + hv]);
+            float bv = bf16_to_f32(b_in[(int64_t)t * b_stride + hv]);
             s_beta = 1.0f / (1.0f + expf(-bv));
         }}
         __syncthreads();
@@ -509,7 +638,7 @@ __global__ void timely_hybrid_gated_deltanet_bf16(
         if (dv == 0) smem[2] = rsqrtf(y_sq / 128.0f + HCFG_RMS_EPS);
         __syncthreads();
         float yn = bf16_to_f32(f32_to_bf16(yv * smem[2])) * nw;
-        float zv = bf16_to_f32(z_in[(int64_t)t * HCFG_HV_LIN * 128 + hv * 128 + dv]);
+        float zv = bf16_to_f32(z_in[(int64_t)t * z_stride + hv * 128 + dv]);
         float z_silu = zv / (1.0f + expf(-zv));
         out[(int64_t)t * HCFG_HV_LIN * 128 + hv * 128 + dv] = f32_to_bf16(yn * z_silu);
         __syncthreads();
@@ -524,6 +653,7 @@ __global__ void timely_hybrid_gated_deltanet_batched_bf16(
     const hip_bfloat16* __restrict__ z_in,
     const hip_bfloat16* __restrict__ a_in,
     const hip_bfloat16* __restrict__ b_in,
+    int qkv_stride, int z_stride, int a_stride, int b_stride,
     const hip_bfloat16* __restrict__ A_log,
     const hip_bfloat16* __restrict__ dt_bias,
     const hip_bfloat16* __restrict__ norm_w,
@@ -544,7 +674,7 @@ __global__ void timely_hybrid_gated_deltanet_batched_bf16(
     float* state_hv = rec_pool + (size_t)sid * rec_slot_elems
         + ((size_t)lin_idx * HCFG_HV_LIN + hv) * 128 * 128;
 
-    const hip_bfloat16* row = qkv + (int64_t)b * HCFG_QKV_LIN;
+    const hip_bfloat16* row = qkv + (int64_t)b * qkv_stride;
     float qv = bf16_to_f32(row[hk * 128 + dv]);
     float kv = bf16_to_f32(row[2048 + hk * 128 + dv]);
     float vv = bf16_to_f32(row[4096 + hv * 128 + dv]);
@@ -561,10 +691,10 @@ __global__ void timely_hybrid_gated_deltanet_batched_bf16(
     if (dv == 0) {{
         smem[3] = rsqrtf(k_sq + 1e-6f);
         float neg_exp_A = -expf(bf16_to_f32(A_log[hv]));
-        float x = bf16_to_f32(a_in[b * HCFG_HV_LIN + hv]) + bf16_to_f32(dt_bias[hv]);
+        float x = bf16_to_f32(a_in[(int64_t)b * a_stride + hv]) + bf16_to_f32(dt_bias[hv]);
         float sp = (x > 20.0f) ? x : log1pf(expf(x));
         s_gexp = expf(neg_exp_A * sp);
-        float bv = bf16_to_f32(b_in[b * HCFG_HV_LIN + hv]);
+        float bv = bf16_to_f32(b_in[(int64_t)b * b_stride + hv]);
         s_beta = 1.0f / (1.0f + expf(-bv));
     }}
     __syncthreads();
@@ -594,7 +724,7 @@ __global__ void timely_hybrid_gated_deltanet_batched_bf16(
     if (dv == 0) smem[2] = rsqrtf(y_sq / 128.0f + HCFG_RMS_EPS);
     __syncthreads();
     float yn = bf16_to_f32(f32_to_bf16(yv * smem[2])) * bf16_to_f32(norm_w[dv]);
-    float zv = bf16_to_f32(z_in[(int64_t)b * HCFG_HV_LIN * 128 + hv * 128 + dv]);
+    float zv = bf16_to_f32(z_in[(int64_t)b * z_stride + hv * 128 + dv]);
     float z_silu = zv / (1.0f + expf(-zv));
     out[(int64_t)b * HCFG_HV_LIN * 128 + hv * 128 + dv] = f32_to_bf16(yn * z_silu);
 }}
@@ -605,10 +735,10 @@ struct HybridLayerWeights {{
     hip_bfloat16 *in_norm = nullptr, *post_norm = nullptr;
     hip_bfloat16 *gate_up_w = nullptr, *gate_proj = nullptr, *up_proj = nullptr, *down_proj = nullptr;
     // Full attention
-    hip_bfloat16 *q_proj = nullptr, *k_proj = nullptr, *v_proj = nullptr;
+    hip_bfloat16 *qkv_w = nullptr, *q_proj = nullptr, *k_proj = nullptr, *v_proj = nullptr;
     hip_bfloat16 *q_norm = nullptr, *k_norm = nullptr, *o_proj = nullptr;
     // Linear GatedDeltaNet
-    hip_bfloat16 *in_proj_qkv = nullptr, *in_proj_z = nullptr, *in_proj_a = nullptr, *in_proj_b = nullptr;
+    hip_bfloat16 *in_proj_all = nullptr, *in_proj_qkv = nullptr, *in_proj_z = nullptr, *in_proj_a = nullptr, *in_proj_b = nullptr;
     hip_bfloat16 *conv1d_w = nullptr, *A_log = nullptr, *dt_bias = nullptr, *lin_norm = nullptr, *out_proj = nullptr;
 }};
 
@@ -659,10 +789,10 @@ struct TimelyHybridHandle {{
     uint64_t free_after_weights_bytes = 0, phys_total_used_bytes = 0;
 
     // Activations
-    hip_bfloat16 *act_hidden = nullptr, *act_norm = nullptr, *act_qg = nullptr;
+    hip_bfloat16 *act_hidden = nullptr, *act_norm = nullptr, *act_full_qkv = nullptr, *act_qg = nullptr;
     hip_bfloat16 *act_k = nullptr, *act_v = nullptr, *act_q = nullptr, *act_gate = nullptr;
     hip_bfloat16 *act_attn_out = nullptr, *act_proj_out = nullptr;
-    hip_bfloat16 *act_qkv_lin = nullptr, *act_z = nullptr, *act_a = nullptr, *act_b = nullptr, *act_lin_out = nullptr;
+    hip_bfloat16 *act_lin_all = nullptr, *act_qkv_lin = nullptr, *act_z = nullptr, *act_a = nullptr, *act_b = nullptr, *act_lin_out = nullptr;
     hip_bfloat16 *act_gate_up = nullptr, *act_silu = nullptr, *act_down_out = nullptr;
     hip_bfloat16 *act_sample_h = nullptr, *act_logits = nullptr;
 
@@ -764,18 +894,13 @@ struct TimelyHybridHandle {{
             lw.down_proj = (hip_bfloat16*)loader.load_to_device(p + "mlp.down_proj.weight", (uint64_t)HCFG_D * HCFG_I * 2);
             if (lw.is_full) {{
                 lw.sub_idx = fi++;
-                lw.q_proj = (hip_bfloat16*)loader.load_to_device(p + "self_attn.q_proj.weight", (uint64_t)HCFG_HQ * 2 * HCFG_DH * HCFG_D * 2);
-                lw.k_proj = (hip_bfloat16*)loader.load_to_device(p + "self_attn.k_proj.weight", (uint64_t)HCFG_HK * HCFG_DH * HCFG_D * 2);
-                lw.v_proj = (hip_bfloat16*)loader.load_to_device(p + "self_attn.v_proj.weight", (uint64_t)HCFG_HK * HCFG_DH * HCFG_D * 2);
+                {full_w_load}
                 lw.q_norm = (hip_bfloat16*)loader.load_to_device(p + "self_attn.q_norm.weight", (uint64_t)HCFG_DH * 2);
                 lw.k_norm = (hip_bfloat16*)loader.load_to_device(p + "self_attn.k_norm.weight", (uint64_t)HCFG_DH * 2);
                 lw.o_proj = (hip_bfloat16*)loader.load_to_device(p + "self_attn.o_proj.weight", (uint64_t)HCFG_D * HCFG_HQ * HCFG_DH * 2);
             }} else {{
                 lw.sub_idx = li++;
-                lw.in_proj_qkv = (hip_bfloat16*)loader.load_to_device(p + "linear_attn.in_proj_qkv.weight", (uint64_t)HCFG_QKV_LIN * HCFG_D * 2);
-                lw.in_proj_z = (hip_bfloat16*)loader.load_to_device(p + "linear_attn.in_proj_z.weight", (uint64_t)HCFG_HV_LIN * HCFG_DV_LIN * HCFG_D * 2);
-                lw.in_proj_a = (hip_bfloat16*)loader.load_to_device(p + "linear_attn.in_proj_a.weight", (uint64_t)HCFG_HV_LIN * HCFG_D * 2);
-                lw.in_proj_b = (hip_bfloat16*)loader.load_to_device(p + "linear_attn.in_proj_b.weight", (uint64_t)HCFG_HV_LIN * HCFG_D * 2);
+                {lin_w_load}
                 lw.conv1d_w = (hip_bfloat16*)loader.load_to_device(p + "linear_attn.conv1d.weight", (uint64_t)HCFG_QKV_LIN * HCFG_CONV_K * 2);
                 lw.A_log = (hip_bfloat16*)loader.load_to_device(p + "linear_attn.A_log", (uint64_t)HCFG_HV_LIN * 2);
                 lw.dt_bias = (hip_bfloat16*)loader.load_to_device(p + "linear_attn.dt_bias", (uint64_t)HCFG_HV_LIN * 2);
@@ -792,17 +917,25 @@ struct TimelyHybridHandle {{
         size_t T = (size_t)max_toks;
         TIMELY_HIP_CHECK(hipMalloc(&act_hidden,   T * HCFG_D * 2));
         TIMELY_HIP_CHECK(hipMalloc(&act_norm,     T * HCFG_D * 2));
-        TIMELY_HIP_CHECK(hipMalloc(&act_qg,       T * HCFG_HQ * 2 * HCFG_DH * 2));
-        TIMELY_HIP_CHECK(hipMalloc(&act_k,        T * HCFG_HK * HCFG_DH * 2));
-        TIMELY_HIP_CHECK(hipMalloc(&act_v,        T * HCFG_HK * HCFG_DH * 2));
+        if constexpr (HCFG_MERGE_FULL_QKV != 0) {{
+            TIMELY_HIP_CHECK(hipMalloc(&act_full_qkv, T * HCFG_FULL_QKV * 2));
+        }} else {{
+            TIMELY_HIP_CHECK(hipMalloc(&act_qg,   T * HCFG_FULL_QG * 2));
+            TIMELY_HIP_CHECK(hipMalloc(&act_k,    T * HCFG_FULL_KV * 2));
+            TIMELY_HIP_CHECK(hipMalloc(&act_v,    T * HCFG_FULL_KV * 2));
+        }}
         TIMELY_HIP_CHECK(hipMalloc(&act_q,        T * HCFG_HQ * HCFG_DH * 2));
         TIMELY_HIP_CHECK(hipMalloc(&act_gate,     T * HCFG_HQ * HCFG_DH * 2));
         TIMELY_HIP_CHECK(hipMalloc(&act_attn_out, T * HCFG_HQ * HCFG_DH * 2));
         TIMELY_HIP_CHECK(hipMalloc(&act_proj_out, T * HCFG_D * 2));
-        TIMELY_HIP_CHECK(hipMalloc(&act_qkv_lin,  T * HCFG_QKV_LIN * 2));
-        TIMELY_HIP_CHECK(hipMalloc(&act_z,        T * HCFG_HV_LIN * HCFG_DV_LIN * 2));
-        TIMELY_HIP_CHECK(hipMalloc(&act_a,        T * HCFG_HV_LIN * 2));
-        TIMELY_HIP_CHECK(hipMalloc(&act_b,        T * HCFG_HV_LIN * 2));
+        if constexpr (HCFG_MERGE_LIN_IN != 0) {{
+            TIMELY_HIP_CHECK(hipMalloc(&act_lin_all, T * HCFG_LIN_ALL * 2));
+        }} else {{
+            TIMELY_HIP_CHECK(hipMalloc(&act_qkv_lin, T * HCFG_QKV_LIN * 2));
+            TIMELY_HIP_CHECK(hipMalloc(&act_z,       T * HCFG_LIN_Z * 2));
+            TIMELY_HIP_CHECK(hipMalloc(&act_a,       T * HCFG_HV_LIN * 2));
+            TIMELY_HIP_CHECK(hipMalloc(&act_b,       T * HCFG_HV_LIN * 2));
+        }}
         TIMELY_HIP_CHECK(hipMalloc(&act_lin_out,  T * HCFG_HV_LIN * HCFG_DV_LIN * 2));
         TIMELY_HIP_CHECK(hipMalloc(&act_gate_up,  T * 2 * HCFG_I * 2));
         TIMELY_HIP_CHECK(hipMalloc(&act_silu,     T * HCFG_I * 2));
@@ -898,13 +1031,7 @@ struct TimelyHybridHandle {{
                 if (lw.is_full) {{
                     hip_bfloat16* kl = d_k_cache + (int64_t)lw.sub_idx * lkv;
                     hip_bfloat16* vl = d_v_cache + (int64_t)lw.sub_idx * lkv;
-                    gemm(M_cur, HCFG_HQ * 2 * HCFG_DH, HCFG_D, act_norm, lw.q_proj, act_qg);
-                    gemm(M_cur, HCFG_HK * HCFG_DH, HCFG_D, act_norm, lw.k_proj, act_k);
-                    gemm(M_cur, HCFG_HK * HCFG_DH, HCFG_D, act_norm, lw.v_proj, act_v);
-                    hipLaunchKernelGGL(timely_hybrid_full_qk_rope_kv_bf16,
-                        dim3(M_cur, HCFG_HQ + HCFG_HK), dim3(BLOCK_THREADS), 0, s_comp,
-                        act_qg, act_k, act_v, lw.q_norm, lw.k_norm, d_positions, d_slots,
-                        act_q, act_gate, kl, vl, M_cur);
+                    {full_qkv_emit_prefill}
                     if (M_cur >= 4) {{
                         timely_run_flash_prefill_gqa_bf16(
                             s_comp, blas, flash_sc, act_q, kl, vl,
@@ -924,18 +1051,7 @@ struct TimelyHybridHandle {{
                 }} else {{
                     hip_bfloat16* c_st = conv_base + (size_t)lw.sub_idx * HCFG_QKV_LIN * HCFG_CONV_K;
                     float* r_st = rec_base + (size_t)lw.sub_idx * HCFG_HV_LIN * HCFG_DK_LIN * HCFG_DV_LIN;
-                    gemm(M_cur, HCFG_QKV_LIN, HCFG_D, act_norm, lw.in_proj_qkv, act_qkv_lin);
-                    gemm(M_cur, HCFG_HV_LIN * HCFG_DV_LIN, HCFG_D, act_norm, lw.in_proj_z, act_z);
-                    gemm(M_cur, HCFG_HV_LIN, HCFG_D, act_norm, lw.in_proj_a, act_a);
-                    gemm(M_cur, HCFG_HV_LIN, HCFG_D, act_norm, lw.in_proj_b, act_b);
-                    if constexpr (HCFG_HAS_CONV1D != 0) {{
-                        hipLaunchKernelGGL(timely_hybrid_causal_conv1d_silu_bf16,
-                            dim3((HCFG_QKV_LIN + 255) / 256), dim3(256), 0, s_comp,
-                            act_qkv_lin, c_st, lw.conv1d_w, M_cur, HCFG_QKV_LIN);
-                    }}
-                    hipLaunchKernelGGL(timely_hybrid_gated_deltanet_bf16,
-                        dim3(HCFG_HV_LIN), dim3(HCFG_DV_LIN), 0, s_comp,
-                        act_qkv_lin, act_z, act_a, act_b, lw.A_log, lw.dt_bias, lw.lin_norm, r_st, act_lin_out, M_cur);
+                    {lin_proj_emit_prefill}
                     gemm(M_cur, HCFG_D, HCFG_HV_LIN * HCFG_DV_LIN, act_lin_out, lw.out_proj, act_proj_out);
                 }}
                 hipLaunchKernelGGL(timely_hybrid_res_rms_norm_1p_bf16, dim3(M_cur), dim3(BLOCK_THREADS), 0, s_comp,
@@ -991,13 +1107,7 @@ struct TimelyHybridHandle {{
             if (lw.is_full) {{
                 hip_bfloat16* kl = d_k_cache + (int64_t)lw.sub_idx * lkv;
                 hip_bfloat16* vl = d_v_cache + (int64_t)lw.sub_idx * lkv;
-                gemm(B, HCFG_HQ * 2 * HCFG_DH, HCFG_D, act_norm, lw.q_proj, act_qg);
-                gemm(B, HCFG_HK * HCFG_DH, HCFG_D, act_norm, lw.k_proj, act_k);
-                gemm(B, HCFG_HK * HCFG_DH, HCFG_D, act_norm, lw.v_proj, act_v);
-                hipLaunchKernelGGL(timely_hybrid_full_qk_rope_kv_bf16,
-                    dim3(B, HCFG_HQ + HCFG_HK), dim3(BLOCK_THREADS), 0, s_comp,
-                    act_qg, act_k, act_v, lw.q_norm, lw.k_norm, d_positions, d_slots,
-                    act_q, act_gate, kl, vl, B);
+                {full_qkv_emit_decode}
                 hipLaunchKernelGGL(timely_paged_gqa_attention_bf16,
                     dim3(B, HCFG_HQ), dim3(BLOCK_THREADS), 0, s_comp,
                     act_q, kl, vl, d_block_tables, d_req_idx, d_positions,
@@ -1007,20 +1117,7 @@ struct TimelyHybridHandle {{
                     act_attn_out, act_gate, total_ao);
                 gemm(B, HCFG_D, HCFG_HQ * HCFG_DH, act_attn_out, lw.o_proj, act_proj_out);
             }} else {{
-                gemm(B, HCFG_QKV_LIN, HCFG_D, act_norm, lw.in_proj_qkv, act_qkv_lin);
-                gemm(B, HCFG_HV_LIN * HCFG_DV_LIN, HCFG_D, act_norm, lw.in_proj_z, act_z);
-                gemm(B, HCFG_HV_LIN, HCFG_D, act_norm, lw.in_proj_a, act_a);
-                gemm(B, HCFG_HV_LIN, HCFG_D, act_norm, lw.in_proj_b, act_b);
-                if constexpr (HCFG_HAS_CONV1D != 0) {{
-                    hipLaunchKernelGGL(timely_hybrid_causal_conv1d_silu_batched_bf16,
-                        dim3((HCFG_QKV_LIN + 255) / 256, B), dim3(256), 0, s_comp,
-                        act_qkv_lin, d_conv_states, d_lin_slot_ids, lw.conv1d_w,
-                        conv_slot_elems, lw.sub_idx, B, HCFG_QKV_LIN);
-                }}
-                hipLaunchKernelGGL(timely_hybrid_gated_deltanet_batched_bf16,
-                    dim3(HCFG_HV_LIN, B), dim3(HCFG_DV_LIN), 0, s_comp,
-                    act_qkv_lin, act_z, act_a, act_b, lw.A_log, lw.dt_bias, lw.lin_norm,
-                    d_rec_states, d_lin_slot_ids, rec_slot_elems, lw.sub_idx, act_lin_out, B);
+                {lin_proj_emit_decode}
                 gemm(B, HCFG_D, HCFG_HV_LIN * HCFG_DV_LIN, act_lin_out, lw.out_proj, act_proj_out);
             }}
             hipLaunchKernelGGL(timely_hybrid_res_rms_norm_1p_bf16, dim3(B), dim3(BLOCK_THREADS), 0, s_comp,

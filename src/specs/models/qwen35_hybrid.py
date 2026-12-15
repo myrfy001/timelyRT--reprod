@@ -13,20 +13,22 @@ V = 248320
 Hq = 24
 Hk = 4
 Dh = 256
+LINEAR_NUM_K_HEADS = 16
 LINEAR_NUM_V_HEADS = 48
 LINEAR_KEY_DIM = 128
 LINEAR_VAL_DIM = 128
+CONV_DIM = 10240
 CONV_WINDOW = 4
-LINEAR_ACTIVE_SLOTS = 32
-LINEAR_SNAP_SLOTS = 32
+LINEAR_ACTIVE_SLOTS = 8
+LINEAR_SNAP_SLOTS = 4
 R = 32
 S = 8192
 
 # Three heterogeneous per-axis state pools (eliminates uniform block padding!)
 K = timely.State((16, R, S, Hk, Dh), (dense, singleton, paged(16), dense, dense), layer_subset="full_attention")
 V_cache = timely.State((16, R, S, Hk, Dh), (dense, singleton, paged(16), dense, dense), layer_subset="full_attention")
-RecState = timely.State((48, R, 48, 128, 128), (dense, singleton_snap(32), dense, dense, dense), layer_subset="linear_attention")
-ConvState = timely.State((48, R, 4, D), (dense, singleton_snap(32), ring(4), dense), layer_subset="linear_attention")
+RecState = timely.State((48, R, 48, 128, 128), (dense, singleton_snap(12), dense, dense, dense), layer_subset="linear_attention")
+ConvState = timely.State((48, R, 4, CONV_DIM), (dense, singleton_snap(12), ring(4), dense), layer_subset="linear_attention")
 
 
 @timely.func
