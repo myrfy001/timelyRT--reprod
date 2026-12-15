@@ -77,7 +77,7 @@ struct MoERank {
 
     int max_toks = 1024;
     hip_bfloat16 *act_h = nullptr, *act_qkv = nullptr, *act_o = nullptr;
-    hip_bfloat16 *router_logits = nullptr;
+    hip_bfloat16 *router_logits = nullptr, *router_logits_gemm = nullptr;
     hip_bfloat16 *perm_in = nullptr, *ep_recv = nullptr, *exp_gu = nullptr, *exp_silu = nullptr, *exp_out = nullptr, *comb_out = nullptr;
     int32_t *d_topk_ids = nullptr, *d_exp_counts = nullptr, *d_sorted_tok = nullptr, *d_tok_to_pair = nullptr;
     float *d_topk_w = nullptr;
@@ -104,15 +104,17 @@ struct MoERank {
 
         size_t T = (size_t)max_toks;
         size_t P = T * CFG_TOPK;
+        size_t P_pad = std::max(P, T * (size_t)(CFG_LOCAL_E / 4 + 2));
         TIMELY_HIP_CHECK(hipMalloc(&act_h, T * CFG_D * 2));
         TIMELY_HIP_CHECK(hipMalloc(&act_qkv, T * (CFG_HQ + 2 * CFG_HK) * CFG_DH * 2));
         TIMELY_HIP_CHECK(hipMalloc(&act_o, T * CFG_D * 2));
         TIMELY_HIP_CHECK(hipMalloc(&router_logits, T * CFG_E * 2));
-        TIMELY_HIP_CHECK(hipMalloc(&perm_in, P * CFG_D * 2));
-        TIMELY_HIP_CHECK(hipMalloc(&ep_recv, P * CFG_D * 2));
-        TIMELY_HIP_CHECK(hipMalloc(&exp_gu, P * 2 * CFG_I * 2));
-        TIMELY_HIP_CHECK(hipMalloc(&exp_silu, P * CFG_I * 2));
-        TIMELY_HIP_CHECK(hipMalloc(&exp_out, P * CFG_D * 2));
+        TIMELY_HIP_CHECK(hipMalloc(&router_logits_gemm, T * CFG_E * 2));
+        TIMELY_HIP_CHECK(hipMalloc(&perm_in, P_pad * CFG_D * 2));
+        TIMELY_HIP_CHECK(hipMalloc(&ep_recv, P_pad * CFG_D * 2));
+        TIMELY_HIP_CHECK(hipMalloc(&exp_gu, P_pad * 2 * CFG_I * 2));
+        TIMELY_HIP_CHECK(hipMalloc(&exp_silu, P_pad * CFG_I * 2));
+        TIMELY_HIP_CHECK(hipMalloc(&exp_out, P_pad * CFG_D * 2));
         TIMELY_HIP_CHECK(hipMalloc(&comb_out, T * CFG_D * 2));
         TIMELY_HIP_CHECK(hipMalloc(&d_topk_ids, P * 4));
         TIMELY_HIP_CHECK(hipMalloc(&d_topk_w, P * 4));
@@ -120,14 +122,14 @@ struct MoERank {
         TIMELY_HIP_CHECK(hipMalloc(&d_sorted_tok, P * 4));
         TIMELY_HIP_CHECK(hipMalloc(&d_tok_to_pair, P * 4));
 
-        // Seed realistic Zipf-skewed router logits so Top-8 routing is realistically imbalanced!
+        // Seed realistic Zipf-skewed router logits so Top-8 routing activates experts across all 128 with ~2.5-4x skew!
         std::mt19937 rng(2026 + rank);
         std::vector<hip_bfloat16> h_rl(T * CFG_E);
-        std::normal_distribution<float> nd(0.0f, 0.35f);
+        std::normal_distribution<float> nd(0.0f, 1.0f);
         for (size_t t = 0; t < T; ++t) {
             for (int e = 0; e < CFG_E; ++e) {
-                // Zipf bias: lower expert indices are significantly hotter (realistic LLM MoE skew!)
-                float bias = 2.2f / std::pow((float)(e + 1), 0.55f);
+                // Mild Zipf popularity curve + Gaussian token-dependent variation -> realistic ShareGPT MoE skew
+                float bias = 1.15f / std::pow((float)((e % CFG_LOCAL_E) + 1), 0.35f);
                 h_rl[t * CFG_E + e] = hip_bfloat16(bias + nd(rng));
             }
         }
@@ -193,7 +195,9 @@ struct MoERank {
                 // Attention linear projections + Router GEMM
                 blas_lt.gemm_bf16_nt(s_comp, blas, M, (CFG_HQ + 2 * CFG_HK) * CFG_DH, CFG_D, act_h, w_qkv, act_qkv);
                 blas_lt.gemm_bf16_nt(s_comp, blas, M, CFG_D, CFG_HQ * CFG_DH, act_qkv, w_o, act_o);
-                blas_lt.gemm_bf16_nt(s_comp, blas, M, CFG_E, CFG_D, act_o, w_router, router_logits);
+                blas_lt.gemm_bf16_nt(s_comp, blas, M, CFG_E, CFG_D, act_o, w_router, router_logits_gemm);
+                hipLaunchKernelGGL(timely_moe_topk_route_bf16, dim3(M), dim3(1), 0, s_comp,
+                    router_logits, d_topk_ids, d_topk_w, d_exp_counts, M, CFG_E, CFG_TOPK);
                 // Ragged Token Permute kernel
                 hipLaunchKernelGGL(timely_moe_permute_bf16, dim3(local_pairs), dim3(BLOCK_THREADS), 0, s_comp,
                     act_o, d_sorted_tok, perm_in, local_pairs, CFG_D);

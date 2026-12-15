@@ -1,121 +1,166 @@
 {
+  "build_summary": {
+    "module_name": "qwen3_8b_tp2",
+    "spec_loc": 72,
+    "generated_host_loc": 477,
+    "generated_kernel_loc": 475,
+    "check_ms": 13.52,
+    "optimize_ms": 1.36,
+    "emit_ms": 3.72,
+    "native_build_ms": 11005.02,
+    "fusion_stats": {
+      "unfused_custom_launches": 362,
+      "fused_custom_launches": 146,
+      "launch_reduction_pct": 59.67,
+      "merged_gemm_launches_saved": 108,
+      "cross_layer_res_norm_saved": 36
+    },
+    "schedule_plan": {
+      "nb_small": 1,
+      "nb_large": 2,
+      "nb_switch_tokens": 512,
+      "lead": 1,
+      "chunk_size": 512,
+      "tile_m": 128,
+      "compute_cu_fraction": 0.833,
+      "comm_cu_fraction": 0.167,
+      "pd_stream_granularity": 1
+    },
+    "memory_plan": {
+      "weights_gib": 8.787,
+      "scratch_shared_mib": 22.0,
+      "scratch_unshared_mib": 53.55,
+      "kv_capacity_tokens": 709666,
+      "h2d_copies_per_step": 1
+    }
+  },
   "compiler_plan": {
     "nb_small": 1,
     "nb_large": 2,
-    "nb_switch_tokens": 128,
+    "nb_switch_tokens": 512,
     "comp_cus": 100,
     "comm_cus": 20,
-    "avg_pct_gpu_oracle": 96.39
+    "avg_pct_gpu_oracle": 99.58
   },
   "hw_sweep_2x_k500sm_pcie": {
-    "comm_cus": 20,
+    "model": "Qwen3-8B_TP2_real_weights",
+    "weights_gib_per_rank": 8.788,
     "comp_cus": 100,
+    "comm_cus": 20,
+    "nb_switch_tokens": 512,
+    "parity_nb1_vs_nb2_exact": true,
+    "greedy_tokens": [
+      220,
+      16,
+      16,
+      11,
+      220,
+      16,
+      17,
+      11,
+      220,
+      16,
+      18,
+      11,
+      220,
+      16,
+      19,
+      11
+    ],
     "sweep": [
       {
         "tokens": 8,
-        "nb1_ms": 30.994,
-        "nb2_unpart_ms": 52.827,
-        "nb2_part_ms": 52.76,
-        "comm_only_ms": 1.881,
-        "speedup_unpart": 0.5867,
-        "speedup_part": 0.5874
+        "nb1_ms": 38.04,
+        "nb2_unpart_ms": 117.64,
+        "nb2_part_ms": 55.23,
+        "speedup_unpart": 0.3233,
+        "speedup_part": 0.6888
       },
       {
         "tokens": 32,
-        "nb1_ms": 37.519,
-        "nb2_unpart_ms": 69.327,
-        "nb2_part_ms": 57.749,
-        "comm_only_ms": 3.489,
-        "speedup_unpart": 0.5412,
-        "speedup_part": 0.6497
+        "nb1_ms": 47.65,
+        "nb2_unpart_ms": 140.59,
+        "nb2_part_ms": 77.08,
+        "speedup_unpart": 0.339,
+        "speedup_part": 0.6182
       },
       {
         "tokens": 64,
-        "nb1_ms": 42.414,
-        "nb2_unpart_ms": 63.786,
-        "nb2_part_ms": 64.122,
-        "comm_only_ms": 5.642,
-        "speedup_unpart": 0.665,
-        "speedup_part": 0.6615
+        "nb1_ms": 59.89,
+        "nb2_unpart_ms": 135.91,
+        "nb2_part_ms": 70.05,
+        "speedup_unpart": 0.4406,
+        "speedup_part": 0.8549
       },
       {
         "tokens": 128,
-        "nb1_ms": 53.038,
-        "nb2_unpart_ms": 70.932,
-        "nb2_part_ms": 71.233,
-        "comm_only_ms": 9.854,
-        "speedup_unpart": 0.7477,
-        "speedup_part": 0.7446
+        "nb1_ms": 69.72,
+        "nb2_unpart_ms": 165.19,
+        "nb2_part_ms": 99.92,
+        "speedup_unpart": 0.4221,
+        "speedup_part": 0.6978
       },
       {
         "tokens": 256,
-        "nb1_ms": 78.317,
-        "nb2_unpart_ms": 88.353,
-        "nb2_part_ms": 83.818,
-        "comm_only_ms": 18.534,
-        "speedup_unpart": 0.8864,
-        "speedup_part": 0.9344
+        "nb1_ms": 99.65,
+        "nb2_unpart_ms": 181.28,
+        "nb2_part_ms": 110.31,
+        "speedup_unpart": 0.5497,
+        "speedup_part": 0.9033
       },
       {
         "tokens": 512,
-        "nb1_ms": 145.186,
-        "nb2_unpart_ms": 123.341,
-        "nb2_part_ms": 121.774,
-        "comm_only_ms": 35.8,
-        "speedup_unpart": 1.1771,
-        "speedup_part": 1.1923
+        "nb1_ms": 168.04,
+        "nb2_unpart_ms": 234.43,
+        "nb2_part_ms": 173.9,
+        "speedup_unpart": 0.7168,
+        "speedup_part": 0.9663
       },
       {
         "tokens": 1024,
-        "nb1_ms": 264.682,
-        "nb2_unpart_ms": 221.784,
-        "nb2_part_ms": 222.61,
-        "comm_only_ms": 69.458,
-        "speedup_unpart": 1.1934,
-        "speedup_part": 1.189
+        "nb1_ms": 331.63,
+        "nb2_unpart_ms": 329.44,
+        "nb2_part_ms": 259.98,
+        "speedup_unpart": 1.0067,
+        "speedup_part": 1.2756
       },
       {
         "tokens": 2048,
-        "nb1_ms": 486.12,
-        "nb2_unpart_ms": 452.524,
-        "nb2_part_ms": 407.967,
-        "comm_only_ms": 136.135,
-        "speedup_unpart": 1.0742,
-        "speedup_part": 1.1916
-      },
-      {
-        "tokens": 4096,
-        "nb1_ms": 849.548,
-        "nb2_unpart_ms": 709.273,
-        "nb2_part_ms": 705.429,
-        "comm_only_ms": 270.402,
-        "speedup_unpart": 1.1978,
-        "speedup_part": 1.2043
+        "nb1_ms": 661.46,
+        "nb2_unpart_ms": 569.69,
+        "nb2_part_ms": 537.92,
+        "speedup_unpart": 1.1611,
+        "speedup_part": 1.2297
       }
-    ]
-  },
-  "burstgpt_replay": {
-    "burst_slo_ms": 243.6,
-    "static_nb1": {
-      "mean_step_ms": 207.68,
-      "valley_ms": 39.97,
-      "burst_ms": 375.4,
-      "p95_ms": 486.12,
-      "slo_attainment_pct": 50.0
-    },
-    "static_nb2_part": {
-      "mean_step_ms": 188.11,
-      "valley_ms": 60.94,
-      "burst_ms": 315.29,
-      "p95_ms": 407.97,
-      "slo_attainment_pct": 75.0
-    },
-    "timelyrt_adaptive": {
-      "mean_step_ms": 177.63,
-      "valley_ms": 39.97,
-      "burst_ms": 315.29,
-      "p95_ms": 407.97,
-      "slo_attainment_pct": 75.0
+    ],
+    "live_dynamic_trace": {
+      "static_nb1": {
+        "mean_ms": 195.93,
+        "valley_ms": 53.74,
+        "burst_ms": 378.75,
+        "p95_ms": 663.63,
+        "slo_150ms_pct": 56.2,
+        "slo_250ms_pct": 68.8,
+        "slo_400ms_pct": 87.5
+      },
+      "static_nb2_part": {
+        "mean_ms": 179.2,
+        "valley_ms": 73.36,
+        "burst_ms": 315.27,
+        "p95_ms": 542.21,
+        "slo_150ms_pct": 56.2,
+        "slo_250ms_pct": 68.8,
+        "slo_400ms_pct": 87.5
+      },
+      "timelyrt_adaptive": {
+        "mean_ms": 167.76,
+        "valley_ms": 53.27,
+        "burst_ms": 314.97,
+        "p95_ms": 540.55,
+        "slo_150ms_pct": 56.2,
+        "slo_250ms_pct": 68.8,
+        "slo_400ms_pct": 87.5
+      }
     }
   }
 }

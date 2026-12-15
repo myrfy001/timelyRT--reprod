@@ -1,0 +1,31 @@
+{
+  "engine": "SGLang 0.5.18 (tp_size=2, disable_radix_cache=True)",
+  "model": "/models/Qwen3-8B",
+  "gpus": "node11-cf HCU 2 + HCU 3 (K500SM_AI, 100W symmetric cap)",
+  "cold_unique": {
+    "1": {
+      "total_ms": 7385.16,
+      "output_tokens": 128,
+      "output_tput_tok_s": 17.3,
+      "avg_step_ms": 57.7
+    },
+    "8": {
+      "total_ms": 5731.83,
+      "output_tokens": 1024,
+      "output_tput_tok_s": 178.7,
+      "avg_step_ms": 44.78
+    },
+    "32": {
+      "total_ms": 8438.91,
+      "output_tokens": 4096,
+      "output_tput_tok_s": 485.4,
+      "avg_step_ms": 65.93
+    },
+    "64": {
+      "total_ms": 11594.58,
+      "output_tokens": 8192,
+      "output_tput_tok_s": 706.5,
+      "avg_step_ms": 90.58
+    }
+  }
+}

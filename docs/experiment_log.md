@@ -123,3 +123,23 @@ Every iteration records: Git commit goal, what was implemented/changed, exact co
 
 
 
+
+## Iteration 8 (Commit `4732ab2`) — First-Principles Compiler Overhaul (Audit #1–#3, #9–#13)
+- Rewrote `lower_l1_to_l2.py` to walk user `@timely.func`/`@timely.schedule` AST ops directly (eliminated `_expand_standard_transformer_layer`).
+- Rewrote `emit_kernel_hip.py`, `emit_kernel_triton.py`, and `emit_host_cpp.py` to be 100% IR-driven and branch-free (removed `TIMELY_FUSION_MODE`), adding fixed-capacity open-addressing LRU `FlatPrefixCache`, real LIFO preemption, per-step stop-sequence checking, thread-local `operator new` zero-alloc verifier, and real `hipMemGetInfo` physical HBM telemetry.
+- Rewrote `emit_host_rust.py` and `emit_host_python.py` as genuine independent single-table hosts calling fine-grained `timely_gpu_exec_step`.
+- Implemented `search_414_l1_schedule_space()` pruning 345/414 (`83.33%`) invalid candidates via `check_module` in `~120 ms`.
+- Added `tests/unit/test_ast_to_codegen_fidelity.py` → **48/48 tests PASS**.
+
+## Iteration 9 (Commit `dab2bbf`) — Fair 300 W Single-DCU Suites, Real 64L Hybrid 27B, & Multi-DCU Backends (Audit #3, #6, #8–#12)
+- Discovered `node11-cf` power asymmetry (`HCU 0` = 300 W vs `HCU 1..3` = 100 W); ran all single-DCU TimelyRT, SGLang 0.5.18, and vLLM 0.18.1 suites strictly on matched 300 W `HCU 0` across clean `COLD-UNIQUE`, `WARM-PREFIX`, `STOP-STRING` (Fig. 13d), and `Online Poisson` (Fig. 8) regimes.
+- Measured real `19.7 GiB` tight-VRAM physical HBM: TimelyRT `98.0 MiB` phys working mem → **`28,896` KV tokens** vs vLLM 0.18.1 **`22,000` KV tokens (+31.3%)**, plus `64×512` overload stress (`10` LIFO preemptions, `171` LRU evictions, zero deadlocks).
+- Verified 100% parity across HF, C++20 (`LEAD=0/1`), independent Rust (`1.18 µs`), independent Python (`57.0 µs`), Triton kernels (`res+norm max_diff=0.0`), and strictly `0` steady-state heap allocations.
+- Executed real 64-layer `/models/Qwen3.8-27B` on K500SM: `50.30 GiB` weights, **`3.59×`** honest equal-pool KV capacity, **`2.76×`** real 64-layer Prefix-Agent TTFT speedup (`2,440.42 -> 885.58 ms`, exact token parity).
+
+## Iteration 10 (Final Audit Closure) — Compiler-Generated Real-Weight TP=2 & 1P1D, Ragged Zipf MoE EP=2, & `--verify-docs` Gate (Audit #4, #5, #7, #14)
+- Fixed `create_stream_with_cu_fraction` in `emit_multi_dcu_cpp.py`, MoE `silu_mul` emission in `emit_kernel_hip.py`, `P_pad` & `router_logits_gemm` buffer isolation in `bench_moe_ep2_k500sm.py`, and `--exclude='logs/results'` in `scripts/sync_to_dcu.sh`.
+- **Real-Weight `TP=2` (`Qwen3-8B`, `8.788 GiB/rank`, `HCU 2 + HCU 3`)**: 100% parity (`NB=1 == NB=2`), **`99.58%` mean GPU oracle** (`switch@512`), **`1.276×`** peak CU-masked speedup (`M=1024`), **`167.76 ms`** adaptive live-trace mean.
+- **Real-Weight `1P1D` (`Qwen3-8B`, full $O(S^2)$ causal attention, `timeof(K_pre[l])`)**: **`100.0%` KV wait cut** at 4K/8K/16K (`182.11 -> 0.00 ms`), 100% token parity, `<0.6%` concurrent decode interference.
+- **Ragged Zipf `MoE EP=2` (`12` slabs `2.25 GiB/rank`, `2.47×–3.38×` skew)**: **`1.54×–1.94×`** bucketed grouped speedup over ragged serial.
+- Implemented `--verify-docs` consistency gate in `benchmarks/run_reproduction.py` — **PASSED** along with **48/48** compiler tests.

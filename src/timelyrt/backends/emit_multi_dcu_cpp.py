@@ -150,8 +150,8 @@ struct TP2RankState {{
         TIMELY_HIP_CHECK(hipSetDevice(dev_id));
         TIMELY_HIP_CHECK(hipStreamCreateWithFlags(&s_full, hipStreamNonBlocking));
         for (int b = 0; b < 2; ++b) {{
-            s_comp_mb[b] = create_cu_masked_stream(0, CFG_COMP_CUS, CFG_TOTAL_CUS);
-            s_comm_mb[b] = create_cu_masked_stream(CFG_COMP_CUS, CFG_COMM_CUS, CFG_TOTAL_CUS);
+            s_comp_mb[b] = create_stream_with_cu_fraction((double)CFG_COMP_CUS / (double)CFG_TOTAL_CUS, CFG_TOTAL_CUS, 0);
+            s_comm_mb[b] = create_stream_with_cu_fraction((double)CFG_COMM_CUS / (double)CFG_TOTAL_CUS, CFG_TOTAL_CUS, CFG_COMP_CUS);
             TIMELY_HIP_CHECK(hipStreamCreateWithFlags(&s_comp_unpart[b], hipStreamNonBlocking));
             TIMELY_HIP_CHECK(hipStreamCreateWithFlags(&s_comm_unpart[b], hipStreamNonBlocking));
             TIMELY_HIP_CHECK(hipEventCreateWithFlags(&ev_o_ready[b], hipEventDisableTiming));

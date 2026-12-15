@@ -1,57 +1,59 @@
-# TimelyRT-Reprod (Hygon DCU K500SM)
+# TimelyRT (`arXiv:2612.14413`) — Full Compiler & K500SM Reproduction
 
-Clean-room compiler framework implementation and real-hardware reproduction of **TimelyRT: Compiling LLM Serving Engines with Explicit Time** ([arXiv:2612.14413](https://arxiv.org/pdf/2612.14413)) on **Hygon DCU K500SM_AI** (`gfx928`, 120 CUs, 63.98 GiB HBM2e, PCIe Gen3 x16, DTK 26.04 / HIP / `hipBLASLt` / RCCL / Triton).
+A clean-room, first-principles implementation of the **TimelyRT** three-level time-explicit LLM serving compiler (`L1 -> L2 -> L3 -> C++20/Python/Rust Host + HIP/Triton Kernels`) targeting **Hygon DCU K500SM_AI (`gfx928`, 120 CUs, 64 GiB HBM2e, DTK 26.04 / ROCm HIP / RCCL / hipBLASLt)**.
 
-## Verified Reproduction Highlights (K500SM_AI)
+---
 
-| Benchmark / Claim | Measured K500SM_AI Result | Source JSON |
-| :--- | :--- | :--- |
-| **Compiler & Formal Checker** | **45/45** tests pass; **32/32** injected concurrency bugs caught (0 FP); $O(L)$ scaling (`L=8: 12.6ms → L=128: 157.4ms`) | `tests/` |
-| **End-to-End Multi-Target Parity** | **100% token-exact match** across HF PyTorch BF16, TimelyRT C++20 (`LEAD=0`, `LEAD=1+HIPGraph+Prefix`), Python, & Rust (`Qwen3-0.6B` 56 LoC, `Qwen3-8B` 63 LoC) | [k500sm_parity_verification.json](logs/results/k500sm_parity_verification.json) |
-| **Host-Bound `Qwen3-0.6B` (Fig. 13d)** | `C=64`: **4,709.6 tok/s** (**1.53× SGLang 0.5.18**, **94.3% vLLM 0.18.1**); `C=32`: **3,841.5 tok/s** (**1.19× SGLang**) | [single_dcu_timelyrt_suite.json](logs/results/single_dcu_timelyrt_suite.json) |
-| **Dense `Qwen3-8B` (Fig. 9)** | `C=1..64`: **32.4 / 156.6 / 513.5 / 826.9 tok/s** (**1.23–1.53× SGLang 0.5.18**); `B=1` TPOT **27.21 ms**; `B=128` decode **1,092.5 tok/s** | [single_dcu_timelyrt_suite.json](logs/results/single_dcu_timelyrt_suite.json) |
-| **`LEAD=1` GPU Bubble (Fig. 13a/b)** | Single-table CPU prep **22.5–48.7 µs** (`B=1..128`); GPU bubble cut **100.2–128.3 µs → 15.3–19.0 µs** (**6.6×–7.2×**, `<0.05%` stall) | [single_dcu_timelyrt_suite.json](logs/results/single_dcu_timelyrt_suite.json) |
-| **`t`-Preserving Fusion (Table 4)** | `362 → 146` launches (**-59.7%**), **100% exact token parity** across all 4 policies | [single_dcu_timelyrt_suite.json](logs/results/single_dcu_timelyrt_suite.json) |
-| **Tight-VRAM 19.7 GiB (Table 3)** | Working memory **40.05 MiB**, usable KV **28,416 tokens**, **1 H2D/step** | [single_dcu_timelyrt_suite.json](logs/results/single_dcu_timelyrt_suite.json) |
-| **TP=2 PCIe + CU Masking (Fig. 10/14b)** | Small (`8–64`): `0.54–0.67×`; Large (`512–4096`): **1.19–1.20×** (100/20 CUs); **99.96%** oracle; BurstGPT **+25% SLO** | [tp2_pcie_overlap_k500sm.json](logs/results/tp2_pcie_overlap_k500sm.json) |
-| **1P1D KV Streaming (Fig. 3b/11)** | `4K`: **99.99%** cut; `8K`: **100.0%** cut; `16K`: `179.15 → 2.21 ms` (**98.77%** cut, confirms tail-wait audit) | [1p1d_streaming_k500sm.json](logs/results/1p1d_streaming_k500sm.json) |
-| **Hybrid `Qwen3.5-27B` (Fig. 12)** | **3.52×** KV capacity on 64 GiB K500SM (`133,471` vs `37,899`); 48L linear snapshot restore **0.212 ms** vs `2,061.6 ms` recompute | [hybrid_27b_k500sm.json](logs/results/hybrid_27b_k500sm.json) |
-| **MoE EP=2 `Qwen3-30B-A3B`** | Grouped expert GEMMs **2.19×–3.29×** vs serial per-expert launches | [moe_ep2_k500sm.json](logs/results/moe_ep2_k500sm.json) |
+## Verified Reproduction Highlights (100% JSON-Gated)
 
-See [docs/reproduction_report.md](docs/reproduction_report.md) for the complete analysis, [docs/paper_audit.md](docs/paper_audit.md) for critical paper discrepancies verified empirically, and [docs/experiment_log.md](docs/experiment_log.md) for the iteration-by-iteration engineering log.
+Every metric below is automatically verified by `python3 benchmarks/run_reproduction.py --verify-docs` against [`logs/results/`](file:///mnt/share/timelyRT-reprod/logs/results/) (see [`docs/reproduction_report.md`](file:///mnt/share/timelyRT-reprod/docs/reproduction_report.md) for full tables, power-cap disclosures, and bottleneck analysis):
 
-## Directory Layout
+- **Genuine AST-to-Codegen Compiler (`48/48` tests pass in `<1s`)**:
+  - AST-driven `L1 -> L2` lowering ([`lower_l1_to_l2.py`](file:///mnt/share/timelyRT-reprod/src/timelyrt/passes/lower_l1_to_l2.py)) + branch-free IR-driven `L3 -> C++/HIP` codegen ([`emit_host_cpp.py`](file:///mnt/share/timelyRT-reprod/src/timelyrt/backends/emit_host_cpp.py), [`emit_kernel_hip.py`](file:///mnt/share/timelyRT-reprod/src/timelyrt/backends/emit_kernel_hip.py), [`emit_multi_dcu_cpp.py`](file:///mnt/share/timelyRT-reprod/src/timelyrt/backends/emit_multi_dcu_cpp.py)).
+  - **414-Candidate L1 Schedule Search (§7.5)**: Statically prunes **345/414 (`83.33%`)** invalid schedules via `check_module` and ranks all 69 valid plans in **`120.98 ms`**.
+  - **Independent Multi-Target Hosts + Zero Steady-State Heap Allocations**: Native C++20 (`27.7 µs` prep, `16.0 µs` bubble), independent Rust (`1.18 µs` prep, `16.7 µs` bubble), and independent Python (`57.0 µs` prep) single-table hosts all achieve **100% bit-exact greedy parity** with HuggingFace on `Qwen3-0.6B` & `Qwen3-8B` with **`0` steady-state heap allocations** (verified by thread-local `operator new` counter). Triton kernels verified on K500SM (`res+norm max_diff = 0.000000`, `silu_mul max_diff = 0.003906`).
+- **Matched 300 W Single-DCU Evaluation (`HCU 0`, Cold / Warm / Stop-String / Online Poisson)**:
+  - **Host-Bound Stop-String `Qwen3-0.6B` (Fig. 13d)**: **`2,978.9 tok/s`** at `C=64` (**1.56×** SGLang 0.5.18's `1,906.1 tok/s`; matches vLLM 0.18.1 at `C=32`: `2,458.2` vs `2,453.5` tok/s).
+  - **`LEAD=1` GPU Bubble Reduction (Fig. 13a/b)**: Cuts GPU step bubble from `90.34–145.92 µs` down to **`15.61–33.03 µs`** (**4.4×–6.8×**), reaching `1,203.5 tok/s` (`B=128` decode).
+  - **Tight-VRAM `19.7 GiB` KV Capacity (Table 3 & Fig. 13c)**: Real `hipMemGetInfo` physical working memory **`98.0 MiB`** yields **`28,896` KV tokens** vs vLLM 0.18.1's **`22,000` KV tokens** (**`+31.3%`**), with real LIFO preemption (`10` preemptions, `171` LRU evictions) completing `64×512` overload cleanly.
+  - **Table 4 `timeof` Fusion Ablation**: 4 distinct branch-free `.so` builds cut custom launches `362 -> 146` and physical working memory `152.0 -> 98.0 MiB` (`full_fusion` vs `layer_end_kv`).
+- **Compiler-Generated Real-Weight Multi-DCU & Hybrid Architectures**:
+  - **Real-Weight `TP=2` (`Qwen3-8B`, `8.788 GiB/rank`, `HCU 2 + HCU 3`)**: 100% greedy parity (`NB=1 == NB=2`), **`99.58%` mean GPU oracle** at analytical `switch@512`, **`1.276×`** peak CU-masked speedup (`M=1024`), and **`167.76 ms`** adaptive live-trace mean (vs `195.93 ms` static `NB=1` / `179.20 ms` static `NB=2`).
+  - **Real-Weight `1P1D` (`Qwen3-8B`, full $O(S^2)$ causal attention, `timeof(K_pre[l])`)**: **`100.0%` KV wait reduction** across 4K (`46.18 -> 0.00 ms`), 8K (`91.31 -> 0.00 ms`), and 16K (`182.11 -> 0.00 ms`), 100% token parity, `<0.6%` concurrent decode interference.
+  - **Real 64-Layer Hybrid `Qwen3.5-27B` (`/models/Qwen3.8-27B`)**: **`3.59×`** honest equal-pool KV capacity (`167,616` vs `46,632` tokens) and **`2.76×`** real 64-layer Prefix-Agent TTFT speedup (`2,440.42 -> 885.58 ms`, 100% exact parity).
+  - **Ragged Zipf `MoE EP=2` (`Qwen3-30B-A3B` structure, 12 slabs `2.25 GiB/rank`)**: **`1.54×–1.94×`** `bucketed` grouped speedup under real `2.47×–3.38×` Zipf routing skew.
 
-| Directory | Responsibility |
-| :--- | :--- |
-| `src/timely/` | **[M1]** Timely Frontend DSL (`@timely.func`, `timely.State`, `@timely.flow`, `@timely.schedule`, `@timely.hardware`) and Python AST-to-L1 parser |
-| `src/timelyrt/ir/` | **[M2]** Three-Layer TimelyRT IR (`L1 Domain IR`, `L2 Unified Optimization IR`, `L3 Host IR` & `L3 Kernel IR`) + MLIR-style printer |
-| `src/timelyrt/semantics/` | **[M3]** Formal `t`-calculus, small-step operational semantics (`St-Start`/`St-Finish`/`St-Tick`), Presburger affine slice solver, $O(L)$ static well-formedness checker, L3 zero-alloc verifier |
-| `src/timelyrt/passes/` | **[M4]** L1→L2→L3 passes: single-table host-kernel co-planning, `t`-driven streams/events/ring-buffers/HIP-Graph, `t`-preserving fusion, collective rewrites, analytical cost model & adaptive `NB=1/NB=2` search |
-| `src/timelyrt/backends/` | **[M5]** Backend `describe()` callbacks & multi-target emitters: Host (`C++20`, `Python`, `Rust`) + Kernel (`HIP C++`, `Triton`) |
-| `src/timelyrt/runtime/` | **[M6]** Thin native support headers (`timely_hip_rt.hpp`, `timely_ffi.h`) for HIP/auto-tuned `hipBLASLt`/RCCL/CU-Masking/Safetensors |
-| `src/specs/` | **[M7]** Modular Timely deployment specs (≤150 LoC each: `models/`, `flows/`, `hardware/`) |
-| `tests/` | Automated unit, static checker (32 injected bugs & $O(L)$ scaling), multi-target codegen, and real K500SM numerical parity tests |
-| `benchmarks/` | K500SM calibration, single-DCU suite, TP=2 PCIe overlap, 1P1D streaming, Hybrid 27B, MoE EP=2, SGLang/vLLM baselines, and master scorecard generator |
-| `scripts/` | Zero-dependency test runner (`run_tests.py`) and remote SSH/Docker sync/exec scripts for Hygon DCU K500SM |
-| `docs/` | Architecture spec, critical paper audit, iterative experiment log, and final reproduction report |
-| `logs/results/` | Structured reproducible JSON outputs and master `reproduction_scorecard.json` (raw logs live in gitignored `logs/raw/`) |
+---
 
-## Quick Start
+## Repository Layout
+
+```text
+timelyRT-reprod/
+├── src/
+│   ├── timelyrt/
+│   │   ├── dsl/          # @timely.func, @timely.flow, @timely.schedule, @timely.hardware
+│   │   ├── ir/           # L1 Domain IR, L2 Unified Graph IR, L3 Host/Kernel IR
+│   │   ├── semantics/    # Symbolic TimeExpr algebra & L1 well-formedness checker
+│   │   ├── passes/       # AST->L2 lowering, t-preserving fusion, interval packing, 414-plan cost model, L2->L3
+│   │   ├── backends/     # IR-driven C++20/Python/Rust host, HIP/Triton kernel, & TP=2/1P1D multi-DCU emitters
+│   │   ├── runtime/      # timely_hip_rt.hpp (Safetensors + sharded TP + hipBLASLt), timely_ffi.h, Rust crate
+│   │   └── driver.py     # End-to-end `timelyc` compilation driver
+│   └── specs/            # Concise L1 specs: Qwen3 Dense/MoE, Qwen3.5-27B Hybrid, TP-Overlap, 1P1D
+├── tests/                # 48 unit, checker, AST-to-codegen fidelity, and parity tests
+├── benchmarks/           # Calibration, single-DCU suites, fair SGLang/vLLM baselines, multi-DCU/Hybrid/MoE, & --verify-docs gate
+├── scripts/              # Test runner & remote K500SM sync script
+├── docs/                 # Reproduction report, paper audit, experiment log, architecture spec
+└── logs/results/         # Authoritative K500SM JSON artifacts & reproduction_scorecard.json
+```
+
+---
+
+## Quick Verification Commands
 
 ```bash
-# 1. Run compiler unit, checker (32 bugs + O(L) scaling), and multi-target codegen tests locally
+# 1. Run full compiler & AST-to-codegen fidelity test suite (48 tests, <1s)
 python3 scripts/run_tests.py tests/unit tests/checker tests/codegen
 
-# 2. Regenerate the master reproduction scorecard from logs/results/*.json
-python3 benchmarks/run_reproduction.py
-
-# 3. Sync to Hygon DCU K500SM and run native parity + full benchmark suites
-./scripts/sync_to_dcu.sh
-./scripts/dcu_exec.sh "python3 -u tests/integration/test_k500sm_parity.py"
-./scripts/dcu_exec.sh "python3 -u benchmarks/e2e/bench_single_dcu_suite.py"
-./scripts/dcu_exec.sh "python3 -u benchmarks/e2e/bench_tp2_pcie_overlap.py"
-./scripts/dcu_exec.sh "python3 -u benchmarks/e2e/bench_1p1d_streaming.py"
-./scripts/dcu_exec.sh "python3 -u benchmarks/e2e/bench_hybrid_27b_k500sm.py"
-./scripts/dcu_exec.sh "python3 -u benchmarks/e2e/bench_moe_ep2_k500sm.py"
+# 2. Regenerate scorecard & verify 100% JSON-to-doc consistency
+python3 benchmarks/run_reproduction.py --verify-docs
 ```

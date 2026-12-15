@@ -480,7 +480,7 @@ __global__ void timely_unfused_kv_store_bf16(
 
     # --- Conditional IR-Driven MLP Activation Kernels (SiLU vs GeLU, Merged vs Separate Gate/Up!) ---
     if has_silu or (not has_gelu):
-        if gate_up_merged:
+        if gate_up_merged or has_moe:
             parts.append('''/* L3 Region: Vectorized Fused SiLU(gate) * up (merged gate_up_proj layout) */
 __global__ void timely_fused_silu_mul_bf16(
     const hip_bfloat16* __restrict__ gate_up,

@@ -17,6 +17,7 @@ tar -C "${LOCAL_DIR}" \
     --exclude='build' \
     --exclude='generated' \
     --exclude='logs/raw' \
+    --exclude='logs/results' \
     --exclude='*.o' \
     --exclude='*.so' \
     --exclude='*.hsaco' \

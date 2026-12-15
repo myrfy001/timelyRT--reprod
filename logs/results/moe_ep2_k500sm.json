@@ -1,41 +1,78 @@
 {
-  "model": "Qwen3-30B-A3B (EP=2, 48L, 128E, top-8)",
+  "model": "Qwen3-30B-A3B_EP2_Ragged",
+  "weights_source": "structural_random_bf16_12_slabs_2.25GiB_per_rank",
+  "routing": "zipf_skewed_top8",
   "sweep": [
     {
       "tokens": 64,
-      "unfused_serial_ms": 285.22,
-      "grouped_nb1_ms": 86.83,
-      "grouped_nb2_overlap_ms": 170.73,
-      "grouped_speedup_vs_serial": 3.285,
-      "overlap_speedup_vs_serial": 1.671,
-      "overlap_vs_nb1": 0.509
+      "active_expert_min_toks": 1,
+      "active_expert_max_toks": 10,
+      "load_skew_max_over_mean": 2.47,
+      "ragged_serial_ms": 360.82,
+      "bucketed_grouped_ms": 185.66,
+      "bucketed_speedup_vs_serial": 1.943
     },
     {
       "tokens": 256,
-      "unfused_serial_ms": 326.26,
-      "grouped_nb1_ms": 125.41,
-      "grouped_nb2_overlap_ms": 192.1,
-      "grouped_speedup_vs_serial": 2.602,
-      "overlap_speedup_vs_serial": 1.698,
-      "overlap_vs_nb1": 0.653
+      "active_expert_min_toks": 7,
+      "active_expert_max_toks": 47,
+      "load_skew_max_over_mean": 2.93,
+      "ragged_serial_ms": 442.44,
+      "bucketed_grouped_ms": 256.1,
+      "bucketed_speedup_vs_serial": 1.728
     },
     {
       "tokens": 512,
-      "unfused_serial_ms": 393.57,
-      "grouped_nb1_ms": 173.91,
-      "grouped_nb2_overlap_ms": 221.2,
-      "grouped_speedup_vs_serial": 2.263,
-      "overlap_speedup_vs_serial": 1.779,
-      "overlap_vs_nb1": 0.786
+      "active_expert_min_toks": 18,
+      "active_expert_max_toks": 103,
+      "load_skew_max_over_mean": 3.25,
+      "ragged_serial_ms": 518.78,
+      "bucketed_grouped_ms": 319.91,
+      "bucketed_speedup_vs_serial": 1.622
     },
     {
       "tokens": 1024,
-      "unfused_serial_ms": 511.99,
-      "grouped_nb1_ms": 233.82,
-      "grouped_nb2_overlap_ms": 293.43,
-      "grouped_speedup_vs_serial": 2.19,
-      "overlap_speedup_vs_serial": 1.745,
-      "overlap_vs_nb1": 0.797
+      "active_expert_min_toks": 36,
+      "active_expert_max_toks": 217,
+      "load_skew_max_over_mean": 3.38,
+      "ragged_serial_ms": 641.32,
+      "bucketed_grouped_ms": 416.28,
+      "bucketed_speedup_vs_serial": 1.541
     }
-  ]
+  ],
+  "build_summary": {
+    "module_name": "qwen3_30b_a3b_moe",
+    "spec_loc": 59,
+    "generated_host_loc": 1517,
+    "generated_kernel_loc": 551,
+    "check_ms": 6.83,
+    "optimize_ms": 1.19,
+    "emit_ms": 3.84,
+    "native_build_ms": 0.0,
+    "fusion_stats": {
+      "unfused_custom_launches": 530,
+      "fused_custom_launches": 241,
+      "launch_reduction_pct": 54.53,
+      "merged_gemm_launches_saved": 96,
+      "cross_layer_res_norm_saved": 1
+    },
+    "schedule_plan": {
+      "nb_small": 1,
+      "nb_large": 2,
+      "nb_switch_tokens": 512,
+      "lead": 1,
+      "chunk_size": 1024,
+      "tile_m": 128,
+      "compute_cu_fraction": 0.933,
+      "comm_cu_fraction": 0.067,
+      "pd_stream_granularity": 1
+    },
+    "memory_plan": {
+      "weights_gib": 29.847,
+      "scratch_shared_mib": 26.0,
+      "scratch_unshared_mib": 53.05,
+      "kv_capacity_tokens": 302180,
+      "h2d_copies_per_step": 1
+    }
+  }
 }
