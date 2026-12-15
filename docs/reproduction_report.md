@@ -31,31 +31,31 @@ The TimelyRT compiler is structured into 4 cleanly separated stages with full L1
    - Single-DCU C++20/HIP (`src/timelyrt/backends/emit_host_cpp.py`, `src/timelyrt/backends/emit_kernel_hip.py`)
    - Independent single-table Rust & Python hosts (`src/timelyrt/backends/emit_host_rust.py`, `src/timelyrt/backends/emit_host_python.py`) calling fine-grained `timely_gpu_exec_step` with `LEAD=1` `s_h2d` overlap
    - Triton kernel backend (`src/timelyrt/backends/emit_kernel_triton.py`) verified numerically on K500SM (`res+norm max_diff=0.00000`, `silu_mul max_diff=0.003906`, `55.17 µs` Python launch)
-   - Multi-DCU & specialized pure-library backends (`src/timelyrt/backends/emit_multi_dcu_cpp.py`, `src/timelyrt/backends/emit_moe_cpp.py`, `src/timelyrt/backends/emit_hybrid_cpp.py`) — all L2-fusion-driven (including negative unfused `no_fusion` codegen verification in `tests/unit/test_ast_to_codegen_fidelity.py`, **51/51** tests passing in `1.16 s`).
+   - Multi-DCU & specialized pure-library backends (`src/timelyrt/backends/emit_multi_dcu_cpp.py`, `src/timelyrt/backends/emit_moe_cpp.py`, `src/timelyrt/backends/emit_hybrid_cpp.py`) — all L2-fusion-driven (including negative unfused `no_fusion` codegen verification and Round 6 separate-kernel/prewarm/warmup regression checks in `tests/unit/test_ast_to_codegen_fidelity.py`, **52/52** tests passing in `1.18 s`).
 
-### 2.1 Paper Table 1 — Porting Effort & Cold/Warm Native Build Time (`logs/results/table1_compiler_porting_effort.json`)
-Measured natively on K500SM with `/opt/dtk/bin/hipcc -O3 -std=c++20 --offload-arch=gfx928` and `/usr/bin/rustc -O`:
+### 2.1 Paper Table 1 — Porting Effort & Real Kernel-Cached Cold/Warm Native Build Time (`logs/results/table1_compiler_porting_effort.json`)
+Measured natively on K500SM with `/opt/dtk/bin/hipcc -O3 -std=c++20 --offload-arch=gfx928` (for `libtimely_kernels_<sha16>.so`), `/usr/bin/g++ -O3 -std=c++20 -DTIMELY_USE_SEPARATE_KERNELS` (for pure-C++20 `engine_host.cpp`), and `/usr/bin/rustc -O`. For **every** deployment, the warm incremental build genuinely mutates `CHUNK_SIZE` (`1024→512` or `512→1024`), asserts `sha256(engine_host.cpp)` changed while `sha256(timely_kernels.hip)` stayed identical, hits the SHA-256 cached `libtimely_kernels_<sha16>.so`, recompiles + links `libtimely_engine.so` via `g++` (plus `rustc` on single-DCU), and verifies `ctypes.CDLL(lib_so)` loads cleanly:
 
-| Deployment Target | Spec LoC (`Model+Flow+HW`) | Generated LoC (`Host+Kernel`) | `Check / Opt / Emit` (`ms`) | Cold Native Build (`s`) | Warm Incremental (`s`) | Warm Rebuild Path |
+| Deployment Target | Spec LoC (`Model+Flow+HW`) | Generated LoC (`Host+Kernel`) | `Check / Opt / Emit` (`ms`) | Cold Native Build (`s`) | Warm Native Incremental (`s`) | Real Warm Rebuild Path (`build_native=True`, `kernel_cache_hit=True`) |
 |---|---|---|---|---|---|---|
-| **`Qwen3-0.6B` (`1× K500SM`)** | **`56`** (`27+11+18`) | `2,451` (`1,687+764`) | `4.53 / 0.81 / 3.41` (`8.75 ms`) | **`12.50 s`** | **`1.71 s`** | `timelyc` re-emit + `rustc -O` host link against cached `.so` |
-| **`Qwen3-8B` (`1× K500SM`)** | **`63`** (`34+11+18`) | `2,451` (`1,687+764`) | `18.13 / 2.10 / 6.67` (`26.90 ms`) | **`12.52 s`** | **`1.72 s`** | `timelyc` re-emit + `rustc -O` host link against cached `.so` |
-| **`Qwen3-8B TP=2` (`2× PCIe`)** | **`72`** (`34+18+20`) | `1,546` (`852+694`) | `21.63 / 2.96 / 5.33` (`29.93 ms`) | **`12.93 s`** | **`0.042 s`** | `timelyc` re-emit + SHA-256 artifact cache hit |
-| **`Qwen3-8B 1P1D` (`2× P2P`)** | **`72`** (`34+20+18`) | `1,229` (`477+752`) | `41.54 / 1.34 / 2.50` (`45.38 ms`) | **`10.98 s`** | **`0.090 s`** | `timelyc` re-emit + SHA-256 artifact cache hit |
-| **`Qwen3.5-27B Hybrid` (`1×`)** | **`67`** (`38+11+18`) | `1,817` (`1,054+763`) | `5.19 / 1.00 / 2.24` (`8.43 ms`) | **`12.18 s`** | **`0.047 s`** | `timelyc` re-emit + SHA-256 artifact cache hit |
-| **`Qwen3-30B-A3B MoE EP=2`** | **`66`** (`28+18+20`) | `1,422` (`622+800`) | `15.45 / 1.66 / 3.09` (`20.20 ms`) | **`11.58 s`** | **`0.031 s`** | `timelyc` re-emit + SHA-256 artifact cache hit |
+| **`Qwen3-0.6B` (`1× K500SM`)** | **`56`** (`27+11+18`) | `2,494` (`1,730+764`) | `4.52 / 0.81 / 6.51` (`11.84 ms`) | **`15.08 s`** (`8.62s krn + 4.76s host`) | **`6.48 s`** (`2.33×`) | `CHUNK_SIZE 1024→512`: `g++` host + `rustc` linked to cached kernel `.so` |
+| **`Qwen3-8B` (`1× K500SM`)** | **`63`** (`34+11+18`) | `2,494` (`1,730+764`) | `7.74 / 0.94 / 5.13` (`13.80 ms`) | **`15.20 s`** (`8.76s krn + 4.75s host`) | **`6.56 s`** (`2.32×`) | `CHUNK_SIZE 1024→512`: `g++` host + `rustc` linked to cached kernel `.so` |
+| **`Qwen3-8B TP=2` (`2× PCIe`)** | **`72`** (`34+18+20`) | `1,575` (`881+694`) | `30.05 / 2.92 / 10.66` (`43.63 ms`) | **`15.23 s`** (`8.68s krn + 6.54s host`) | **`6.60 s`** (`2.31×`) | `CHUNK_SIZE 512→1024`: `g++` host linked to cached kernel `.so` |
+| **`Qwen3-8B 1P1D` (`2× P2P`)** | **`72`** (`34+20+18`) | `1,240` (`488+752`) | `59.31 / 1.39 / 5.40` (`66.09 ms`) | **`13.22 s`** (`8.70s krn + 4.52s host`) | **`4.51 s`** (`2.93×`) | `CHUNK_SIZE 1024→512`: `g++` host linked to cached kernel `.so` |
+| **`Qwen3.5-27B Hybrid` (`1×`)** | **`67`** (`38+11+18`) | `1,830` (`657+1,173`) | `12.09 / 2.30 / 20.13` (`34.52 ms`) | **`14.32 s`** (`9.74s krn + 4.58s host`) | **`4.57 s`** (`3.13×`) | `CHUNK_SIZE 1024→512`: `g++` host linked to cached kernel `.so` |
+| **`Qwen3-30B-A3B MoE EP=2`** | **`66`** (`28+18+20`) | `1,443` (`643+800`) | `15.54 / 2.25 / 12.30` (`30.10 ms`) | **`13.23 s`** (`8.70s krn + 4.53s host`) | **`4.63 s`** (`2.86×`) | `CHUNK_SIZE 512→1024`: `g++` host linked to cached kernel `.so` |
 
 ### 2.2 Paper Fig. 14a — $O(L)$ Static Checker Phase Scaling (`logs/results/fig14a_checker_scaling.json`)
-Median of 7 runs on unrolled two-thread streaming KV (`prefill_stream + tx_stream`) with Presburger slice verification and static leases (`L=128 / L=8 = 15.61×` vs ideal linear `16.00×`):
+Median of 7 runs on unrolled two-thread streaming KV (`prefill_stream + tx_stream`) with Presburger slice verification and static leases (`L=128 / L=8 = 15.57×` vs ideal linear `16.00×`):
 
 | Model Depth `L` | Checked Ops | Checked Leases | `t_order_ms` | `slice_ms` | `lease_ms` | `total_ms` |
 |---|---|---|---|---|---|---|
-| `L = 8` | `32` | `49` | `2.171 ms` | `9.130 ms` | `0.733 ms` | **`12.087 ms`** |
-| `L = 16` | `64` | `97` | `4.282 ms` | `18.308 ms` | `1.259 ms` | **`23.846 ms`** |
-| `L = 36` | `144` | `217` | `9.734 ms` | `40.871 ms` | `2.747 ms` | **`53.390 ms`** |
-| `L = 48` | `192` | `289` | `12.912 ms` | `53.505 ms` | `3.607 ms` | **`70.187 ms`** |
-| `L = 96` | `384` | `577` | `26.356 ms` | `108.227 ms` | `7.234 ms` | **`141.552 ms`** |
-| `L = 128` | `512` | `769` | `35.158 ms` | `143.404 ms` | `9.792 ms` | **`188.735 ms`** |
+| `L = 8` | `32` | `49` | `2.165 ms` | `9.230 ms` | `0.724 ms` | **`12.114 ms`** |
+| `L = 16` | `64` | `97` | `4.196 ms` | `18.180 ms` | `1.244 ms` | **`23.636 ms`** |
+| `L = 36` | `144` | `217` | `9.551 ms` | `40.724 ms` | `2.735 ms` | **`53.293 ms`** |
+| `L = 48` | `192` | `289` | `12.731 ms` | `54.064 ms` | `3.635 ms` | **`70.447 ms`** |
+| `L = 96` | `384` | `577` | `25.734 ms` | `107.856 ms` | `7.123 ms` | **`140.919 ms`** |
+| `L = 128` | `512` | `769` | `34.618 ms` | `144.193 ms` | `9.773 ms` | **`188.584 ms`** |
 
 ### 2.3 Full-Depth 36-Layer Schedule Space Search (§7.5)
 In `src/timelyrt/passes/cost_model.py` (`search_full_depth_l1_schedule_space`), the search space is generated naturally from physical compiler knobs (`NB × II × act_buf_slots × meta_ring_slots × lead × reclaim_offset × comm_trigger × comm_cu_frac × chunk_size` = **`468`** total candidates, **`90`** unique temporal skeletons, zero synthetic deadlocks, zero duplicate `NB=1` plans):
@@ -111,13 +111,15 @@ Measured on symmetric 300W `HCU 0` under a strictly matched `19.7 GiB` (`±10 Mi
 | **SGLang `0.5.18` (Triton)** | `15.26 GiB` | `1.21 GiB` (`19.71 - 15.26 - 3.24` runtime + pool overhead) | **`23,608`** (`3.24 GiB` KV) | `0.817×` |
 | **vLLM `0.18.1` (`vllm_hcu`)** | `15.26 GiB` | `1.43 GiB` (`19.71 - 15.26 - 3.02` runtime + pool overhead) | **`22,000`** (`3.02 GiB` KV) | `0.761×` |
 
-**Paper Fig. 13c Three-Way Overload Showdown (`logs/results/fig13c_tight_vram_3way.json`, `512 in / 128 out`, unique disjoint prompts, prefix cache disabled, `ignore_eos=True`, symmetric 16-req warmup; `132 / 132 = 100.0%` exact first-token greedy parity across TimelyRT == SGLang == vLLM)**:
+**Paper Fig. 13c Three-Way Overload Showdown (`logs/results/fig13c_tight_vram_3way.json`, `512 in / 128 out`, unique disjoint prompts, prefix cache disabled, `ignore_eos=True`, symmetric 16-req warmup; `131 / 132 = 99.24%` exact first-token greedy parity vs both SGLang & vLLM; empirical 16-algo `prewarm_gemm_plans()` in `alloc_pools()` yields `vendor_blas_fallback_calls == 0` and `timelyrt_host_sched_allocs == 0` across all 3 concurrencies)**:
 
-| Concurrency (`Peak KV Needed`) | TimelyRT (`28,608` KV) | SGLang `0.5.18` (`23,608` KV) | vLLM `0.18.1` (`22,000` KV) | Crossover Behavior |
-|---|---|---|---|---|
-| **`C = 32`** (`20,480` toks — fits all 3) | `248.4 tok/s` \| p95 TTFT `3,382.67 ms` \| p95 TPOT `105.80 ms` \| `0` preempts | `334.2 tok/s` \| p95 TTFT `2,937.73 ms` \| p95 TPOT `84.53 ms` | `538.1 tok/s` \| p95 TTFT `3,129.43 ms` \| p95 TPOT `55.59 ms` | All 3 fit comfortably in KV pool |
-| **`C = 44`** (`28,160` toks — **KV crossover**) | **`339.5 tok/s`** \| p95 TTFT **`4,692.16 ms`** \| p95 TPOT `110.82 ms` \| **`0` preempts** | `253.3 tok/s` \| p95 TTFT **`13,519.77 ms`** \| p95 TPOT `89.30 ms` | `440.0 tok/s` \| p95 TTFT `4,239.84 ms` \| p95 TPOT `73.79 ms` | SGLang hits KV wall (`p95 TTFT` jumps `4.6×`, tput drops `-24%`); TimelyRT scales up **`+37%`** with **`0` preempts** (**`2.88×`** lower p95 TTFT & **`1.34×`** higher tput vs SGLang!) |
-| **`C = 56`** (`35,840` toks — universal overload) | `236.7 tok/s` \| p95 TTFT **`8,613.74 ms`** \| p95 TPOT `179.34 ms` \| `97` preempts | `331.2 tok/s` \| p95 TTFT `14,598.28 ms` \| p95 TPOT `89.37 ms` | `432.7 tok/s` \| p95 TTFT `12,129.16 ms` \| p95 TPOT `87.15 ms` | TimelyRT achieves **`1.69×`** lower p95 TTFT vs SGLang and **`1.41×`** lower p95 TTFT vs vLLM under universal overload |
+| Concurrency (`Peak KV Needed`) | TimelyRT (`28,608` KV) | TimelyRT Steady-State Allocs (`Host / DTK HIP / DTK BLAS` \| `Total`) | SGLang `0.5.18` (`23,608` KV) | vLLM `0.18.1` (`22,000` KV) | Crossover Behavior |
+|---|---|---|---|---|---|
+| **`C = 32`** (`20,480` toks — fits all 3) | **`347.4 tok/s`** \| p95 TTFT `3,397.27 ms` \| p95 TPOT **`83.21 ms`** \| `0` preempts | **`0`** host / `50,862` HIP / `86,275` BLAS (`fb=0`) \| **`137,137`** | `334.2 tok/s` \| p95 TTFT `2,937.73 ms` \| p95 TPOT `84.53 ms` | `538.1 tok/s` \| p95 TTFT `3,129.43 ms` \| p95 TPOT `55.59 ms` | All 3 fit in KV pool; tuned prewarm lifts TimelyRT **`1.04×`** above SGLang |
+| **`C = 44`** (`28,160` toks — **KV crossover**) | **`396.3 tok/s`** \| p95 TTFT **`4,707.18 ms`** \| p95 TPOT `98.48 ms` \| **`0` preempts** | **`0`** host / `55,462` HIP / `116,725` BLAS (`fb=0`) \| **`172,187`** | `253.3 tok/s` \| p95 TTFT **`13,519.77 ms`** \| p95 TPOT `89.30 ms` | `440.0 tok/s` \| p95 TTFT `4,239.84 ms` \| p95 TPOT `73.79 ms` | SGLang hits KV wall (`p95 TTFT` jumps `4.6×`, tput drops `-24%`); TimelyRT scales up **`+14%`** with **`0` preempts** (**`2.87×`** lower p95 TTFT & **`1.56×`** higher tput vs SGLang!) |
+| **`C = 56`** (`35,840` toks — universal overload) | **`268.1 tok/s`** \| p95 TTFT **`7,834.29 ms`** \| p95 TPOT `150.92 ms` \| `97` preempts | **`0`** host / `80,309` HIP / `629,085` BLAS (`fb=0`) \| **`709,394`** | `331.2 tok/s` \| p95 TTFT `14,598.28 ms` \| p95 TPOT `89.37 ms` | `432.7 tok/s` \| p95 TTFT `12,129.16 ms` \| p95 TPOT `87.15 ms` | Prewarm cuts `C=56` allocs by `-26.4%` (`fb=0`); TimelyRT achieves **`1.86×`** lower p95 TTFT vs SGLang and **`1.55×`** lower p95 TTFT vs vLLM |
+
+> **Full Steady-State Heap Allocation Attribution Disclosure (DTK `26.04`)**: Keeping `g_in_steady_step = true` unmasked across every step (`step_counter >= 4`), TimelyRT's generated C++20 single-table runtime (`timelyrt_host_sched_allocs`) performs strictly **`0`** heap allocations across all Fig. 13c and Online Poisson workloads, and prewarmed `FlatPlanCache` achieves **`0`** `hipblasGemmEx` (`librocblas`) fallbacks (`vendor_blas_fallback_calls == 0`). Direct microbenchmarking on DTK `26.04` confirms that 100% of the reported non-zero `step_heap_allocs` originate inside Hygon's proprietary shared libraries: `libhipblaslt.so` performs `35` internal `operator new` calls per un-graphed `hipblasLtMatmul` (`86,275 / 2,465 = 35.0`), and `libamdhip64.so` performs internal `operator new` calls during `hipGraphLaunch` / stream APIs when `libtimely_engine.so` is loaded standalone (without PyTorch pre-binding `libamdhip64.so`). Conversely, HIP-graphed decode benchmarks where PyTorch loads `libamdhip64.so` first record `0` observed `step_heap_allocs` (§3, Table 4).
 
 ### 4.2 Table 4 — Four Independently Compiled Branch-Free `timeof` Fusion Builds (`Qwen3-8B`)
 
@@ -141,13 +143,13 @@ Measured on symmetric 300W `HCU 0` under a strictly matched `19.7 GiB` (`±10 Mi
 | **Fig. 13d `Qwen3-0.6B` UTF-8 Stop-String `C=64`** (`stop=["\n\n"]`) | **`2,097.5 tok/s`** (`4,464` toks) | `1,906.1 tok/s` (`4,546` toks) | `3,965.5 tok/s` (`4,725` toks) | TimelyRT **`1.10×` SGLang** (`-1.8%` toks vs SGLang, `-5.5%` vs vLLM due to BF16 1-ULP early-stop divergence across 64 greedy sequences) |
 
 ### 4.4 Fig. 8 — Symmetric 3-Way Online Poisson Arrival (`Qwen3-8B`, `41.6 GiB` cap, 300W `HCU 0`)
-All three engines execute startup graph capture plus the **identical** 16-request mixed-length warmup trace (`64..384` in, `20` out @ `8.0 req/s`), followed by identical 24-request deterministic Poisson traces at `2.0 / 4.0 / 8.0 req/s` (`72` total requests, `disable_radix_cache=True` / `enable_prefix_caching=False`). **3-way greedy parity across all 72 requests**: TimelyRT vs SGLang **`100.0%`** (`72/72`) first-token match (`91.93%` 16-token prefix match); TimelyRT vs vLLM **`95.83%`** (`69/72`, identical to SGLang vs vLLM `95.83%`).
+All three engines execute startup graph capture plus the **identical** 16-request mixed-length warmup trace (`64..384` in, `20` out @ `8.0 req/s`), followed by identical 24-request deterministic Poisson traces at `2.0 / 4.0 / 8.0 req/s` (`72` total requests, `disable_radix_cache=True` / `enable_prefix_caching=False`). **3-way greedy parity across all 72 requests**: TimelyRT vs SGLang **`95.83%`** (`69/72`) first-token match (`86.11%` 16-token prefix match); TimelyRT vs vLLM **`97.22%`** (`70/72`, vs SGLang vs vLLM `95.83%`). Unmasked `step_heap_allocs` confirms strictly **`0` TimelyRT host allocations** and **`0` `librocblas` fallbacks** at all 3 rates:
 
-| Arrival Rate | TimelyRT (`tput` / `p50` / `p95` TTFT / `p95` TPOT) | SGLang `0.5.18` | vLLM `0.18.1` (`vllm_hcu`) |
-|---|---|---|---|
-| **`2.0 req/s`** | **`141.9 tok/s`** \| `154.68 / 197.13 ms` \| `59.25 ms` | `129.7 tok/s` \| `191.74 / 258.65 ms` \| `77.64 ms` | `163.9 tok/s` \| `121.14 / 156.10 ms` \| `34.31 ms` |
-| **`4.0 req/s`** | **`185.8 tok/s`** \| `168.39 / 233.75 ms` \| `66.03 ms` | `175.4 tok/s` \| `203.58 / 253.81 ms` \| `96.24 ms` | `248.6 tok/s` \| `138.63 / 198.25 ms` \| `40.40 ms` |
-| **`8.0 req/s`** | **`271.2 tok/s`** \| `185.47 / 265.66 ms` \| `65.13 ms` | `255.1 tok/s` \| `250.89 / 287.89 ms` \| `70.32 ms` | `393.8 tok/s` \| `144.56 / 206.39 ms` \| `41.92 ms` |
+| Arrival Rate | TimelyRT (`tput` / `p50` / `p95` TTFT / `p95` TPOT) | TimelyRT Allocs (`Host / DTK HIP / DTK BLAS` \| `Total`) | SGLang `0.5.18` | vLLM `0.18.1` (`vllm_hcu`) |
+|---|---|---|---|---|
+| **`2.0 req/s`** | **`138.6 tok/s`** \| `137.71 / 177.05 ms` \| `60.78 ms` | **`0`** / `130,696` / `123,385` (`fb=0`) \| **`254,081`** | `129.7 tok/s` \| `191.74 / 258.65 ms` \| `77.64 ms` | `163.9 tok/s` \| `121.14 / 156.10 ms` \| `34.31 ms` |
+| **`4.0 req/s`** | **`180.2 tok/s`** \| `168.03 / 219.81 ms` \| `67.16 ms` | **`0`** / `82,898` / `106,540` (`fb=0`) \| **`189,438`** | `175.4 tok/s` \| `203.58 / 253.81 ms` \| `96.24 ms` | `248.6 tok/s` \| `138.63 / 198.25 ms` \| `40.40 ms` |
+| **`8.0 req/s`** | **`265.3 tok/s`** \| `186.35 / 238.39 ms` \| `66.02 ms` | **`0`** / `58,528` / `102,761` (`fb=0`) \| **`161,289`** | `255.1 tok/s` \| `250.89 / 287.89 ms` \| `70.32 ms` | `393.8 tok/s` \| `144.56 / 206.39 ms` \| `41.92 ms` |
 
 ---
 
@@ -160,28 +162,28 @@ All three engines execute startup graph capture plus the **identical** 16-reques
 - **Fair E2E Cold-Unique (`256 in / 128 out`, `C=64`)**: TimelyRT **`633.6 tok/s`** vs SGLang TP=2 `706.5 tok/s` (`0.897×` — honest comparison with identical prompts/prefill).
 
 ### 5.2 Paper Fig. 12 — Symmetric `100 W` (`HCU 2 + HCU 3`) `Colocated TP=2` vs `1P1D` Mixed-Traffic Showdown (`logs/results/fig12_colocated_tp2_vs_1p1d_sym100w.json`)
-Running the **exact same mixed workload** (`B=32, ctx=512` continuous decode interleaved with `8K` Prefill arrivals) on the **exact same symmetric `100 W` GPU pair (`HCU 2 + HCU 3`)**:
+Running the **exact same mixed workload** (`B=32, ctx=512` continuous decode interleaved with `8K` Prefill arrivals) on the **exact same symmetric `100 W` GPU pair (`HCU 2 + HCU 3`)**, with 100% of exact timed `(M, n_dec, ns)` shapes warmed up 2× before timing (`chunked_512`: `M=544, ns=32/33`; `unchunked_8k`: `M=1024, ns=0/1`) so zero `HipBlasLtCache` auto-tuning leaks into the timed window:
 
-| Deployment on Symmetric `100 W HCU 2 + HCU 3` | `B=32` Decode `p50 TPOT` | `B=32` Decode `p95 TPOT` | `B=32` Decode `max TPOT` | `8K` Prefill TTFT | Exposed KV Wait |
-|---|---|---|---|---|---|
-| **Colocated `TP=2` (Unchunked `8K`)** | `64.01 ms` | `66.48 ms` | **`2,662.62 ms`** (`40.24×` stall!) | `2,596.08 ms` | `0.00 ms` |
-| **Colocated `TP=2` (`chunk_size=512`, `NB=2`)** | `270.12 ms` | **`384.32 ms`** (`5.78×` vs iso!) | `710.24 ms` (`10.64×`) | `5,175.21 ms` | `0.00 ms` |
-| **`1P1D` Bulk (`G=36`, `HCU 2 → HCU 3`)** | `90.53 ms` | `92.75 ms` (`+2.07%` vs iso) | `93.67 ms` | `3,999.35 ms` | `90.70 ms` |
-| **`1P1D` Stream (`G=1`, `HCU 2 → HCU 3`)** | **`90.58 ms`** | **`92.57 ms`** (`+1.80%` vs iso) | **`93.73 ms`** | **`3,910.80 ms`** | **`0.00 ms` (`100.0%` cut)** |
+| Deployment on Symmetric `100 W HCU 2 + HCU 3` | `B=32` Decode `p50 TPOT` | `B=32` Decode `mean TPOT` | `B=32` Decode `p95 TPOT` | `B=32` Decode `max TPOT` | `8K` Prefill TTFT | Exposed KV Wait |
+|---|---|---|---|---|---|---|
+| **Colocated `TP=2` (Unchunked `8K`)** | `63.83 ms` | **`172.09 ms`** (`2.69×` vs iso) | `66.64 ms` | **`2,658.43 ms`** (`40.20×` stall!) | `2,593.73 ms` | `0.00 ms` |
+| **Colocated `TP=2` (`chunk_size=512`, `NB=2`)** | `268.77 ms` | **`224.13 ms`** (`3.50×` vs iso) | **`370.93 ms`** (`5.63×` vs iso!) | **`381.53 ms`** (`5.77×`) | `4,859.30 ms` | `0.00 ms` |
+| **`1P1D` Bulk (`G=36`, `HCU 2 → HCU 3`)** | `90.14 ms` | `90.34 ms` | `92.44 ms` (`+0.32%` vs iso) | `95.23 ms` | `4,002.31 ms` | `94.00 ms` |
+| **`1P1D` Stream (`G=1`, `HCU 2 → HCU 3`)** | **`90.26 ms`** | **`90.38 ms`** | **`92.27 ms`** (`+1.74%` vs iso) | **`93.25 ms`** | **`3,910.77 ms`** | **`0.00 ms` (`100.0%` cut)** |
 
 - **Key Fig. 12 Takeaways (Symmetric `100 W HCU 2 + HCU 3`)**:
-  - `1P1D Stream (G=1)` achieves **`4.15×` lower `B=32` Decode `p95 TPOT`** than `Colocated TP=2 Chunked-512` (`92.57` vs `384.32 ms`) AND **`28.41×` lower `max TPOT`** than `Colocated TP=2 Unchunked` (`93.73` vs `2,662.62 ms`), while cutting `8K` TTFT by `1,264 ms` vs `Colocated Chunked-512` (`3,910.80` vs `5,175.21 ms`)!
-  - Symmetric `100 W` `4K / 8K / 16K` `1P1D` KV wait elimination (`tok_match = True` at all 3 lengths): `4K: 45.63 → 0.00 ms` (`1,726.16 ms`), `8K: 90.53 → 0.00 ms` (`3,910.86 ms`), `16K: 183.26 → 0.00 ms` (`9,641.71 ms`).
+  - `1P1D Stream (G=1)` achieves **`2.48×` lower `mean TPOT`** (`90.38` vs `224.13 ms`), **`4.02×` lower `p95 TPOT`** (`92.27` vs `370.93 ms`), and **`4.09×` lower `max TPOT`** (`93.25` vs `381.53 ms`) than `Colocated TP=2 Chunked-512` (plus `948.5 ms` faster `8K` TTFT: `3,910.77` vs `4,859.30 ms`), AND **`1.90×` lower `mean TPOT`** (`90.38` vs `172.09 ms`) / **`28.51×` lower `max TPOT`** (`93.25` vs `2,658.43 ms`) than `Colocated TP=2 Unchunked`!
+  - Symmetric `100 W` `4K / 8K / 16K` `1P1D` KV wait elimination (`tok_match = True` at all 3 lengths): `4K: 45.88 → 0.00 ms` (`1,727.06 ms`), `8K: 90.51 → 0.00 ms` (`3,911.29 ms`), `16K: 181.58 → 0.00 ms` (`9,646.21 ms`).
 - **Heterogeneous-Power Supplement (`300 W HCU 0 → 100 W HCU 2`, `logs/results/1p1d_streaming_k500sm.json`)**: Single-kernel MMAC FlashAttention-2 runs `4K` in `897.8 ms`, `8K` in `1,996.9 ms`, and `16K` in `4,818.2 ms` (`178.30 → 0.00 ms` KV wait, `100.0%` hidden; `B=32, ctx=512` concurrent decode p95 delta **`+0.44%`** across 89 steps; `8K` 5-granularity sweep `G=1: 1,996.92 ms` vs `G=36: 2,084.90 ms`).
 
 ### 5.3 AST-Driven 64-Layer Hybrid `Qwen3.5-27B` Under Strictly Matched `58.86 GiB` Cap (`/models/Qwen3.8-27B`, 300W `HCU 0`, `logs/results/hybrid_27b_k500sm.json`)
 Compiled from `src/specs/models/qwen35_hybrid.py` via `src/timelyrt/backends/emit_hybrid_cpp.py` with L2-driven merged projections (**`240` GEMM launches saved/step**: 16 Full-Attn `[q,k,v]` 3→1 + 48 Linear `[qkv,z,a,b]` 4→1 + 64 FFN `[gate,up]` 2→1), aligned L2 `memory_plan` (**`50.096 GiB`** predicted weights vs `50.15 GiB` physical; `52,852` predicted vs `50,240` physical KV tokens), `DH=256` MMAC FlashAttention-2, zero-leak dynamic paged KV (`3,140 → 3,140` blocks), generic `snap_stride = 256` automatic 3-state Prefix Cache, and multi-request batched decode (`B=4`), capped strictly to **`58.86 GiB`** (`0.92` of `63.98 GiB`, **`0.00 GiB` delta** vs `vLLM 0.18.1`!):
-- **Cross-Engine Greedy Parity**: **`EXACT_VS_HF = True`** (`[220, 16, 16, 11, 220, 16, 17, 11]`), **`B=4` short vs HF `32/32` EXACT**, **8/8 EXACT MATCH vs `vLLM 0.18.1`** on the bit-identical `1024+64` prompt (`[220, 271, 248068, 198, 760, 1156, 369, 9859]`), Cold vs Auto-Hit **`True`**, `B=4` req0 vs `B=1` Cold **`True`**.
-- **Generic Non-1024 Prefix-Cache Verification (`512 + 64`, `snap_stride = 256`)**: Cold `576` TTFT `2,047.11 ms` $\to$ Auto-Hit `512 + 64` TTFT **`294.12 ms`** (`auto_hit = 512`, **`6.96×`** speedup, `EXACT = True`).
+- **Cross-Engine Greedy Parity**: **`EXACT_VS_HF = True`** (`[220, 16, 16, 11, 220, 16, 17, 11]`), **`B=4` short vs HF `32/32` EXACT**, **8/8 EXACT MATCH vs `vLLM 0.18.1`** on the bit-identical `1024+64` prompt (`[220, 271, 248068, 198, 760, 1156, 369, 9859]`), Cold vs Auto-Hit **`True`**. For **`B=4` full 4×8 sequences** (all 4 `b4_tokens` and `b1_reference_tokens` persisted verbatim in `hybrid_27b_k500sm.json`): `4/4` auto prefix hits, `4/4` first-token exact match vs `B=1` references, **`25/32`** full-sequence token matches (`[2, 8, 8, 7]/8`, with `2/4` exact 8-of-8 and BF16 `M=1` GEMV vs `M=4` `hipblasLtMatmul` tie-break divergence on req0 token 3 & req3 token 8).
+- **Generic Non-1024 Prefix-Cache Verification (`512 + 64`, `snap_stride = 256`)**: Cold `576` TTFT `2,042.38 ms` $\to$ Auto-Hit `512 + 64` TTFT **`293.96 ms`** (`auto_hit = 512`, **`6.95×`** speedup, `EXACT = True`).
 - **Strictly Matched `58.86 GiB` Cap & Bit-Identical `1024+64` Prompt Comparison**:
-  - **TimelyRT Native C++20/HIP (`tot_used = 58.86 GiB`)**: **`50,240`** actual allocated KV tokens (`+12` FP32 linear state slots — **`2.67×`** `vLLM 0.18.1`'s `18,816` and **`2.56×`** equal-pool uniform 64L `19,652`), Cold `1088` TTFT `3,837.95 ms` $\to$ Auto-Hit `1024+64` TTFT **`296.22 ms`** (`0.58 ms` GPU D2D snap clone, **`12.96×`** speedup), `B=1` decode TPOT **`119.62 ms`** (`8.4 tok/s`), `B=4` batched decode **`209.73 ms/step`** (`19.1 agg tok/s`, `4/4` auto prefix hits).
+  - **TimelyRT Native C++20/HIP (`tot_used = 58.86 GiB`)**: **`50,240`** actual allocated KV tokens (`+12` FP32 linear state slots — **`2.67×`** `vLLM 0.18.1`'s `18,816` and **`2.56×`** equal-pool uniform 64L `19,652`), Cold `1088` TTFT `3,839.44 ms` $\to$ Auto-Hit `1024+64` TTFT **`294.16 ms`** (`0.55 ms` GPU D2D snap clone, **`13.05×`** speedup), `B=1` decode TPOT **`118.81 ms`** (`8.4 tok/s`), `B=4` batched decode **`209.44 ms/step`** (`19.1 agg tok/s`, `4/4` auto prefix hits).
   - **vLLM `0.18.1` (`vllm_hcu`, `gpu_memory_utilization = 0.92 = 58.86 GiB`, `logs/results/hybrid_27b_vllm_baseline.json`)**:
-    - `enforce_eager = True`: **`18,816` KV tokens** (`4.60 GiB` KV), Cold `1088` TTFT `3,920.61 ms`, Warm `1024+64` TTFT **`844.03 ms`** (`4.65×` — TimelyRT is **`2.85×`** faster!), Decode TPOT **`138.42 ms`** (TimelyRT is **`1.16×`** faster!).
+    - `enforce_eager = True`: **`18,816` KV tokens** (`4.60 GiB` KV), Cold `1088` TTFT `3,920.61 ms`, Warm `1024+64` TTFT **`844.03 ms`** (`4.65×` — TimelyRT is **`2.87×`** faster!), Decode TPOT **`138.42 ms`** (TimelyRT is **`1.17×`** faster!).
     - Default Graph mode (`enforce_eager = False`): allocated `18,032` KV tokens (`4.55 GiB`), finished capturing 7 piecewise + 5 full graphs, and hung on replay (timed out after `480 s`, recorded in JSON).
   - **SGLang `0.5.18` (`logs/results/hybrid_27b_sglang_baseline.json`)**: Crashes at startup (`returncode=-9`) with `AttributeError: '_OpNamespace' '_C' object has no attribute 'rms_norm'` inside `sglang/srt/layers/layernorm.py:1192 (forward_hip)` on DTK `26.04`.
 

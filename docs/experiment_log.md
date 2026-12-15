@@ -252,3 +252,33 @@ Every iteration records: Git commit goal, what was implemented/changed, exact co
 
 ### Iteration 30 — Hardened Zero-`~` `--verify-docs` Gate, Complete Paper Tables & Cluster Sync
 - Hardened `benchmarks/run_reproduction.py` (`--verify-docs`) to ban any hand-estimated `~` numeric approximation inside markdown tables of `docs/reproduction_report.md`, verify all Table 1 / Fig. 12 / Fig. 13c / Fig. 14a / `B=32` / Hybrid-27B exact JSON metrics, updated all docs, verified `--verify-docs` **PASSED** + **51/51** tests **PASSED**, and synced to `node11-cf`.
+
+---
+
+## Round 6 First-Principles Audit Closure (Iterations 31–36)
+
+### Iteration 31 (`a362199`) — Round 6 `P0-1`: `FlatPlanCache` Startup Prewarming & Honest Unmasked Allocation Attribution
+- Added `HipBlasLtCache::prewarm_plan()` in `src/timelyrt/runtime/timely_hip_rt.hpp` and `prewarm_gemm_plans()` in `src/timelyrt/backends/emit_host_cpp.py` (prewarming all layer `(eff_M, N, K)` and LM-Head `(M, CFG_V, CFG_D)` buckets during `alloc_pools()` while keeping `g_in_steady_step = true` unmasked on every step `>= 4`).
+- Wired `step_heap_allocs` into `benchmarks/e2e/bench_online_poisson_3way.py`.
+
+### Iteration 32 (`a1eb37b`) — Round 6 `P1-2`: Real Kernel/Host Separate Incremental Native Build Cache
+- Factored Hybrid 27B's 9 `__global__` kernels out of `emit_hybrid_engine_cpp` into `emit_hybrid_kernels_hip(host_ir)`.
+- Implemented `_emit_separate_kernel_bridge(hip_src)` and SHA-256 content-addressed kernel shared-library caching (`libtimely_kernels_<sha16>.so` via `hipcc --offload-arch=gfx928`; pure-C++20 `engine_host.cpp` via `g++ -O3 -std=c++20 -DTIMELY_USE_SEPARATE_KERNELS` linking `-ltimely_kernels_<sha16>`) in `src/timelyrt/driver.py`.
+- Rewrote `benchmarks/e2e/bench_compiler_table1_fig14a.py` so ALL 6 deployments mutate `CHUNK_SIZE` (`1024->512` or `512->1024`), assert `host_sha` changed & `kernel_sha` unchanged, run full `build_native=True`, verify `kernel_cache_hit == True`, and verify `ctypes.CDLL(lib_so)` loads cleanly.
+
+### Iteration 33 (`3445a87`) — Round 6 `P1-3` & `P2-4` Code + Regression Tests
+- Updated `timely_tp2_bench_mixed_colocated` (`src/timelyrt/backends/emit_multi_dcu_cpp.py`) to warm up 100% of exact timed `(M, n_dec, ns)` shapes 2× before timing (`chunked_512`: `M=544, ns=32/33`; `unchunked_8k`: `M=1024, ns=0/1`) and emit `mean TPOT` alongside `p50/p95/max TPOT` for both `Colocated TP=2` and `1P1D`.
+- Updated `benchmarks/e2e/bench_hybrid_27b_k500sm.py` to persist all 4×8 `b4_tokens`, `b1_reference_tokens`, `per_req_exact_8_of_8`, `per_req_first_token_exact`, `per_req_matched_tokens_of_8`, and `total_matched_tokens_of_32`.
+- Added Round 6 regression unit test `test_round6_separate_kernel_bridge_prewarm_and_fig12_warmup` (**52/52** tests PASS).
+
+### Iterations 34–35 (`ff884b0`, `3e5eb29`) — Full K500SM Hardware Re-Runs & 16-Algo Empirical `prewarm_plan()` Tuning
+- **Table 1 & Fig. 14a (`K500SM`)**: All 6 deployments passed real cold (`13.22–15.23 s`) and warm incremental kernel-cached `g++`(+`rustc`) builds (`4.51–6.60 s`, `2.31×–3.13×` speedup) + `ctypes.CDLL` load checks; Fig. 14a `L=8..128` scaled `12.114 -> 188.584 ms` (`15.57×`).
+- **DTK `26.04` Direct Allocation Probe & 3-Way Attribution**: Proved directly on K500SM that DTK `26.04`'s `libhipblaslt.so` performs `35` internal `operator new` calls per un-graphed `hipblasLtMatmul` (`hipblasGemmEx` performs `53`), and `libamdhip64.so` performs internal stream/graph allocations when loaded standalone. Upgraded `prewarm_plan()` to run the 16-algorithm empirical timing sweep at startup:
+  - **Fig. 13c (`19.7 GiB`, 300W `HCU 0`)**: `C=32: 347.4 tok/s` (`1.04×` SGLang), `C=44: 396.3 tok/s` (`0` preempts, **`1.56×`** SGLang, p95 TTFT `4,707.18 ms` = **`2.87×`** lower than SGLang), `C=56: 268.1 tok/s` (p95 TTFT `7,834.29 ms` = **`1.86×`** lower than SGLang, **`1.55×`** lower than vLLM); across all 3 cases `timelyrt_host_sched_allocs == 0`, `vendor_blas_fallback_calls == 0`, total unmasked `step_heap_allocs = 137,137 / 172,187 / 709,394`.
+  - **Online Poisson (`41.6 GiB`, 300W `HCU 0`)**: `138.6 / 180.2 / 265.3 tok/s`, p95 TTFT `177.05 / 219.81 / 238.39 ms` (`timelyrt_host_sched_allocs == 0`, `vendor_blas_fallback_calls == 0`, total `254,081 / 189,438 / 161,289`).
+- **Fig. 12 (`100W HCU 2+3`)**: Exact warmup cut `Colocated TP=2 chunked_512` `max TPOT` from `710.24 -> 381.53 ms` (`mean 224.13 ms`, `p95 370.93 ms`, `8K TTFT 4,859.30 ms`) and disclosed `unchunked_8k` `mean TPOT = 172.09 ms` (`max 2,658.43 ms`); `1P1D Stream G=1` (`mean 90.38 ms`, `p95 92.27 ms`, `max 93.25 ms`) delivers `2.48×` lower mean / `4.02×` lower p95 TPOT vs `chunked_512` and `1.90×` lower mean / `28.51×` lower max TPOT vs `unchunked_8k`.
+- **Hybrid `Qwen3.5-27B` (`58.86 GiB`, `HCU 0`)**: `13.05×` auto-hit TTFT (`3,839.44 -> 294.16 ms`), `B=1` TPOT `118.81 ms`, `B=4` TPOT `209.44 ms` (`19.1 agg tok/s`), all 4×8 `B=4` & `B=1` reference tokens persisted (`4/4` hits, `4/4` first-token match, `25/32` matched: `[2, 8, 8, 7]/8`).
+
+### Iteration 36 — Hardened Scorecard, `--verify-docs` Gate & Final Sync
+- Updated `benchmarks/run_reproduction.py` (`reproduction_scorecard.json` + `--verify-docs` banning all stale Round 6 numbers and enforcing all Round 6 JSON metrics), `docs/reproduction_report.md`, `README.md`, `docs/paper_audit.md`, and `docs/experiment_log.md`.
+- Verified `python3 benchmarks/run_reproduction.py --verify-docs` **PASSED** and `python3 scripts/run_tests.py tests/unit tests/checker tests/codegen` **52/52 PASSED**, committed, and synced to `node11-cf`.

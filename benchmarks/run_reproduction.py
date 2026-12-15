@@ -115,7 +115,20 @@ def build_scorecard() -> dict[str, Any]:
         },
         "parity_and_multi_target_hosts": {
             "verified_models": [m["model"] for m in par_models if m.get("exact_match_hf_cpp_py_rust")],
-            "zero_steady_state_heap_allocs": all(m.get("steady_state_step_heap_allocs") == 0 for m in par_models),
+            "zero_graphed_decode_step_heap_allocs": all(m.get("steady_state_step_heap_allocs") == 0 for m in par_models),
+            "zero_timelyrt_host_sched_allocs_all_workloads": (
+                all(c.get("timelyrt", {}).get("timelyrt_host_sched_allocs") == 0 for c in fig13c.get("cases", {}).values())
+                and all(r.get("timelyrt_host_sched_allocs") == 0 for r in pois_tr.get("rates", {}).values())
+            ),
+            "zero_vendor_blas_fallback_calls_all_workloads": (
+                all(c.get("timelyrt", {}).get("vendor_blas_fallback_calls") == 0 for c in fig13c.get("cases", {}).values())
+                and all(r.get("vendor_blas_fallback_calls") == 0 for r in pois_tr.get("rates", {}).values())
+            ),
+            "dtk_2604_ungraphed_vendor_lib_allocs_disclosed": {
+                "fig13c_total_operator_new": {k: v.get("timelyrt", {}).get("step_heap_allocs") for k, v in fig13c.get("cases", {}).items()},
+                "online_poisson_total_operator_new": {k: v.get("step_heap_allocs") for k, v in pois_tr.get("rates", {}).items()},
+                "note": "TimelyRT C++20 host code performs 0 allocs across all steps; remaining operator new calls occur inside DTK 26.04 proprietary libhipblaslt.so (35/call on un-graphed GEMMs) and libamdhip64.so (stream/graph APIs when loaded before torch).",
+            },
             "qwen3_06b_hosts_us": next(
                 (
                     {
@@ -408,9 +421,17 @@ def verify_docs(scorecard: dict[str, Any]) -> Tuple[bool, List[str]]:
         # Round 5 Audit: ban unmeasured `~18 µs` approximation & stale pre-merged-GEMM Hybrid 27B numbers!
         (r"~18\s*[µu]s", "forbidden unmeasured ~18 us Python bubble estimate (measured exact values are 12.82 / 12.29 us)"),
         (r"\b51,?104\b", "stale pre-merged-GEMM Hybrid 27B KV count (merged-GEMM run is 50,240)"),
-        (r"\b13\.29[×x]", "stale pre-merged-GEMM Hybrid 27B TTFT speedup (merged-GEMM run is 12.96x)"),
+        (r"\b13\.29[×x]", "stale pre-merged-GEMM Hybrid 27B TTFT speedup (merged-GEMM run is 13.05x)"),
         (r"\b2\.72[×x]", "stale pre-merged-GEMM Hybrid 27B vs vLLM KV ratio (merged-GEMM run is 2.67x)"),
         (r"benchmarks/e2e/bench_hybrid_27b\.py", "removed legacy synthetic script must not be referenced"),
+        # Round 6 Audit: ban fake build_native=False warm times, cold-tuned Fig. 12 chunked_512, and stale pre-prewarm C=56 allocs!
+        (r"\b0\.042\s*s\b", "stale fake build_native=False Table 1 TP=2 warm time (real native g++ cached-kernel link is 6.60 s)"),
+        (r"\b0\.090\s*s\b", "stale fake build_native=False Table 1 1P1D warm time (real native g++ cached-kernel link is 4.51 s)"),
+        (r"\b0\.047\s*s\b", "stale fake build_native=False Table 1 Hybrid warm time (real native g++ cached-kernel link is 4.57 s)"),
+        (r"\b0\.031\s*s\b", "stale fake build_native=False Table 1 MoE warm time (real native g++ cached-kernel link is 4.63 s)"),
+        (r"\b710\.24\b", "stale cold-tuned Fig. 12 Colocated TP=2 chunked_512 max TPOT (warmed is 381.53 ms)"),
+        (r"\b5,?175\.21\b", "stale cold-tuned Fig. 12 Colocated TP=2 chunked_512 8K TTFT (warmed is 4,859.30 ms)"),
+        (r"\b964,?207\b", "stale pre-prewarm Fig. 13c C=56 fallback alloc count (prewarmed fb=0 is 709,394)"),
     ]
     paper_audit = (ROOT / "docs/paper_audit.md").read_text(encoding="utf-8")
     for doc_name, txt in [
@@ -508,14 +529,29 @@ def verify_docs(scorecard: dict[str, Any]) -> Tuple[bool, List[str]]:
         (f"{scorecard['fig13c_tight_vram_3way']['cases']['44']['timelyrt']['p95_ttft_ms']:,.2f}", "Fig. 13c C=44 TimelyRT p95 TTFT ms"),
         (f"{scorecard['fig13c_tight_vram_3way']['cases']['44']['sglang']['p95_ttft_ms']:,.2f}", "Fig. 13c C=44 SGLang p95 TTFT ms"),
         (f"{scorecard['fig13c_tight_vram_3way']['cases']['56']['timelyrt']['p95_ttft_ms']:,.2f}", "Fig. 13c C=56 TimelyRT p95 TTFT ms"),
+        (f"{scorecard['fig13c_tight_vram_3way']['cases']['32']['timelyrt']['step_heap_allocs']:,}", "Fig. 13c C=32 unmasked step_heap_allocs"),
+        (f"{scorecard['fig13c_tight_vram_3way']['cases']['44']['timelyrt']['step_heap_allocs']:,}", "Fig. 13c C=44 unmasked step_heap_allocs"),
+        (f"{scorecard['fig13c_tight_vram_3way']['cases']['56']['timelyrt']['step_heap_allocs']:,}", "Fig. 13c C=56 unmasked step_heap_allocs"),
+        (f"{p3['timelyrt']['2.0']['step_heap_allocs']:,}", "Online Poisson 2.0 req/s unmasked step_heap_allocs"),
+        (f"{p3['timelyrt']['4.0']['step_heap_allocs']:,}", "Online Poisson 4.0 req/s unmasked step_heap_allocs"),
+        (f"{p3['timelyrt']['8.0']['step_heap_allocs']:,}", "Online Poisson 8.0 req/s unmasked step_heap_allocs"),
+        (f"{scorecard['fig12_colocated_tp2_vs_1p1d_sym100w']['side_by_side_summary']['colocated_tp2_unchunked']['b32_mean_tpot_ms']:.2f}", "Fig. 12 Colocated TP=2 unchunked mean TPOT ms"),
         (f"{scorecard['fig12_colocated_tp2_vs_1p1d_sym100w']['side_by_side_summary']['colocated_tp2_unchunked']['b32_max_tpot_ms']:,.2f}", "Fig. 12 Colocated TP=2 unchunked max TPOT ms"),
+        (f"{scorecard['fig12_colocated_tp2_vs_1p1d_sym100w']['side_by_side_summary']['colocated_tp2_chunked_512']['b32_mean_tpot_ms']:.2f}", "Fig. 12 Colocated TP=2 chunked-512 mean TPOT ms"),
         (f"{scorecard['fig12_colocated_tp2_vs_1p1d_sym100w']['side_by_side_summary']['colocated_tp2_chunked_512']['b32_p95_tpot_ms']:.2f}", "Fig. 12 Colocated TP=2 chunked-512 p95 TPOT ms"),
+        (f"{scorecard['fig12_colocated_tp2_vs_1p1d_sym100w']['side_by_side_summary']['colocated_tp2_chunked_512']['b32_max_tpot_ms']:.2f}", "Fig. 12 Colocated TP=2 chunked-512 max TPOT ms"),
+        (f"{scorecard['fig12_colocated_tp2_vs_1p1d_sym100w']['side_by_side_summary']['1p1d_stream_g1']['b32_mean_tpot_ms']:.2f}", "Fig. 12 Sym-100W 1P1D G=1 mean TPOT ms"),
         (f"{scorecard['fig12_colocated_tp2_vs_1p1d_sym100w']['side_by_side_summary']['1p1d_stream_g1']['b32_p95_tpot_ms']:.2f}", "Fig. 12 Sym-100W 1P1D G=1 p95 TPOT ms"),
         (f"{scorecard['fig12_colocated_tp2_vs_1p1d_sym100w']['side_by_side_summary']['1p1d_stream_vs_colocated_chunked_p95_tpot_speedup_x']:.2f}", "Fig. 12 1P1D vs Colocated chunked p95 TPOT speedup"),
         (f"{scorecard['fig14a_checker_scaling']['rows'][-1]['total_ms']:.3f}", "Fig. 14a L=128 checker total ms"),
         (f"{scorecard['fig14a_checker_scaling']['ratio_L128_over_L8']:.2f}", "Fig. 14a L=128/L=8 linear scaling ratio"),
         (f"{scorecard['table1_compiler_porting_effort']['deployments'][0]['cold_build_s']:.2f}", "Table 1 Qwen3-0.6B cold build s"),
-        (f"{scorecard['table1_compiler_porting_effort']['deployments'][0]['warm_incremental_build_s']:.2f}", "Table 1 Qwen3-0.6B warm Rust host rebuild s"),
+        (f"{scorecard['table1_compiler_porting_effort']['deployments'][0]['warm_incremental_build_s']:.2f}", "Table 1 Qwen3-0.6B warm native build s"),
+        (f"{scorecard['table1_compiler_porting_effort']['deployments'][2]['warm_incremental_build_s']:.2f}", "Table 1 TP=2 warm native build s"),
+        (f"{scorecard['table1_compiler_porting_effort']['deployments'][3]['warm_incremental_build_s']:.2f}", "Table 1 1P1D warm native build s"),
+        (f"{scorecard['table1_compiler_porting_effort']['deployments'][4]['warm_incremental_build_s']:.2f}", "Table 1 Hybrid 27B warm native build s"),
+        (f"{scorecard['table1_compiler_porting_effort']['deployments'][5]['warm_incremental_build_s']:.2f}", "Table 1 MoE EP=2 warm native build s"),
+        (f"{hyb['batched_decode_b4']['total_matched_tokens_of_32']}/32", "Hybrid 27B B=4 full 4x8 token match ratio"),
         (f"{f14['mean_pct_gpu_oracle_across_5_deployments']:.2f}%", "Fig. 14b 5-deploy real GPU Oracle mean %"),
     ]
     for needle, desc in required_report:
