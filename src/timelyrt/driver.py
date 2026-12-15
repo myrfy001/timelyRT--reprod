@@ -30,7 +30,12 @@ from timelyrt.backends.emit_host_python import emit_host_python
 from timelyrt.backends.emit_host_rust import emit_host_rust
 from timelyrt.backends.emit_kernel_hip import emit_hip_kernels
 from timelyrt.backends.emit_kernel_triton import emit_triton_kernels
-from timelyrt.backends.emit_multi_dcu_cpp import emit_1p1d_engine_cpp, emit_tp2_engine_cpp
+from timelyrt.backends.emit_hybrid_cpp import emit_hybrid_engine_cpp
+from timelyrt.backends.emit_multi_dcu_cpp import (
+    emit_1p1d_engine_cpp,
+    emit_moe_ep2_engine_cpp,
+    emit_tp2_engine_cpp,
+)
 from timelyrt.ir.printer import print_l1, print_l2, print_l3
 from timelyrt.passes import run_optimization_pipeline
 from timelyrt.semantics.checker import CheckReport, check_module
@@ -126,6 +131,10 @@ def compile_specs(
             cpp_src = emit_tp2_engine_cpp(host_ir)
         elif host_ir.deployment_mode == "pd_stream":
             cpp_src = emit_1p1d_engine_cpp(host_ir)
+        elif host_ir.model_arch == "qwen3_moe":
+            cpp_src = emit_moe_ep2_engine_cpp(host_ir)
+        elif host_ir.model_arch == "qwen35_hybrid":
+            cpp_src = emit_hybrid_engine_cpp(host_ir)
         else:
             cpp_src = emit_host_cpp(host_ir, kernel_ir)
         cpp_file = out_path / "engine_host.cpp"
@@ -153,44 +162,28 @@ def compile_specs(
         arch = kernel_ir.target_arch
         hipcc = shutil.which("hipcc") or "/opt/dtk/bin/hipcc"
         if "cpp" in targets and Path(hipcc).exists():
-            if host_ir.deployment_mode in ("tp_overlap", "pd_stream"):
-                bin_path = out_path / f"timely_{host_ir.deployment_mode}_engine"
-                libs = ["-lhipblaslt", "-lhipblas", "-lamdhip64", "-lpthread"]
-                if host_ir.deployment_mode == "tp_overlap":
-                    libs.insert(0, "-lrccl")
-                cmd = [
-                    hipcc, "-O3", "-std=c++20",
-                    f"--offload-arch={arch}",
-                    "-x", "hip", str(out_path / "engine_host.cpp"),
-                    "-I", str(out_path),
-                    "-I", "/opt/dtk/include",
-                    "-L", "/opt/dtk/lib",
-                    *libs,
-                    "-o", str(bin_path),
-                ]
-                proc = subprocess.run(cmd, capture_output=True, text=True)
-                if proc.returncode != 0:
-                    res.errors.append(f"hipcc multi-DCU build failed:\n{proc.stderr}\n{proc.stdout}")
-                    return res
-                res.built_artifacts["multi_dcu_bin"] = str(bin_path)
-            else:
-                so_path = out_path / "libtimely_engine.so"
-                cmd = [
-                    hipcc, "-O3", "-std=c++20", "-shared", "-fPIC",
-                    f"--offload-arch={arch}",
-                    "-x", "hip", str(out_path / "engine_host.cpp"),
-                    "-I", str(out_path),
-                    "-I", "/opt/dtk/include",
-                    "-L", "/opt/dtk/lib",
-                    "-lhipblaslt", "-lhipblas", "-lamdhip64",
-                    "-o", str(so_path),
-                ]
-                proc = subprocess.run(cmd, capture_output=True, text=True)
-                if proc.returncode != 0:
-                    res.errors.append(f"hipcc build failed:\n{proc.stderr}\n{proc.stdout}")
-                    return res
-                res.built_artifacts["lib_so"] = str(so_path)
+            so_path = out_path / "libtimely_engine.so"
+            needs_rccl = (host_ir.deployment_mode == "tp_overlap") or (host_ir.model_arch == "qwen3_moe")
+            libs = ["-lhipblaslt", "-lhipblas", "-lamdhip64", "-lpthread"]
+            if needs_rccl:
+                libs.insert(0, "-lrccl")
+            cmd = [
+                hipcc, "-O3", "-std=c++20", "-shared", "-fPIC",
+                f"--offload-arch={arch}",
+                "-x", "hip", str(out_path / "engine_host.cpp"),
+                "-I", str(out_path),
+                "-I", "/opt/dtk/include",
+                "-L", "/opt/dtk/lib",
+                *libs,
+                "-o", str(so_path),
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True)
+            if proc.returncode != 0:
+                res.errors.append(f"hipcc build failed:\n{proc.stderr}\n{proc.stdout}")
+                return res
+            res.built_artifacts["lib_so"] = str(so_path)
 
+            if host_ir.deployment_mode not in ("tp_overlap", "pd_stream") and host_ir.model_arch not in ("qwen3_moe", "qwen35_hybrid"):
                 # Build Rust host binary linking against libtimely_engine.so if rustc is present
                 rustc = shutil.which("rustc")
                 if "rust" in targets and rustc:

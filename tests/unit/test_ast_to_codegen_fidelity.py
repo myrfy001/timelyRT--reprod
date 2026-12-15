@@ -125,3 +125,50 @@ def test_rust_and_python_hosts_own_independent_schedulers():
     assert "timely_engine_generate_batch" not in rs, "Rust host must NOT delegate scheduling to C++ generate_batch!"
     assert "class TimelyPythonNativeHostEngine" in py
     assert "timely_gpu_exec_step" in py
+
+
+def test_multi_dcu_backends_are_ast_driven_pure_libraries():
+    """Audit #4 & #5: TP=2, 1P1D, and MoE backends MUST be pure libraries (no hardcoded main())
+    and TP=2/1P1D must reflect mutations to user `@timely.func` AST!"""
+    from timelyrt.backends.emit_multi_dcu_cpp import (
+        emit_1p1d_engine_cpp,
+        emit_moe_ep2_engine_cpp,
+        emit_tp2_engine_cpp,
+    )
+
+    base_model = (SPECS / "models/qwen3_dense.py").read_text(encoding="utf-8")
+    mut_model = (
+        base_model
+        .replace("    q, k = timely.qk_norm(q, k, w.q_norm, w.k_norm)\n", "")
+        .replace("timely.silu_mul(", "timely.gelu_mul(")
+    )
+
+    hw2 = (SPECS / "hardware/k500sm_2x_pcie.py").read_text(encoding="utf-8")
+    tp_sched = (SPECS / "flows/tp_overlap.py").read_text(encoding="utf-8")
+    pd_sched = (SPECS / "flows/pd_streaming.py").read_text(encoding="utf-8")
+
+    def _compile_ir(model_src, sched_src):
+        l1 = parse_source(model_src + "\n\n" + sched_src + "\n\n" + hw2, module_name="m")
+        rep = check_module(l1)
+        assert rep.ok, rep.diagnostics
+        _, host_ir, _, ver = run_optimization_pipeline(l1, rep)
+        assert ver.ok
+        return host_ir
+
+    tp_base = emit_tp2_engine_cpp(_compile_ir(base_model, tp_sched))
+    tp_mut = emit_tp2_engine_cpp(_compile_ir(mut_model, tp_sched))
+    pd_base = emit_1p1d_engine_cpp(_compile_ir(base_model, pd_sched))
+    pd_mut = emit_1p1d_engine_cpp(_compile_ir(mut_model, pd_sched))
+    moe_src = emit_moe_ep2_engine_cpp(_compile_ir((SPECS / "models/qwen3_moe.py").read_text(encoding="utf-8"), tp_sched))
+
+    for name, src in [("tp2", tp_base), ("1p1d", pd_base), ("moe", moe_src)]:
+        assert "int main(" not in src, f"{name} backend must NOT embed hardcoded benchmark main()!"
+        assert 'extern "C"' in src, f"{name} backend must export pure C ABI!"
+
+    assert "timely_fused_qk_norm_rope_kv_store_bf16" in tp_base
+    assert "timely_fused_rope_kv_store_no_qknorm_bf16" in tp_mut
+    assert "timely_fused_gelu_mul_bf16" in tp_mut
+    assert "timely_fused_rope_kv_store_no_qknorm_bf16" in pd_mut
+    assert "timely_fused_gelu_mul_bf16" in pd_mut
+    assert "timely_moe_ragged_grouped_gemm_bf16" in moe_src
+    assert "timely_moe_verify_parity" in moe_src

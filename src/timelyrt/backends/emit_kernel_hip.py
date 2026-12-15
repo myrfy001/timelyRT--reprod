@@ -480,7 +480,7 @@ __global__ void timely_unfused_kv_store_bf16(
 
     # --- Conditional IR-Driven MLP Activation Kernels (SiLU vs GeLU, Merged vs Separate Gate/Up!) ---
     if has_silu or (not has_gelu):
-        if gate_up_merged or has_moe:
+        if gate_up_merged or has_moe or has_hybrid:
             parts.append('''/* L3 Region: Vectorized Fused SiLU(gate) * up (merged gate_up_proj layout) */
 __global__ void timely_fused_silu_mul_bf16(
     const hip_bfloat16* __restrict__ gate_up,
@@ -753,6 +753,62 @@ __global__ void timely_moe_unpack_bucket_bf16(
     const bf16x8* src = reinterpret_cast<const bf16x8*>(bucket_out + ((int64_t)bi * pad_m + r) * D);
     bf16x8* dst = reinterpret_cast<bf16x8*>(compact_out + (int64_t)(off + r) * D);
     for (int i = threadIdx.x; i < n8; i += blockDim.x) dst[i] = src[i];
+}
+
+/* L3 Region: Wavefront-64 4-Token-Tiled Ragged Grouped MoE GEMM (Audit #4: 1 launch for ALL 64 shuffled experts!) */
+__global__ void timely_moe_ragged_grouped_gemm_bf16(
+    const hip_bfloat16* __restrict__ X,          // [local_pairs, K]
+    const hip_bfloat16* __restrict__ W_slab,     // [num_local_experts, N, K]
+    hip_bfloat16* __restrict__ Y,                // [local_pairs, N]
+    const int32_t* __restrict__ local_off,       // [num_local_experts]
+    const int32_t* __restrict__ local_cnt,       // [num_local_experts]
+    int N, int K, int max_me_filter
+) {
+    int le = blockIdx.y;
+    int me = local_cnt[le];
+    if (me <= 0 || (max_me_filter > 0 && me > max_me_filter)) return;
+    int wid = threadIdx.x / WF_SIZE;
+    int lane = threadIdx.x % WF_SIZE;
+    int n = blockIdx.x * 4 + wid;
+    if (n >= N) return;
+
+    int off = local_off[le];
+    const bf16x8* w8 = reinterpret_cast<const bf16x8*>(W_slab + ((int64_t)le * N + n) * K);
+    int k8 = K / 8;
+
+    for (int t0 = 0; t0 < me; t0 += 4) {
+        int rem = (me - t0 < 4) ? (me - t0) : 4;
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        const bf16x8* x0 = reinterpret_cast<const bf16x8*>(X + (int64_t)(off + t0 + 0) * K);
+        const bf16x8* x1 = (rem > 1) ? reinterpret_cast<const bf16x8*>(X + (int64_t)(off + t0 + 1) * K) : x0;
+        const bf16x8* x2 = (rem > 2) ? reinterpret_cast<const bf16x8*>(X + (int64_t)(off + t0 + 2) * K) : x0;
+        const bf16x8* x3 = (rem > 3) ? reinterpret_cast<const bf16x8*>(X + (int64_t)(off + t0 + 3) * K) : x0;
+        for (int i = lane; i < k8; i += WF_SIZE) {
+            bf16x8 vw = w8[i];
+            bf16x8 v0 = x0[i];
+            bf16x8 v1 = (rem > 1) ? x1[i] : v0;
+            bf16x8 v2 = (rem > 2) ? x2[i] : v0;
+            bf16x8 v3 = (rem > 3) ? x3[i] : v0;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                float wf = bf16_to_f32(vw.v[j]);
+                a0 = fmaf(bf16_to_f32(v0.v[j]), wf, a0);
+                if (rem > 1) a1 = fmaf(bf16_to_f32(v1.v[j]), wf, a1);
+                if (rem > 2) a2 = fmaf(bf16_to_f32(v2.v[j]), wf, a2);
+                if (rem > 3) a3 = fmaf(bf16_to_f32(v3.v[j]), wf, a3);
+            }
+        }
+        a0 = wave_reduce_sum(a0);
+        if (rem > 1) a1 = wave_reduce_sum(a1);
+        if (rem > 2) a2 = wave_reduce_sum(a2);
+        if (rem > 3) a3 = wave_reduce_sum(a3);
+        if (lane == 0) {
+            Y[(int64_t)(off + t0 + 0) * N + n] = f32_to_bf16(a0);
+            if (rem > 1) Y[(int64_t)(off + t0 + 1) * N + n] = f32_to_bf16(a1);
+            if (rem > 2) Y[(int64_t)(off + t0 + 2) * N + n] = f32_to_bf16(a2);
+            if (rem > 3) Y[(int64_t)(off + t0 + 3) * N + n] = f32_to_bf16(a3);
+        }
+    }
 }
 ''')
 
