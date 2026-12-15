@@ -644,6 +644,11 @@ struct TimelyEngineHandle {{
     int total_preemptions = 0;
     int total_prefix_evictions = 0;
     uint64_t cumulative_step_allocs = 0;
+    uint64_t cumulative_host_sched_allocs = 0;
+    uint64_t cumulative_vendor_hip_allocs = 0;
+    uint64_t cumulative_vendor_blas_allocs = 0;
+    uint64_t cumulative_blas_lt_calls = 0;
+    uint64_t cumulative_blas_fallback_calls = 0;
 
     // Pre-allocated single-table host request tracking (ZERO heap allocs in step/generate!)
     uint8_t* req_status = nullptr;
@@ -1145,7 +1150,14 @@ struct TimelyEngineHandle {{
                 int pad = ((M + 15) / 16) * 16;
                 eff_M = (pad <= max_reqs) ? pad : max_reqs;
             }}
+            uint64_t a0 = g_step_allocs_local;
+            uint64_t fb0 = blas_lt.fallback_calls;
             blas_lt.gemm_bf16_nt(s_compute, blas, eff_M, N, K, A, B, C);
+            if (g_in_steady_step) {{
+                cumulative_vendor_blas_allocs += (g_step_allocs_local - a0);
+                if (blas_lt.fallback_calls > fb0) ++cumulative_blas_fallback_calls;
+                else ++cumulative_blas_lt_calls;
+            }}
         }}
     }}
 
@@ -1428,6 +1440,23 @@ uint64_t timely_engine_get_step_alloc_count(TimelyEngineHandle* eng) {{
     return eng ? eng->cumulative_step_allocs : 0;
 }}
 
+void timely_engine_get_alloc_breakdown(
+    TimelyEngineHandle* eng,
+    uint64_t* out_total,
+    uint64_t* out_host_sched,
+    uint64_t* out_vendor_hip,
+    uint64_t* out_vendor_blas,
+    uint64_t* out_lt_calls,
+    uint64_t* out_fallback_calls
+) {{
+    if (out_total) *out_total = eng ? eng->cumulative_step_allocs : 0;
+    if (out_host_sched) *out_host_sched = eng ? eng->cumulative_host_sched_allocs : 0;
+    if (out_vendor_hip) *out_vendor_hip = eng ? eng->cumulative_vendor_hip_allocs : 0;
+    if (out_vendor_blas) *out_vendor_blas = eng ? eng->cumulative_vendor_blas_allocs : 0;
+    if (out_lt_calls) *out_lt_calls = eng ? eng->cumulative_blas_lt_calls : 0;
+    if (out_fallback_calls) *out_fallback_calls = eng ? eng->cumulative_blas_fallback_calls : 0;
+}}
+
 int32_t timely_engine_submit(
     TimelyEngineHandle* eng,
     const int32_t* prompt_ids,
@@ -1648,9 +1677,14 @@ int32_t timely_engine_step(
     }}
 
     int emitted = 0;
+    uint64_t blas_allocs_start = eng->cumulative_vendor_blas_allocs;
+    uint64_t a_after_sched = g_step_allocs_local;
     if (num_tokens == 0) {{
+        uint64_t a_hip0 = g_step_allocs_local;
+        uint64_t a_hip1 = a_hip0;
         if (eng->lead_steps >= 1 && eng->pending_slot[prev_slot].valid) {{
             TIMELY_HIP_CHECK(hipEventSynchronize(eng->ev_step_end[prev_slot]));
+            a_hip1 = g_step_allocs_local;
             double t_end = now_us();
             auto& ps = eng->pending_slot[prev_slot];
             for (int i = 0; i < ps.num_samples && emitted < max_out; ++i) {{
@@ -1678,7 +1712,11 @@ int32_t timely_engine_step(
         eng->flush_reclaimed_blocks(1);
         if (check_alloc) {{
             g_in_steady_step = false;
-            eng->cumulative_step_allocs += g_step_allocs_local;
+            uint64_t step_tot = g_step_allocs_local;
+            uint64_t vhip = a_hip1 - a_hip0;
+            eng->cumulative_step_allocs += step_tot;
+            eng->cumulative_vendor_hip_allocs += vhip;
+            eng->cumulative_host_sched_allocs += (step_tot >= vhip) ? (step_tot - vhip) : 0;
         }}
         return emitted;
     }}
@@ -1746,6 +1784,7 @@ int32_t timely_engine_step(
 
     double gpu_step_us = 0.0;
     double gpu_bubble_us = -1.0; // -1 means not yet measurable (first step); >=0.0 includes genuine 0.0 samples!
+    uint64_t a_after_hip = g_step_allocs_local;
 
     if (eng->lead_steps == 0) {{
         TIMELY_HIP_CHECK(hipEventSynchronize(eng->ev_step_end[slot]));
@@ -1758,6 +1797,7 @@ int32_t timely_engine_step(
             TIMELY_HIP_CHECK(hipEventElapsedTime(&ms_bub, eng->ev_prev_end, eng->ev_step_start[slot]));
             gpu_bubble_us = std::max(0.0, (double)ms_bub * 1000.0);
         }}
+        a_after_hip = g_step_allocs_local;
         std::swap(eng->ev_prev_end, eng->ev_step_end[slot]);
         eng->has_prev_step = true;
 
@@ -1794,6 +1834,7 @@ int32_t timely_engine_step(
                 TIMELY_HIP_CHECK(hipEventElapsedTime(&ms_bub, eng->ev_prev_end, eng->ev_step_start[prev_slot]));
                 gpu_bubble_us = std::max(0.0, (double)ms_bub * 1000.0);
             }}
+            a_after_hip = g_step_allocs_local;
             std::swap(eng->ev_prev_end, eng->ev_step_end[prev_slot]);
             eng->has_prev_step = true;
 
@@ -1828,7 +1869,13 @@ int32_t timely_engine_step(
     if (check_alloc) {{
         g_in_steady_step = false;
         step_allocs = g_step_allocs_local;
+        uint64_t step_vblas = eng->cumulative_vendor_blas_allocs - blas_allocs_start;
+        uint64_t hip_span = (a_after_hip >= a_after_sched) ? (a_after_hip - a_after_sched) : 0;
+        uint64_t step_vhip = (hip_span >= step_vblas) ? (hip_span - step_vblas) : 0;
+        uint64_t step_hsched = (step_allocs >= step_vblas + step_vhip) ? (step_allocs - step_vblas - step_vhip) : 0;
         eng->cumulative_step_allocs += step_allocs;
+        eng->cumulative_vendor_hip_allocs += step_vhip;
+        eng->cumulative_host_sched_allocs += step_hsched;
     }}
     if (metrics) {{
         metrics->cpu_prep_us = t_cpu_prep;

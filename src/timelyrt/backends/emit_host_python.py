@@ -92,6 +92,13 @@ def _bind_ffi(lib: ctypes.CDLL) -> None:
     ]
     lib.timely_engine_get_step_alloc_count.restype = ctypes.c_uint64
     lib.timely_engine_get_step_alloc_count.argtypes = [ctypes.c_void_p]
+    lib.timely_engine_get_alloc_breakdown.restype = None
+    lib.timely_engine_get_alloc_breakdown.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64),
+        ctypes.POINTER(ctypes.c_uint64), ctypes.POINTER(ctypes.c_uint64),
+    ]
     lib.timely_engine_submit.restype = ctypes.c_int32
     lib.timely_engine_submit.argtypes = [
         ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.c_int32, ctypes.c_int32,
@@ -192,6 +199,26 @@ class TimelyPythonHostEngine:
 
     def step_alloc_count(self) -> int:
         return int(self._lib.timely_engine_get_step_alloc_count(self._handle))
+
+    def alloc_breakdown(self) -> Dict[str, int]:
+        tot = ctypes.c_uint64(0)
+        hsched = ctypes.c_uint64(0)
+        vhip = ctypes.c_uint64(0)
+        vbl = ctypes.c_uint64(0)
+        lt = ctypes.c_uint64(0)
+        fb = ctypes.c_uint64(0)
+        self._lib.timely_engine_get_alloc_breakdown(
+            self._handle, ctypes.byref(tot), ctypes.byref(hsched),
+            ctypes.byref(vhip), ctypes.byref(vbl), ctypes.byref(lt), ctypes.byref(fb),
+        )
+        return {{
+            "total": int(tot.value),
+            "timelyrt_host_sched": int(hsched.value),
+            "vendor_hip": int(vhip.value),
+            "vendor_blas": int(vbl.value),
+            "vendor_blas_lt_calls": int(lt.value),
+            "vendor_blas_fallback_calls": int(fb.value),
+        }}
 
     def submit(self, prompt_ids: List[int], max_new_tokens: int) -> int:
         c_p = (ctypes.c_int32 * len(prompt_ids))(*prompt_ids)

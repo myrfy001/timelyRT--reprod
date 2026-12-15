@@ -582,6 +582,23 @@ void timely_moe_repartition_cus(TimelyMoEHandle* h, int comm_cus) {{
     }}
 }}
 
+static inline float moe_bf16_to_f32(hip_bfloat16 b) {{
+    uint16_t bits = 0;
+    std::memcpy(&bits, &b, sizeof(bits));
+    uint32_t u = (uint32_t)bits << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}}
+static inline float moe_f32_round_bf16(float f) {{
+    uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof(u));
+    u = (u + 0x7fffu + ((u >> 16) & 1u)) & 0xffff0000u;
+    float out = 0.0f;
+    std::memcpy(&out, &u, sizeof(out));
+    return out;
+}}
+
 /* Round 3 Audit P0-1: Independent Full-128-Expert CPU Reference Verification!
  * Computes exact FP32 Top-8 MoE FFN summing ALL 128 experts (Rank 0 + Rank 1 weights) on CPU
  * for BOTH Rank 0 and Rank 1 tokens, and checks serial, bucketed, and staggered NB=2 against it! */
@@ -613,7 +630,7 @@ void timely_moe_verify_parity(
             std::vector<hip_bfloat16> hb((size_t)M * CFG_D);
             TIMELY_HIP_CHECK(hipSetDevice(h->devs[r]));
             TIMELY_HIP_CHECK(hipMemcpy(hb.data(), h->ranks[r].comb_out, hb.size() * 2, hipMemcpyDeviceToHost));
-            for (size_t i = 0; i < hb.size(); ++i) res[r][i] = static_cast<float>(hb[i]);
+            for (size_t i = 0; i < hb.size(); ++i) res[r][i] = moe_bf16_to_f32(hb[i]);
         }}
         return res;
     }};
@@ -654,21 +671,21 @@ void timely_moe_verify_parity(
                 for (int n = 0; n < 2 * CFG_I; ++n) {{
                     float s = 0.0f;
                     const hip_bfloat16* wr = Wgu + (size_t)n * CFG_D;
-                    for (int j = 0; j < CFG_D; ++j) s += static_cast<float>(x[j]) * static_cast<float>(wr[j]);
-                    gu[n] = static_cast<float>(hip_bfloat16(s));
+                    for (int j = 0; j < CFG_D; ++j) s += moe_bf16_to_f32(x[j]) * moe_bf16_to_f32(wr[j]);
+                    gu[n] = moe_f32_round_bf16(s);
                 }}
                 for (int i = 0; i < CFG_I; ++i) {{
                     float g = gu[i], u = gu[CFG_I + i];
                     float fv = CFG_USE_GELU
                         ? (0.5f * g * (1.0f + std::tanh(0.7978845608f * (g + 0.044715f * g * g * g))) * u)
                         : ((g / (1.0f + std::exp(-g))) * u);
-                    act[i] = static_cast<float>(hip_bfloat16(fv));
+                    act[i] = moe_f32_round_bf16(fv);
                 }}
                 for (int d_i = 0; d_i < CFG_D; ++d_i) {{
                     float s = 0.0f;
                     const hip_bfloat16* wr = Wdn + (size_t)d_i * CFG_I;
-                    for (int i = 0; i < CFG_I; ++i) s += act[i] * static_cast<float>(wr[i]);
-                    ref_row[d_i] += static_cast<float>(hip_bfloat16(s)) * w;
+                    for (int i = 0; i < CFG_I; ++i) s += act[i] * moe_bf16_to_f32(wr[i]);
+                    ref_row[d_i] += moe_f32_round_bf16(s) * w;
                 }}
             }}
             for (int d_i = 0; d_i < CFG_D; ++d_i) {{

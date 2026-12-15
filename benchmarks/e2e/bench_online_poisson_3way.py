@@ -170,13 +170,26 @@ def run_timelyrt() -> None:
     }
     for rate in (2.0, 4.0, 8.0):
         eng.clear_prefix_cache()
-        allocs_before = eng.step_alloc_count()
+        ab0 = eng.alloc_breakdown()
         trace = build_poisson_trace(rate)
         done, wall_s = _run_timelyrt_trace(eng, trace)
+        ab1 = eng.alloc_breakdown()
         row = summarize(done, wall_s)
-        row["step_heap_allocs"] = eng.step_alloc_count() - allocs_before
+        row["step_heap_allocs"] = ab1["total"] - ab0["total"]
+        row["timelyrt_host_sched_allocs"] = ab1["timelyrt_host_sched"] - ab0["timelyrt_host_sched"]
+        row["vendor_hip_runtime_allocs"] = ab1["vendor_hip"] - ab0["vendor_hip"]
+        row["vendor_blas_step_heap_allocs"] = ab1["vendor_blas"] - ab0["vendor_blas"]
+        row["vendor_blas_lt_calls"] = ab1["vendor_blas_lt_calls"] - ab0["vendor_blas_lt_calls"]
+        row["vendor_blas_fallback_calls"] = ab1["vendor_blas_fallback_calls"] - ab0["vendor_blas_fallback_calls"]
         results["rates"][str(rate)] = row
-        print(f"[TimelyRT Poisson rate={rate:.1f}] tput={row['output_tput_tok_s']} | p50/p95 TTFT={row['p50_ttft_ms']}/{row['p95_ttft_ms']}ms | p50/p95 TPOT={row['p50_tpot_ms']}/{row['p95_tpot_ms']}ms | allocs={row['step_heap_allocs']}")
+        print(
+            f"[TimelyRT Poisson rate={rate:.1f}] tput={row['output_tput_tok_s']} | "
+            f"p50/p95 TTFT={row['p50_ttft_ms']}/{row['p95_ttft_ms']}ms | "
+            f"p50/p95 TPOT={row['p50_tpot_ms']}/{row['p95_tpot_ms']}ms | "
+            f"allocs={row['step_heap_allocs']} (timely_host={row['timelyrt_host_sched_allocs']}, "
+            f"dtk_hip={row['vendor_hip_runtime_allocs']}, dtk_blas={row['vendor_blas_step_heap_allocs']}, "
+            f"lt={row['vendor_blas_lt_calls']}, fb={row['vendor_blas_fallback_calls']})"
+        )
 
     eng.close()
     (RES / "online_poisson_timelyrt_8b.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
@@ -351,6 +364,11 @@ def run_compare_parity() -> None:
             "sglang_tput": sg["rates"][rate]["output_tput_tok_s"],
             "vllm_tput": vl["rates"][rate]["output_tput_tok_s"],
             "timelyrt_step_heap_allocs": tr["rates"][rate].get("step_heap_allocs"),
+            "timelyrt_host_sched_allocs": tr["rates"][rate].get("timelyrt_host_sched_allocs"),
+            "timelyrt_vendor_hip_runtime_allocs": tr["rates"][rate].get("vendor_hip_runtime_allocs"),
+            "timelyrt_vendor_blas_step_heap_allocs": tr["rates"][rate].get("vendor_blas_step_heap_allocs"),
+            "timelyrt_vendor_blas_lt_calls": tr["rates"][rate].get("vendor_blas_lt_calls"),
+            "timelyrt_vendor_blas_fallback_calls": tr["rates"][rate].get("vendor_blas_fallback_calls"),
         }
 
     summary["greedy_parity_across_72_requests"] = {

@@ -76,8 +76,19 @@ void timely_engine_set_stop_utf8(
     int32_t stop_utf8_len
 );
 
-/* Return cumulative heap allocations observed inside steady-state timely_engine_step (must be 0!) */
+/* Return cumulative heap allocations observed inside steady-state timely_engine_step */
 uint64_t timely_engine_get_step_alloc_count(TimelyEngineHandle* eng);
+
+/* Return exact attribution of steady-state operator new calls (TimelyRT host vs DTK libamdhip64 vs DTK libhipblaslt) */
+void timely_engine_get_alloc_breakdown(
+    TimelyEngineHandle* eng,
+    uint64_t* out_total,
+    uint64_t* out_host_sched,
+    uint64_t* out_vendor_hip,
+    uint64_t* out_vendor_blas,
+    uint64_t* out_lt_calls,
+    uint64_t* out_fallback_calls
+);
 
 /* Submit a single request prompt; returns internal slot_id or -1 if queue full */
 int32_t timely_engine_submit(

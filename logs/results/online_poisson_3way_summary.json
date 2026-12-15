@@ -1,36 +1,54 @@
 {
   "rates": {
     "2.0": {
-      "timelyrt_p95_ttft_ms": 197.13,
+      "timelyrt_p95_ttft_ms": 253.26,
       "sglang_p95_ttft_ms": 258.65,
       "vllm_p95_ttft_ms": 156.1,
-      "timelyrt_tput": 141.9,
+      "timelyrt_tput": 109.0,
       "sglang_tput": 129.7,
-      "vllm_tput": 163.9
+      "vllm_tput": 163.9,
+      "timelyrt_step_heap_allocs": 200790,
+      "timelyrt_host_sched_allocs": 0,
+      "timelyrt_vendor_hip_runtime_allocs": 94250,
+      "timelyrt_vendor_blas_step_heap_allocs": 106540,
+      "timelyrt_vendor_blas_lt_calls": 3044,
+      "timelyrt_vendor_blas_fallback_calls": 0
     },
     "4.0": {
-      "timelyrt_p95_ttft_ms": 233.75,
+      "timelyrt_p95_ttft_ms": 284.57,
       "sglang_p95_ttft_ms": 253.81,
       "vllm_p95_ttft_ms": 198.25,
-      "timelyrt_tput": 185.8,
+      "timelyrt_tput": 120.7,
       "sglang_tput": 175.4,
-      "vllm_tput": 248.6
+      "vllm_tput": 248.6,
+      "timelyrt_step_heap_allocs": 170654,
+      "timelyrt_host_sched_allocs": 0,
+      "timelyrt_vendor_hip_runtime_allocs": 69189,
+      "timelyrt_vendor_blas_step_heap_allocs": 101465,
+      "timelyrt_vendor_blas_lt_calls": 2899,
+      "timelyrt_vendor_blas_fallback_calls": 0
     },
     "8.0": {
-      "timelyrt_p95_ttft_ms": 265.66,
+      "timelyrt_p95_ttft_ms": 309.62,
       "sglang_p95_ttft_ms": 287.89,
       "vllm_p95_ttft_ms": 206.39,
-      "timelyrt_tput": 271.2,
+      "timelyrt_tput": 152.5,
       "sglang_tput": 255.1,
-      "vllm_tput": 393.8
+      "vllm_tput": 393.8,
+      "timelyrt_step_heap_allocs": 135461,
+      "timelyrt_host_sched_allocs": 0,
+      "timelyrt_vendor_hip_runtime_allocs": 54296,
+      "timelyrt_vendor_blas_step_heap_allocs": 81165,
+      "timelyrt_vendor_blas_lt_calls": 2319,
+      "timelyrt_vendor_blas_fallback_calls": 0
     }
   },
   "greedy_parity_across_72_requests": {
     "total_requests": 72,
-    "first_token_match_timely_vs_sglang_pct": 100.0,
-    "first_token_match_timely_vs_vllm_pct": 95.83,
+    "first_token_match_timely_vs_sglang_pct": 97.22,
+    "first_token_match_timely_vs_vllm_pct": 98.61,
     "first_token_match_sglang_vs_vllm_pct": 95.83,
-    "prefix16_token_match_timely_vs_sglang_pct": 91.93,
-    "prefix16_token_match_timely_vs_vllm_pct": 88.45
+    "prefix16_token_match_timely_vs_sglang_pct": 90.45,
+    "prefix16_token_match_timely_vs_vllm_pct": 89.84
   }
 }

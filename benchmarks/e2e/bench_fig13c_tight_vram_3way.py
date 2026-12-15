@@ -174,15 +174,27 @@ def run_timelyrt() -> None:
     }
     for C in CONCURRENCIES:
         prompts = build_stress_prompts(C)
-        allocs_before = eng.step_alloc_count()
+        ab0 = eng.alloc_breakdown()
         done, wall_s, preempts = _run_timelyrt_burst(eng, prompts, OUT_LEN)
-        allocs_delta = eng.step_alloc_count() - allocs_before
-        row = summarize(done, wall_s, extra={"preemptions": preempts, "step_heap_allocs": allocs_delta})
+        ab1 = eng.alloc_breakdown()
+        extra = {
+            "preemptions": preempts,
+            "step_heap_allocs": ab1["total"] - ab0["total"],
+            "timelyrt_host_sched_allocs": ab1["timelyrt_host_sched"] - ab0["timelyrt_host_sched"],
+            "vendor_hip_runtime_allocs": ab1["vendor_hip"] - ab0["vendor_hip"],
+            "vendor_blas_step_heap_allocs": ab1["vendor_blas"] - ab0["vendor_blas"],
+            "vendor_blas_lt_calls": ab1["vendor_blas_lt_calls"] - ab0["vendor_blas_lt_calls"],
+            "vendor_blas_fallback_calls": ab1["vendor_blas_fallback_calls"] - ab0["vendor_blas_fallback_calls"],
+        }
+        row = summarize(done, wall_s, extra=extra)
         results["cases"][str(C)] = row
         print(
             f"[TimelyRT C={C:2d} (peak={C*(IN_LEN+OUT_LEN):,})] tput={row['output_tput_tok_s']:6.1f} tok/s | "
             f"p50/p95 TTFT={row['p50_ttft_ms']:7.1f}/{row['p95_ttft_ms']:7.1f}ms | "
-            f"p50/p95 TPOT={row['p50_tpot_ms']:5.2f}/{row['p95_tpot_ms']:5.2f}ms | preempts={preempts}"
+            f"p50/p95 TPOT={row['p50_tpot_ms']:5.2f}/{row['p95_tpot_ms']:5.2f}ms | preempts={preempts} | "
+            f"allocs={extra['step_heap_allocs']} (timely_host={extra['timelyrt_host_sched_allocs']}, "
+            f"dtk_hip={extra['vendor_hip_runtime_allocs']}, dtk_blas={extra['vendor_blas_step_heap_allocs']}, "
+            f"lt={extra['vendor_blas_lt_calls']}, fb={extra['vendor_blas_fallback_calls']})"
         )
 
     eng.close()

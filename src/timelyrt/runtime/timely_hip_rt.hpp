@@ -321,6 +321,7 @@ public:
     void* workspace = nullptr;
     size_t workspace_bytes = 32ULL * 1024 * 1024;
     bool freeze_new_plans = false; // When true (steady-state), never insert new plans; all shapes must be prewarmed in FlatPlanCache!
+    uint64_t fallback_calls = 0;   // Count of hipblasGemmEx fallbacks (should be 0 after prewarm_plan)
 
     struct CachedPlan {
         hipblasLtMatmulDesc_t desc = nullptr;
@@ -451,6 +452,7 @@ public:
             hipStreamIsCapturing(stream, &cap_st);
             if (cap_st != hipStreamCaptureStatusNone || freeze_new_plans) {
                 // Fallback path ONLY reached if a shape was missed by prewarm_plan() (Note: DTK hipblasGemmEx may allocate!)
+                ++fallback_calls;
                 TIMELY_HIPBLAS_CHECK(hipblasGemmEx(
                     fallback_blas, HIPBLAS_OP_T, HIPBLAS_OP_N, N, M, K,
                     &alpha, B, HIPBLAS_R_16B, K, A, HIPBLAS_R_16B, K,

@@ -77,20 +77,20 @@ def _emit_separate_kernel_bridge(hip_src: str) -> Tuple[str, str]:
     `libtimely_kernels_<sha16>.so`. `engine_host.cpp` includes `timely_kernels_api.hpp` and
     compiles via plain `g++ -O3 -std=c++20` (~1s) whenever only schedule/flow changes!
     """
-    lines = hip_src.splitlines()
     kernels: List[Tuple[str, str, str]] = []
+    # Strip C/C++ comments BEFORE matching parameter lists so parentheses inside comments
+    # (e.g., `// (exp(-exp(A_log)))`) never truncate parameter parsing!
+    src_nocomment = re.sub(r"/\*.*?\*/", "", hip_src, flags=re.S)
+    src_nocomment = re.sub(r"//[^\n]*", "", src_nocomment)
     # Match every non-template `__global__ void <name>(<params>)`
     pat = re.compile(r"(?m)^__global__\s+void\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)")
-    for m in pat.finditer(hip_src):
+    for m in pat.finditer(src_nocomment):
         # Skip template kernels (preceded by `template<...>` on previous non-blank line)
-        prefix_lines = [ln.strip() for ln in hip_src[:m.start()].splitlines() if ln.strip()]
+        prefix_lines = [ln.strip() for ln in src_nocomment[:m.start()].splitlines() if ln.strip()]
         if prefix_lines and prefix_lines[-1].startswith("template"):
             continue
         kname = m.group(1)
-        raw_params = m.group(2)
-        # Strip inline // and /* */ comments
-        clean = re.sub(r"/\*.*?\*/", "", raw_params, flags=re.S)
-        clean = re.sub(r"//[^\n]*", "", clean)
+        clean = m.group(2)
         parts = [p.strip() for p in clean.split(",") if p.strip()]
         decl_parts: List[str] = []
         arg_names: List[str] = []

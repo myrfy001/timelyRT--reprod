@@ -10,13 +10,13 @@
       "concurrency": 32,
       "peak_kv_tokens_needed": 20480,
       "total_output_tokens": 4096,
-      "wall_s": 16.489,
-      "output_tput_tok_s": 248.4,
-      "p50_ttft_ms": 1890.62,
-      "p95_ttft_ms": 3382.67,
-      "max_ttft_ms": 3958.01,
-      "p50_tpot_ms": 103.06,
-      "p95_tpot_ms": 105.8,
+      "wall_s": 19.251,
+      "output_tput_tok_s": 212.8,
+      "p50_ttft_ms": 2278.01,
+      "p95_ttft_ms": 4080.99,
+      "max_ttft_ms": 4347.67,
+      "p50_tpot_ms": 128.82,
+      "p95_tpot_ms": 136.51,
       "first_tokens": [
         198,
         198,
@@ -52,19 +52,24 @@
         198
       ],
       "preemptions": 0,
-      "step_heap_allocs": 139278
+      "step_heap_allocs": 133077,
+      "timelyrt_host_sched_allocs": 0,
+      "vendor_hip_runtime_allocs": 46802,
+      "vendor_blas_step_heap_allocs": 86275,
+      "vendor_blas_lt_calls": 2465,
+      "vendor_blas_fallback_calls": 0
     },
     "44": {
       "concurrency": 44,
       "peak_kv_tokens_needed": 28160,
       "total_output_tokens": 5632,
-      "wall_s": 16.588,
-      "output_tput_tok_s": 339.5,
-      "p50_ttft_ms": 2524.55,
-      "p95_ttft_ms": 4692.16,
-      "max_ttft_ms": 5320.7,
-      "p50_tpot_ms": 104.93,
-      "p95_tpot_ms": 110.82,
+      "wall_s": 19.078,
+      "output_tput_tok_s": 295.2,
+      "p50_ttft_ms": 3055.8,
+      "p95_ttft_ms": 5651.39,
+      "max_ttft_ms": 5908.04,
+      "p50_tpot_ms": 118.15,
+      "p95_tpot_ms": 129.47,
       "first_tokens": [
         198,
         198,
@@ -112,19 +117,24 @@
         198
       ],
       "preemptions": 0,
-      "step_heap_allocs": 176525
+      "step_heap_allocs": 167911,
+      "timelyrt_host_sched_allocs": 0,
+      "vendor_hip_runtime_allocs": 51186,
+      "vendor_blas_step_heap_allocs": 116725,
+      "vendor_blas_lt_calls": 3335,
+      "vendor_blas_fallback_calls": 0
     },
     "56": {
       "concurrency": 56,
       "peak_kv_tokens_needed": 35840,
       "total_output_tokens": 7168,
-      "wall_s": 30.284,
-      "output_tput_tok_s": 236.7,
-      "p50_ttft_ms": 3169.64,
-      "p95_ttft_ms": 8613.74,
-      "max_ttft_ms": 14689.27,
-      "p50_tpot_ms": 157.54,
-      "p95_tpot_ms": 179.34,
+      "wall_s": 33.955,
+      "output_tput_tok_s": 211.1,
+      "p50_ttft_ms": 3835.12,
+      "p95_ttft_ms": 9357.79,
+      "max_ttft_ms": 15295.49,
+      "p50_tpot_ms": 158.22,
+      "p95_tpot_ms": 193.12,
       "first_tokens": [
         198,
         82,
@@ -184,7 +194,12 @@
         198
       ],
       "preemptions": 97,
-      "step_heap_allocs": 964207
+      "step_heap_allocs": 700104,
+      "timelyrt_host_sched_allocs": 0,
+      "vendor_hip_runtime_allocs": 75879,
+      "vendor_blas_step_heap_allocs": 624225,
+      "vendor_blas_lt_calls": 17835,
+      "vendor_blas_fallback_calls": 0
     }
   }
 }

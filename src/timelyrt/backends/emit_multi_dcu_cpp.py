@@ -150,7 +150,6 @@ static constexpr int CFG_DEFAULT_G = {int(host_ir.schedule_config.get("pd_stream
 static constexpr float CFG_RMS_EPS = {rms_eps}f;
 static constexpr float CFG_ROPE_THETA = {rope_theta}f;
 static constexpr int CFG_NB_SWITCH = {nb_switch};
-static constexpr int CFG_CHUNK_SIZE = {int(sc.get("chunk_size", 512))};
 static constexpr int CFG_TOTAL_CUS = 120;
 static constexpr int CFG_COMP_CUS = {comp_cus};
 static constexpr int CFG_COMM_CUS = {comm_cus};
