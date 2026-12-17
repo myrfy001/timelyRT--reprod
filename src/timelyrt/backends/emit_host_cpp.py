@@ -160,11 +160,10 @@ def _emit_layer_forward_cpp(ir_info: Dict[str, Any]) -> str:
             lines.append(f"                act_k_tmp, {v_src_buf}, d_slots, k_layer, v_layer, num_tokens, {v_head_off}, {v_stride}, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, 0);")
 
         elif name == "paged_attn":
-            lines.append("            // L3 Attention: Decode Split-K + Matrix-Core FlashAttention-2 Causal Prefill (Audit #1)")
+            lines.append("            // L3 Attention: Head-First GQA MMAC Decode + Matrix-Core FlashAttention-2 Causal Prefill")
             lines.append("            if (cur_num_dec_toks > 0) {")
-            lines.append("                hipLaunchKernelGGL(timely_paged_gqa_attention_bf16,")
-            lines.append("                    dim3(cur_num_dec_toks, CFG_HQ), dim3(BLOCK_THREADS), 0, s_compute,")
-            lines.append("                    act_q, k_layer, v_layer, d_block_tables[slot], d_req_idx, d_positions,")
+            lines.append("                timely_run_paged_gqa_decode_bf16(")
+            lines.append("                    s_compute, act_q, k_layer, v_layer, d_block_tables[slot], d_req_idx, d_positions,")
             lines.append("                    act_attn_out, cur_num_dec_toks, CFG_HQ, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, max_blocks_per_req, sm_scale);")
             lines.append("            }")
             lines.append("            for (int ps = 0; ps < cur_num_prefill_segs; ++ps) {")
@@ -593,10 +592,12 @@ struct TimelyEngineHandle {{
     bool slot_has_prev_bubble[2] = {{false, false}};
     double last_drained_end_us = 0.0;
 
-    // Weights
+    // Weights (linear weights packed in-place for gfx928 MMAC!)
     hip_bfloat16* w_embed = nullptr;
     hip_bfloat16* w_final_norm = nullptr;
     hip_bfloat16* w_lm_head = nullptr;
+    bool lm_head_is_packed = false;
+    bool weights_are_packed = false;
     LayerWeights layers[CFG_L];
     uint64_t weights_bytes = 0;
 
@@ -726,6 +727,7 @@ struct TimelyEngineHandle {{
         bool valid = false;
     }};
     GraphEntry decode_graphs[2][MAX_GRAPH_B + 1];
+    uint16_t decode_seen_cnt[MAX_GRAPH_B + 1] = {{0}};
 
     void release_req_blocks_immediate(int r) {{
         for (int bi = 0; bi < req_num_blocks[r]; ++bi) {{
@@ -939,6 +941,62 @@ struct TimelyEngineHandle {{
                 loader.load_to_device(p + "mlp.down_proj.weight", dn_b));
             weights_bytes += dn_b;
         }}
+        // Route-B gfx928 Optimization: In-place pack linear weights into [N/16, K/32, 64_lanes, 8_bf16]
+        // for 1,024-byte coalesced MMAC GEMMs (ZERO permanent extra HBM for non-tied weights!)
+        bool can_pack_all = ((CFG_D % 32) == 0) && ((CFG_I % 32) == 0) &&
+                            (((CFG_HQ * CFG_DH) % 32) == 0) && (((CFG_HK * CFG_DH) % 16) == 0);
+        if (can_pack_all) {{
+            // Chunked in-place packing using a tiny 64 MiB temporary buffer (avoids 1.2 GiB allocator high-water mark!)
+            constexpr size_t MAX_TMP_ELEMS = 32ULL * 1024 * 1024; // 64 MiB
+            hip_bfloat16* tmp_pack = nullptr;
+            TIMELY_HIP_CHECK(hipMalloc(&tmp_pack, MAX_TMP_ELEMS * sizeof(hip_bfloat16)));
+            auto pack_inplace = [&](hip_bfloat16*& w_ptr, int N, int K) {{
+                if (!w_ptr || (N % 16) != 0 || (K % 32) != 0) return;
+                int max_rows = std::max(16, (int)((MAX_TMP_ELEMS / (size_t)K) & ~15ULL));
+                for (int r0 = 0; r0 < N; r0 += max_rows) {{
+                    int rows = std::min(max_rows, N - r0);
+                    hip_bfloat16* slice = w_ptr + (size_t)r0 * K;
+                    hipLaunchKernelGGL(timely_pack_weight_mmac_bf16, dim3(rows / 16, K / 32), dim3(64), 0, s_compute,
+                        slice, tmp_pack, rows, K);
+                    TIMELY_HIP_CHECK(hipMemcpyAsync(slice, tmp_pack, (size_t)rows * K * sizeof(hip_bfloat16),
+                        hipMemcpyDeviceToDevice, s_compute));
+                }}
+            }};
+            for (int l = 0; l < CFG_L; ++l) {{
+                if (CFG_MERGED_QKV) {{
+                    pack_inplace(layers[l].qkv_w, (CFG_HQ + 2 * CFG_HK) * CFG_DH, CFG_D);
+                }} else {{
+                    pack_inplace(layers[l].q_w, CFG_HQ * CFG_DH, CFG_D);
+                    pack_inplace(layers[l].k_w, CFG_HK * CFG_DH, CFG_D);
+                    pack_inplace(layers[l].v_w, CFG_HK * CFG_DH, CFG_D);
+                }}
+                pack_inplace(layers[l].o_proj, CFG_D, CFG_HQ * CFG_DH);
+                if (CFG_MERGED_GATE_UP) {{
+                    pack_inplace(layers[l].gate_up_w, 2 * CFG_I, CFG_D);
+                }} else {{
+                    pack_inplace(layers[l].gate_w, CFG_I, CFG_D);
+                    pack_inplace(layers[l].up_w, CFG_I, CFG_D);
+                }}
+                pack_inplace(layers[l].down_proj, CFG_D, CFG_I);
+            }}
+            if (!CFG_TIED_EMBED && w_lm_head != w_embed && (CFG_V % 16) == 0) {{
+                pack_inplace(w_lm_head, CFG_V, CFG_D);
+                lm_head_is_packed = true;
+            }} else if (CFG_TIED_EMBED && w_lm_head == w_embed && (CFG_V % 16) == 0 && (CFG_D % 32) == 0) {{
+                // Tied embeddings (e.g. Qwen3-0.6B, 297 MiB): keep w_embed row-major for lookup,
+                // pack a separate copy for fast MMAC LM head (0 hipBLASLt calls!).
+                hip_bfloat16* lm_p = nullptr;
+                TIMELY_HIP_CHECK(hipMalloc(&lm_p, (size_t)CFG_V * CFG_D * sizeof(hip_bfloat16)));
+                hipLaunchKernelGGL(timely_pack_weight_mmac_bf16, dim3(CFG_V / 16, CFG_D / 32), dim3(64), 0, s_compute,
+                    w_embed, lm_p, CFG_V, CFG_D);
+                w_lm_head = lm_p;
+                lm_head_is_packed = true;
+            }}
+            TIMELY_HIP_CHECK(hipStreamSynchronize(s_compute));
+            TIMELY_HIP_CHECK(hipFree(tmp_pack));
+            weights_are_packed = true;
+        }}
+
         size_t free1 = 0, tot1 = 0;
         TIMELY_HIP_CHECK(hipMemGetInfo(&free1, &tot1));
         phys_weights_bytes = (free0 > free1) ? (free0 - free1) : weights_bytes;
@@ -948,8 +1006,14 @@ struct TimelyEngineHandle {{
         size_t free_before_work = 0, tot_mem = 0;
         TIMELY_HIP_CHECK(hipMemGetInfo(&free_before_work, &tot_mem));
 
-        // Initialize hipBLASLt 32 MiB workspace INSIDE working memory measurement!
-        blas_lt.init();
+        // Only allocate 32 MiB hipBLASLt workspace if fallback BLAS is actually needed!
+        // When weights_are_packed && lm_head_is_packed, 100% of GEMMs run on standalone gfx928 MMAC kernels
+        // -> saves 32 MiB HBM for extra KV capacity + eliminates 100% of vendor libhipblaslt.so operator new!
+        if (!weights_are_packed || !lm_head_is_packed) {{
+            blas_lt.init();
+        }} else {{
+            blas_lt.workspace_bytes = 0;
+        }}
 
         auto align256 = [](uint64_t x) -> uint64_t {{ return ((x + 255ULL) / 256ULL) * 256ULL; }};
         int T = chunk_size;
@@ -1097,7 +1161,9 @@ struct TimelyEngineHandle {{
             pending_reclaim_buf[s] = (int32_t*)std::malloc((size_t)num_kv_blocks * sizeof(int32_t));
             pending_reclaim_cnt[s] = 0;
         }}
-        prewarm_gemm_plans();
+        if (!weights_are_packed || !lm_head_is_packed) {{
+            prewarm_gemm_plans();
+        }}
     }}
 
     /* Round 6 Audit P0-1: Prewarm FlatPlanCache for ALL valid (eff_M, N, K) buckets during init
@@ -1138,6 +1204,11 @@ struct TimelyEngineHandle {{
     }}
 
     void dispatch_gemm(int M, int N, int K, const hip_bfloat16* A, const hip_bfloat16* B, hip_bfloat16* C) {{
+        bool use_packed = (N == CFG_V) ? lm_head_is_packed : weights_are_packed;
+        if (use_packed && (N % 16 == 0) && (K % 32 == 0)) {{
+            timely_run_packed_mmac_gemm_bf16(s_compute, A, B, C, M, N, K);
+            return;
+        }}
         if (M == 1 && (K % 8 == 0)) {{
             dim3 grid((N + 3) / 4, 1);
             hipLaunchKernelGGL(timely_gemv_bf16_nt, grid, dim3(BLOCK_THREADS), 0, s_compute, A, B, C, M, N, K);
@@ -1303,7 +1374,7 @@ void timely_engine_destroy(TimelyEngineHandle* eng) {{
     std::free(eng->req_utf8_len);
     hipFree(eng->w_embed);
     hipFree(eng->w_final_norm);
-    if (!CFG_TIED_EMBED && eng->w_lm_head != eng->w_embed) hipFree(eng->w_lm_head);
+    if (eng->w_lm_head && eng->w_lm_head != eng->w_embed) hipFree(eng->w_lm_head);
     for (int l = 0; l < CFG_L; ++l) {{
         hipFree(eng->layers[l].in_norm);
         if (eng->layers[l].qkv_w) hipFree(eng->layers[l].qkv_w);
@@ -1747,21 +1818,35 @@ int32_t timely_engine_step(
     // 3. Record exact kernel-launch start event on s_compute (AFTER H2D wait -> pure kernel-to-kernel bubble!)
     TIMELY_HIP_CHECK(hipEventRecord(eng->ev_step_start[slot], eng->s_compute));
 
-    bool can_graph = (eng->use_hip_graph != 0) && all_decode && (num_tokens == num_samples) &&
-                     (num_tokens <= TimelyEngineHandle::MAX_GRAPH_B) && (eng->step_counter > 2);
+    bool is_pure_decode = (eng->use_hip_graph != 0) && all_decode && (num_tokens == num_samples) &&
+                          (num_tokens <= TimelyEngineHandle::MAX_GRAPH_B);
+    if (is_pure_decode) {{
+        if (eng->decode_seen_cnt[num_tokens] < 65000) eng->decode_seen_cnt[num_tokens]++;
+    }}
+    // Smart HIP Graph capture: only capture once a decode batch size is seen >= 2 times (eliminates ~2s
+    // of wasted one-off tail-drain hipGraphInstantiate calls for transient batch sizes 60, 56, 52, ...!).
+    bool can_graph = is_pure_decode && (eng->step_counter > 2) && (eng->decode_seen_cnt[num_tokens] >= 2);
     if (can_graph) {{
         auto& ge = eng->decode_graphs[slot][num_tokens];
         if (!ge.valid) {{
-            // One-time HIP Graph capture + FlatPlanCache tune (NOT steady-state)
+            // One-time HIP Graph capture (NOT steady-state); step 1 already warmed kernels, so capture & launch ONCE!
             bool saved_chk = g_in_steady_step;
             g_in_steady_step = false;
-            eng->blas_lt.freeze_new_plans = false;
-            eng->run_forward_kernels(slot, prev_slot, num_tokens, num_samples);
-            TIMELY_HIP_CHECK(hipStreamSynchronize(eng->s_compute));
-            TIMELY_HIP_CHECK(hipStreamBeginCapture(eng->s_compute, hipStreamCaptureModeThreadLocal));
-            eng->run_forward_kernels(slot, prev_slot, num_tokens, num_samples);
-            TIMELY_HIP_CHECK(hipStreamEndCapture(eng->s_compute, &ge.graph));
-            TIMELY_HIP_CHECK(hipGraphInstantiate(&ge.exec, ge.graph, nullptr, nullptr, 0));
+            if (!eng->weights_are_packed || !eng->lm_head_is_packed) {{
+                eng->blas_lt.freeze_new_plans = false;
+                eng->run_forward_kernels(slot, prev_slot, num_tokens, num_samples);
+                TIMELY_HIP_CHECK(hipStreamSynchronize(eng->s_compute));
+                TIMELY_HIP_CHECK(hipStreamBeginCapture(eng->s_compute, hipStreamCaptureModeThreadLocal));
+                eng->run_forward_kernels(slot, prev_slot, num_tokens, num_samples);
+                TIMELY_HIP_CHECK(hipStreamEndCapture(eng->s_compute, &ge.graph));
+                TIMELY_HIP_CHECK(hipGraphInstantiate(&ge.exec, ge.graph, nullptr, nullptr, 0));
+            }} else {{
+                TIMELY_HIP_CHECK(hipStreamBeginCapture(eng->s_compute, hipStreamCaptureModeThreadLocal));
+                eng->run_forward_kernels(slot, prev_slot, num_tokens, num_samples);
+                TIMELY_HIP_CHECK(hipStreamEndCapture(eng->s_compute, &ge.graph));
+                TIMELY_HIP_CHECK(hipGraphInstantiate(&ge.exec, ge.graph, nullptr, nullptr, 0));
+                TIMELY_HIP_CHECK(hipGraphLaunch(ge.exec, eng->s_compute));
+            }}
             ge.valid = true;
             g_in_steady_step = saved_chk;
         }} else {{

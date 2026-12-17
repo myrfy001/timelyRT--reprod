@@ -332,3 +332,58 @@ def test_round6_separate_kernel_bridge_prewarm_and_fig12_warmup() -> None:
         assert "for (int extra_s = 0; extra_s <= 1; ++extra_s)" in tp_cpp
         assert (tmp / "b_tp/timely_kernels_api.hpp").exists()
 
+
+def test_route_b_packed_mmac_gemm_headfirst_gqa_and_bridge() -> None:
+    """Route-B gfx928 standalone kernel & host integration regression check:
+    - emit_hip_kernels emits Packed-B MMAC GEMM (skinny + 64x128 prefill), Head-First GQA
+      MMAC decode attention, and Head-First [blk, kh, off, Dh] KV cache indexing.
+    - emit_host_cpp packs weights in-place via chunked 64 MiB buffer, skips hipBLASLt init
+      when packed, dispatches GEMMs via timely_run_packed_mmac_gemm_bf16 and decode via
+      timely_run_paged_gqa_decode_bf16, and gates HIP Graph capture on decode_seen_cnt >= 2.
+    - driver._emit_separate_kernel_bridge skips __launch_bounds__ template kernels and
+      exposes C++ launchers in timely_kernels_api.hpp.
+    """
+    import tempfile
+    from timelyrt.driver import compile_specs
+
+    with tempfile.TemporaryDirectory(prefix="timelyrt_routeb_test_") as td:
+        tmp = Path(td)
+        compile_specs(
+            [SPECS / "models/qwen3_dense.py", SPECS / "flows/continuous_batch.py", SPECS / "hardware/k500sm_1x.py"],
+            tmp / "b_dense",
+            build_native=False,
+        )
+        krn_hip = (tmp / "b_dense/timely_kernels.hip").read_text(encoding="utf-8")
+        api_hpp = (tmp / "b_dense/timely_kernels_api.hpp").read_text(encoding="utf-8")
+        tu_hip = (tmp / "b_dense/timely_kernels_tu.hip").read_text(encoding="utf-8")
+        host_cpp = (tmp / "b_dense/engine_host.cpp").read_text(encoding="utf-8")
+
+        for sym in [
+            "timely_pack_weight_mmac_bf16",
+            "timely_packed_skinny_gemm_bf16",
+            "timely_packed_prefill_64x128_bf16",
+            "timely_run_packed_mmac_gemm_bf16",
+            "timely_paged_gqa_headfirst_mmac_bf16",
+            "timely_run_paged_gqa_decode_bf16",
+        ]:
+            assert sym in krn_hip, f"Missing Route-B kernel symbol {sym} in timely_kernels.hip"
+
+        # Head-First KV layout: (((int64_t)phys_blk * Hk + kh) * block_size + blk_off) * Dh
+        assert "(((int64_t)phys_blk * Hk + kh) * block_size + blk_off) * 128" in krn_hip
+        assert "(((int64_t)blk_id * Hk + hk) * block_size + blk_off) * Dh" in krn_hip
+
+        # Separate-kernel bridge must skip __launch_bounds__ template kernels and expose launchers
+        assert "void timely_run_packed_mmac_gemm_bf16(" in api_hpp
+        assert "void timely_run_paged_gqa_decode_bf16(" in api_hpp
+        assert "timely_launch_timely_packed_skinny_gemm_bf16" not in api_hpp
+        assert "timely_launch_timely_paged_gqa_headfirst_mmac_bf16" not in api_hpp
+        assert "void timely_run_packed_mmac_gemm_bf16_api(" in tu_hip
+        assert "void timely_run_paged_gqa_decode_bf16_api(" in tu_hip
+
+        # Host integration: chunked in-place pack, packed dispatch, smart HIP Graph capture
+        assert "constexpr size_t MAX_TMP_ELEMS = 32ULL * 1024 * 1024;" in host_cpp
+        assert "timely_run_packed_mmac_gemm_bf16(" in host_cpp
+        assert "timely_run_paged_gqa_decode_bf16(" in host_cpp
+        assert "decode_seen_cnt[num_tokens] >= 2" in host_cpp
+
+

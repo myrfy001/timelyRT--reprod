@@ -288,7 +288,9 @@ __global__ void timely_hybrid_full_qk_rope_kv_bf16(
         }}
         __syncthreads();
         int slot = slots[tok];
-        int64_t kv_base = (((int64_t)(slot / HKRN_BLOCK_SIZE) * HKRN_BLOCK_SIZE + (slot % HKRN_BLOCK_SIZE)) * HKRN_HK + kh) * HKRN_DH;
+        int phys_blk = slot / HKRN_BLOCK_SIZE;
+        int blk_off = slot % HKRN_BLOCK_SIZE;
+        int64_t kv_base = (((int64_t)phys_blk * HKRN_HK + kh) * HKRN_BLOCK_SIZE + blk_off) * HKRN_DH;
         hip_bfloat16* dst_k = k_cache_layer + kv_base;
         hip_bfloat16* dst_v = v_cache_layer + kv_base;
         for (int d = tid; d < HALF_ROT; d += blockDim.x) {{

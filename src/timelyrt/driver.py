@@ -85,9 +85,9 @@ def _emit_separate_kernel_bridge(hip_src: str) -> Tuple[str, str]:
     # Match every non-template `__global__ void <name>(<params>)`
     pat = re.compile(r"(?m)^__global__\s+void\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)")
     for m in pat.finditer(src_nocomment):
-        # Skip template kernels (preceded by `template<...>` on previous non-blank line)
+        # Skip template kernels (preceded by `template<...>` within previous 2 non-blank lines, e.g. with `__launch_bounds__`)
         prefix_lines = [ln.strip() for ln in src_nocomment[:m.start()].splitlines() if ln.strip()]
-        if prefix_lines and prefix_lines[-1].startswith("template"):
+        if any(ln.startswith("template") for ln in prefix_lines[-2:]):
             continue
         kname = m.group(1)
         clean = m.group(2)
@@ -105,6 +105,8 @@ def _emit_separate_kernel_bridge(hip_src: str) -> Tuple[str, str]:
         kernels.append((kname, ", ".join(decl_parts), ", ".join(arg_names)))
 
     has_flash = "timely_run_flash_prefill_gqa_bf16" in hip_src
+    has_packed_gemm = "timely_run_packed_mmac_gemm_bf16" in hip_src
+    has_gqa_decode = "timely_run_paged_gqa_decode_bf16" in hip_src
 
     tu_lines = [
         '// Auto-generated separate GPU kernel compilation unit (cached by SHA-256)',
@@ -152,6 +154,42 @@ def _emit_separate_kernel_bridge(hip_src: str) -> Tuple[str, str]:
             '    timely_run_flash_prefill_gqa_bf16_api('
             'stream, blas, sc, q_in, k_cache_layer, v_cache_layer, block_table_r, '
             'o_out, q_off, M_q, q_pos_start, Hq, Hk, Dh, block_size, sm_scale);'
+        )
+        api_lines.append('}')
+
+    if has_packed_gemm:
+        pgemm_sig = (
+            "hipStream_t stream, const hip_bfloat16* A, const hip_bfloat16* B_pack, "
+            "hip_bfloat16* C, int M, int N, int K"
+        )
+        tu_lines.append(f'void timely_run_packed_mmac_gemm_bf16_api({pgemm_sig}) {{')
+        tu_lines.append('    timely_run_packed_mmac_gemm_bf16(stream, A, B_pack, C, M, N, K);')
+        tu_lines.append('}')
+        api_lines.append(f'void timely_run_packed_mmac_gemm_bf16_api({pgemm_sig});')
+        api_lines.append(f'inline void timely_run_packed_mmac_gemm_bf16({pgemm_sig}) {{')
+        api_lines.append('    timely_run_packed_mmac_gemm_bf16_api(stream, A, B_pack, C, M, N, K);')
+        api_lines.append('}')
+
+    if has_gqa_decode:
+        dec_sig = (
+            "hipStream_t stream, const hip_bfloat16* q, const hip_bfloat16* k_cache_layer, "
+            "const hip_bfloat16* v_cache_layer, const int32_t* block_tables, "
+            "const int32_t* token_req_idx, const int32_t* positions, hip_bfloat16* out, "
+            "int num_tokens, int Hq, int Hk, int Dh, int block_size, int max_blocks_per_req, float sm_scale"
+        )
+        tu_lines.append(f'void timely_run_paged_gqa_decode_bf16_api({dec_sig}) {{')
+        tu_lines.append(
+            '    timely_run_paged_gqa_decode_bf16('
+            'stream, q, k_cache_layer, v_cache_layer, block_tables, token_req_idx, positions, '
+            'out, num_tokens, Hq, Hk, Dh, block_size, max_blocks_per_req, sm_scale);'
+        )
+        tu_lines.append('}')
+        api_lines.append(f'void timely_run_paged_gqa_decode_bf16_api({dec_sig});')
+        api_lines.append(f'inline void timely_run_paged_gqa_decode_bf16({dec_sig}) {{')
+        api_lines.append(
+            '    timely_run_paged_gqa_decode_bf16_api('
+            'stream, q, k_cache_layer, v_cache_layer, block_tables, token_req_idx, positions, '
+            'out, num_tokens, Hq, Hk, Dh, block_size, max_blocks_per_req, sm_scale);'
         )
         api_lines.append('}')
 
