@@ -14,10 +14,10 @@
   label style={font=\sffamily\scriptsize},
   title style={font=\sffamily\scriptsize, yshift=-3pt},
 ]
-\addplot[color=redc, mark=square*, mark size=1.8pt, line width=1.1pt] coordinates { (1,111.36) (4,122.14) (16,118.84) (32,130.07) (64,136.69) (128,172.59) };
-\addplot[color=tealc, mark=*, mark size=1.8pt, line width=1.2pt] coordinates { (1,12.34) (4,12.04) (16,12.11) (32,12.03) (64,12.01) (128,40.27) };
+\addplot[color=redc, mark=square*, mark size=1.8pt, line width=1.1pt] coordinates { (1,87.18) (4,83.97) (16,94.27) (32,108.09) (64,117.08) (128,128.99) };
+\addplot[color=tealc, mark=*, mark size=1.8pt, line width=1.2pt] coordinates { (1,11.49) (4,11.73) (16,11.59) (32,11.63) (64,11.86) (128,12.19) };
 \legend{\texttt{LEAD=0} (同步), \texttt{LEAD=1 + s\_h2d} (双缓冲)}
-\node[font=\sffamily\tiny, color=tealc!90!black, align=center] at (axis cs:32,46) {\textbf{9.3--11.4$\times$ 气泡缩减}\\($B{=}1..64$: 12.01--12.34 $\mu$s)};
+\node[font=\sffamily\tiny, color=tealc!90!black, align=center] at (axis cs:32,48) {\textbf{7.2--10.6$\times$ 气泡缩减}\\($B{=}1..128$: 11.49--12.19 $\mu$s)};
 \draw[-{Stealth[length=3.5pt]}, color=tealc!90!black, thin] (axis cs:32,33) -- (axis cs:32,15);
 \end{axis}
 
@@ -28,10 +28,10 @@
   ybar stacked, bar width=10pt,
   symbolic x coords={C32,C44,C56,P2.0,P4.0,P8.0},
   xtick=data,
-  ymin=0, ymax=810,
+  ymin=0, ymax=295,
   xlabel={Fig. 13c (\texttt{C32..56}) 与 Online Poisson (\texttt{P2..8})},
   ylabel={稳态 \texttt{operator new} ($\times 10^3$)},
-  title={\textbf{(b) 发现 1: 稳态堆分配 3-Way 精确归因 (\texttt{Host=0})}},
+  title={\textbf{(b) 发现 1: Route-B 后稳态分配 (\texttt{Host=0, BLAS=0})}},
   grid=major, grid style={dashed, gray!25},
   legend style={at={(0.98,0.97)}, anchor=north east, font=\sffamily\tiny, draw=none, fill=white, fill opacity=0.88},
   tick label style={font=\sffamily\scriptsize},
@@ -39,10 +39,10 @@
   title style={font=\sffamily\scriptsize, yshift=-3pt},
 ]
 \addplot[fill=tealc, draw=tealc] coordinates { (C32,0.00) (C44,0.00) (C56,0.00) (P2.0,0.00) (P4.0,0.00) (P8.0,0.00) };
-\addplot[fill=navy!75, draw=navy] coordinates { (C32,50.86) (C44,55.46) (C56,80.31) (P2.0,130.70) (P4.0,82.90) (P8.0,58.53) };
-\addplot[fill=orangec!82, draw=orangec] coordinates { (C32,86.28) (C44,116.72) (C56,629.09) (P2.0,123.39) (P4.0,106.54) (P8.0,102.76) };
-\legend{TimelyRT Host (\textbf{全 0}), DTK \texttt{libamdhip64}, DTK \texttt{libhipblaslt} (35/call)}
+\addplot[fill=navy!75, draw=navy] coordinates { (C32,53.23) (C44,52.66) (C56,92.00) (P2.0,178.38) (P4.0,93.34) (P8.0,58.86) };
+\addplot[fill=orangec!82, draw=orangec] coordinates { (C32,0.00) (C44,0.00) (C56,0.00) (P2.0,0.00) (P4.0,0.00) (P8.0,0.00) };
+\legend{TimelyRT Host (\textbf{全 0}), DTK \texttt{libamdhip64}, DTK \texttt{libhipblaslt} (\textbf{Route-B 全 0})}
 \node[draw=tealc!70, fill=white, rounded corners=2pt, font=\sffamily\tiny, align=left, inner sep=2.5pt]
-  at (axis cs:C44,580) {\textbf{全 6 组真机实测:}\\\texttt{timely\_host = 0}\\\texttt{fallback\_calls = 0}};
+  at (axis cs:C44,218) {\textbf{全 6 组 Route-B 实测:}\\\texttt{timely\_host = 0}\\\texttt{vendor\_blas = 0} (-87\%)};
 \end{axis}
 \end{tikzpicture}

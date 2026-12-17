@@ -124,10 +124,14 @@ def build_scorecard() -> dict[str, Any]:
                 all(c.get("timelyrt", {}).get("vendor_blas_fallback_calls") == 0 for c in fig13c.get("cases", {}).values())
                 and all(r.get("vendor_blas_fallback_calls") == 0 for r in pois_tr.get("rates", {}).values())
             ),
+            "zero_vendor_blas_allocs_all_workloads": (
+                all(c.get("timelyrt", {}).get("vendor_blas_step_heap_allocs") == 0 for c in fig13c.get("cases", {}).values())
+                and all(r.get("vendor_blas_step_heap_allocs") == 0 for r in pois_tr.get("rates", {}).values())
+            ),
             "dtk_2604_ungraphed_vendor_lib_allocs_disclosed": {
                 "fig13c_total_operator_new": {k: v.get("timelyrt", {}).get("step_heap_allocs") for k, v in fig13c.get("cases", {}).items()},
                 "online_poisson_total_operator_new": {k: v.get("step_heap_allocs") for k, v in pois_tr.get("rates", {}).items()},
-                "note": "TimelyRT C++20 host code performs 0 allocs across all steps; remaining operator new calls occur inside DTK 26.04 proprietary libhipblaslt.so (35/call on un-graphed GEMMs) and libamdhip64.so (stream/graph APIs when loaded before torch).",
+                "note": "TimelyRT C++20 host code performs 0 allocs across all steps, and Route-B standalone gfx928 Packed-B MMAC GEMM eliminates 100% of libhipblaslt.so calls (vendor_blas_step_heap_allocs == 0, vendor_blas_lt_calls == 0); remaining operator new calls occur solely inside DTK 26.04 libamdhip64.so stream/graph APIs when loaded standalone without PyTorch pre-binding.",
             },
             "qwen3_06b_hosts_us": next(
                 (

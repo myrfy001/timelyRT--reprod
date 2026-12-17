@@ -11,15 +11,15 @@
     "module_name": "qwen35_27b_hybrid",
     "spec_loc": 67,
     "generated_host_loc": 657,
-    "generated_kernel_loc": 1173,
-    "check_ms": 5.78,
-    "optimize_ms": 0.97,
-    "emit_ms": 9.98,
-    "native_build_ms": 14515.6,
+    "generated_kernel_loc": 1670,
+    "check_ms": 5.72,
+    "optimize_ms": 0.95,
+    "emit_ms": 13.33,
+    "native_build_ms": 15991.46,
     "kernel_cache_hit": false,
-    "kernel_sha16": "b5c9e02b6cc41c12",
-    "kernel_build_ms": 9958.09,
-    "host_build_ms": 4556.73,
+    "kernel_sha16": "908c02059375540c",
+    "kernel_build_ms": 11402.13,
+    "host_build_ms": 4588.46,
     "rust_build_ms": 0.0,
     "fusion_stats": {
       "unfused_custom_launches": 450,
@@ -89,9 +89,9 @@
     "snap_stride_tokens": 256,
     "auto_cache_hit_tokens": 512,
     "exact_parity_cold_vs_hit": true,
-    "cold_576_ttft_ms": 2042.38,
-    "auto_hit_512_plus_64_ttft_ms": 293.96,
-    "speedup_x": 6.95
+    "cold_576_ttft_ms": 2046.59,
+    "auto_hit_512_plus_64_ttft_ms": 292.51,
+    "speedup_x": 7.0
   },
   "native_64layer_prefix_agent_1024_plus_64": {
     "prompt_aligned_with_vllm_baseline": true,
@@ -118,12 +118,12 @@
       369,
       9859
     ],
-    "cold_full_prefill_ttft_ms": 3839.44,
-    "snap_clone_d2d_ms": 0.55,
-    "suffix_64tok_prefill_ms": 293.61,
-    "snap_restore_plus_64tok_suffix_ttft_ms": 294.16,
-    "end_to_end_ttft_speedup_x": 13.05,
-    "native_64layer_decode_tpot_ms": 118.81,
+    "cold_full_prefill_ttft_ms": 3831.7,
+    "snap_clone_d2d_ms": 0.52,
+    "suffix_64tok_prefill_ms": 293.92,
+    "snap_restore_plus_64tok_suffix_ttft_ms": 294.44,
+    "end_to_end_ttft_speedup_x": 13.01,
+    "native_64layer_decode_tpot_ms": 119.1,
     "b1_decode_tok_s": 8.4
   },
   "batched_decode_b4": {
@@ -135,16 +135,16 @@
       1024,
       1024
     ],
-    "avg_ttft_ms": 293.27,
-    "step_tpot_ms": 209.44,
+    "avg_ttft_ms": 293.38,
+    "step_tpot_ms": 209.34,
     "aggregate_decode_tok_s": 19.1,
     "exact_parity_b4_short_vs_hf_32_of_32": true,
-    "exact_parity_req0_vs_b1_cold": false,
+    "exact_parity_req0_vs_b1_cold": true,
     "per_req_exact_8_of_8": [
-      false,
       true,
       true,
-      false
+      true,
+      true
     ],
     "per_req_first_token_exact": [
       true,
@@ -153,22 +153,22 @@
       true
     ],
     "per_req_matched_tokens_of_8": [
-      2,
       8,
       8,
-      7
+      8,
+      8
     ],
-    "total_matched_tokens_of_32": 25,
+    "total_matched_tokens_of_32": 32,
     "b4_tokens": [
       [
         220,
         271,
+        248068,
+        198,
         760,
-        8240,
-        3766,
+        1156,
         369,
-        264,
-        4145
+        9859
       ],
       [
         8917,
@@ -240,7 +240,7 @@
         79852,
         8,
         6297,
-        6044
+        303
       ]
     ]
   }

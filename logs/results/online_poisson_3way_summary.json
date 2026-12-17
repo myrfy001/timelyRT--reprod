@@ -1,54 +1,54 @@
 {
   "rates": {
     "2.0": {
-      "timelyrt_p95_ttft_ms": 177.05,
+      "timelyrt_p95_ttft_ms": 134.7,
       "sglang_p95_ttft_ms": 258.65,
       "vllm_p95_ttft_ms": 156.1,
-      "timelyrt_tput": 138.6,
+      "timelyrt_tput": 161.3,
       "sglang_tput": 129.7,
       "vllm_tput": 163.9,
-      "timelyrt_step_heap_allocs": 254081,
+      "timelyrt_step_heap_allocs": 178383,
       "timelyrt_host_sched_allocs": 0,
-      "timelyrt_vendor_hip_runtime_allocs": 130696,
-      "timelyrt_vendor_blas_step_heap_allocs": 123385,
-      "timelyrt_vendor_blas_lt_calls": 3479,
+      "timelyrt_vendor_hip_runtime_allocs": 178383,
+      "timelyrt_vendor_blas_step_heap_allocs": 0,
+      "timelyrt_vendor_blas_lt_calls": 0,
       "timelyrt_vendor_blas_fallback_calls": 0
     },
     "4.0": {
-      "timelyrt_p95_ttft_ms": 219.81,
+      "timelyrt_p95_ttft_ms": 218.8,
       "sglang_p95_ttft_ms": 253.81,
       "vllm_p95_ttft_ms": 198.25,
-      "timelyrt_tput": 180.2,
+      "timelyrt_tput": 252.4,
       "sglang_tput": 175.4,
       "vllm_tput": 248.6,
-      "timelyrt_step_heap_allocs": 189438,
+      "timelyrt_step_heap_allocs": 93344,
       "timelyrt_host_sched_allocs": 0,
-      "timelyrt_vendor_hip_runtime_allocs": 82898,
-      "timelyrt_vendor_blas_step_heap_allocs": 106540,
-      "timelyrt_vendor_blas_lt_calls": 3044,
+      "timelyrt_vendor_hip_runtime_allocs": 93344,
+      "timelyrt_vendor_blas_step_heap_allocs": 0,
+      "timelyrt_vendor_blas_lt_calls": 0,
       "timelyrt_vendor_blas_fallback_calls": 0
     },
     "8.0": {
-      "timelyrt_p95_ttft_ms": 238.39,
+      "timelyrt_p95_ttft_ms": 203.82,
       "sglang_p95_ttft_ms": 287.89,
       "vllm_p95_ttft_ms": 206.39,
-      "timelyrt_tput": 265.3,
+      "timelyrt_tput": 403.0,
       "sglang_tput": 255.1,
       "vllm_tput": 393.8,
-      "timelyrt_step_heap_allocs": 161289,
+      "timelyrt_step_heap_allocs": 58857,
       "timelyrt_host_sched_allocs": 0,
-      "timelyrt_vendor_hip_runtime_allocs": 58528,
-      "timelyrt_vendor_blas_step_heap_allocs": 102761,
-      "timelyrt_vendor_blas_lt_calls": 2899,
+      "timelyrt_vendor_hip_runtime_allocs": 58857,
+      "timelyrt_vendor_blas_step_heap_allocs": 0,
+      "timelyrt_vendor_blas_lt_calls": 0,
       "timelyrt_vendor_blas_fallback_calls": 0
     }
   },
   "greedy_parity_across_72_requests": {
     "total_requests": 72,
-    "first_token_match_timely_vs_sglang_pct": 95.83,
-    "first_token_match_timely_vs_vllm_pct": 97.22,
+    "first_token_match_timely_vs_sglang_pct": 100.0,
+    "first_token_match_timely_vs_vllm_pct": 95.83,
     "first_token_match_sglang_vs_vllm_pct": 95.83,
-    "prefix16_token_match_timely_vs_sglang_pct": 86.11,
-    "prefix16_token_match_timely_vs_vllm_pct": 89.67
+    "prefix16_token_match_timely_vs_sglang_pct": 90.45,
+    "prefix16_token_match_timely_vs_vllm_pct": 91.67
   }
 }

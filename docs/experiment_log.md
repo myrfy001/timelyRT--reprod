@@ -282,3 +282,29 @@ Every iteration records: Git commit goal, what was implemented/changed, exact co
 ### Iteration 36 — Hardened Scorecard, `--verify-docs` Gate & Final Sync
 - Updated `benchmarks/run_reproduction.py` (`reproduction_scorecard.json` + `--verify-docs` banning all stale Round 6 numbers and enforcing all Round 6 JSON metrics), `docs/reproduction_report.md`, `README.md`, `docs/paper_audit.md`, and `docs/experiment_log.md`.
 - Verified `python3 benchmarks/run_reproduction.py --verify-docs` **PASSED** and `python3 scripts/run_tests.py tests/unit tests/checker tests/codegen` **52/52 PASSED**, committed, and synced to `node11-cf`.
+
+---
+
+## Comparative Paper, Vector PDF & Route-B Standalone `gfx928` Kernels (Iterations 37–40)
+
+### Iterations 37–38 (`534d344`, `05139d8`) — Full Comparative Empirical Paper & JSON-Driven XeLaTeX/TikZ PDF
+- Wrote full side-by-side empirical paper (`docs/timelyrt_k500sm_paper.md`) comparing all K500SM results against `arXiv:2612.14413` and disclosing all 6 new findings.
+- Built `scripts/build_paper_pdf.py` to generate 8 vector TikZ/pgfplots figures + 4 tables directly from `logs/results/*.json` into camera-ready 6-page A4 `docs/timelyrt_k500sm_paper.pdf`.
+
+### Iteration 39 — Route-B Standalone `gfx928` Packed-B MMAC GEMM & Head-First GQA Decode Kernels (Zero `libtorch`/`vllm_hcu`)
+- **Hardware Profiling & ISA Disassembly Study**: Probed `K500SM_AI` pure `uint4` HBM ceiling (`834.1 GB/s`), disassembled Hygon `libflash_attention.so` (`gfx936` ELF via `llvm-objdump --mcpu=gfx928`) & `aiter/jit/module_attention.so` (`ds_read_b128`, interleaved `v_mmac_f32_16x16x16_bf16`, `v_exp_f32_e32`, GQA head packing into `M=16` MMAC rows), and diagnosed the two root causes of the single-DCU gap: (1) row-major 16-row strides (`8–24 KB`) throttling DTK `hipBLASLt` to `244–393 GB/s` on skinny `M ≤ 64`; (2) `[blk, tok, hk, Dh]` KV layout causing `4×` redundant KV HBM reads + scalar loads.
+- **Standalone Zero-Dependency Implementation (`emit_kernel_hip.py`, `emit_host_cpp.py`, `emit_hybrid_cpp.py`, `driver.py`)**:
+  - Switched paged KV cache layout to Head-First Contiguous Page `[num_blocks, Hk, 16, Dh]` across dense & hybrid backends.
+  - Added `timely_pack_weight_mmac_bf16` (chunked `64 MiB` in-place pack into `[N/16, K/32, 64_lanes, 8_bf16]` for 1,024-byte contiguous wave bursts), `timely_packed_skinny_gemm_bf16` (`M ≤ 64`, `1.53–2.16×` faster than `hipBLASLt`/`PyTorch`), and `timely_packed_prefill_64x128_bf16` (`M > 64`, `26.6 KB` LDS, 2 WG/CU, L2 `GROUP_M=8` swizzle), eliminating 100% of `libhipblaslt.so` calls and its `32 MiB` workspace on single-DCU dense engines (`vendor_blas_step_heap_allocs == 0` everywhere!).
+  - Added `timely_paged_gqa_headfirst_mmac_bf16` (`<4,8>` / `<1,8>` auto-dispatch, zero-branch `full_blks` loop, `exp2f`) and gated HIP Graph capture on `decode_seen_cnt[num_tokens] >= 2`.
+  - Fixed `driver._emit_separate_kernel_bridge` for `__launch_bounds__` template kernels and added `test_route_b_packed_mmac_gemm_headfirst_gqa_and_bridge` (**53/53** tests PASS).
+
+### Iteration 40 — Full K500SM Single-DCU, Hybrid 27B & Table 1 Hardware Refresh + Updated Paper & PDF
+- **Parity & §7.5 `B=32` (`k500sm_parity_verification.json`)**: 100% exact HF parity across C++20/Rust/Python (`0.6B B=32`: `5,432.6 / 5,354.0 / 5,273.5 tok/s`; `8B B=32`: `789.7 / 799.6 / 787.2 tok/s`; `LEAD=1` flat `11.5–12.2 µs` bubble up to `B=128` at `1,443.2 tok/s`).
+- **Table 3 & Table 4 (`single_dcu_timelyrt_suite.json`)**: Physical working memory dropped `98.0 → 40.0 MiB` (`0 MiB` BLAS ws), lifting `19.7 GiB` KV capacity to **`29,312` tokens** (`+24.2%` vs SGLang, `+33.2%` vs vLLM); Table 4 `full_fusion` improves both `B=1` (`-5.4%`) and **`B=32` (`42.69 → 39.35 ms`, `-7.8%`)**.
+- **Fig. 9 & Fig. 13d (`single_dcu_timelyrt_suite.json`)**: `Qwen3-8B` Cold `C=64` jumped `+81.8%` (`463.9 → 843.6 tok/s`, `0.986×` `vllm_hcu` `855.2`), Warm `C=64` reached **`1,286.3 tok/s`** (**`1.12×` `vllm_hcu`**); `Qwen3-0.6B` Cold/Warm beat **both `vllm_hcu` (`1.04–1.39×`) and SGLang (`1.47–1.97×`)** across all 4 concurrencies; UTF-8 Stop-String hit **`2,912.9 tok/s`** at `C=32` (**`1.19×` vLLM**, `1.56×` SGLang) and **`3,830.2 tok/s`** at `C=64` (**`2.01×` SGLang**, faster wall time than vLLM `1,154.2 vs 1,191.5 ms`).
+- **Fig. 13c `19.7 GiB` (`fig13c_tight_vram_3way.json`, `132/132 = 100.0%` 3-way parity)**: `C=44` reached **`523.2 tok/s`** (`0` preempts, **`1.19×` vLLM**, **`2.07×` SGLang**); `C=56` cut p95 TTFT to **`6,988.02 ms`** (**`2.09×` lower than SGLang**, **`1.74×` lower than vLLM**) while cutting unmasked allocs **`-87.0%`** (`709,394 → 92,005`, `vendor_blas_step_heap_allocs == 0`).
+- **Fig. 8 Online Poisson (`online_poisson_3way_summary.json`, `41.6 GiB`)**: **`161.3 / 252.4 / 403.0 tok/s`**, p95 TTFT **`134.70 / 218.80 / 203.82 ms`** — beating **BOTH `vllm_hcu` and SGLang** on throughput at `4.0` & `8.0 req/s` and on p95 TTFT at `2.0` & `8.0 req/s` (`0` host allocs, `0` BLAS allocs).
+- **Hybrid 27B & Table 1 Non-Regression**: Hybrid `Qwen3.5-27B` passed `EXACT_VS_HF=True`, `8/8` exact vs vLLM, and **`32/32` (`[8, 8, 8, 8]/8`)** exact `B=4` parity (`13.01×` `1024+64` TTFT, `7.00×` `512+64` TTFT); all 6 Table 1 deployments passed cold (`14.78–16.87 s`) & real kernel-cached warm (`4.48–6.73 s`) native builds + `ctypes.CDLL` loads; Fig. 14a scaled `11.831 → 187.023 ms` (`15.81×`).
+- Updated all docs, comparative paper (`docs/timelyrt_k500sm_paper.md`), and rebuilt camera-ready PDF (`docs/timelyrt_k500sm_paper.pdf`); verified `53/53` tests and `--verify-docs` **PASSED**.
+

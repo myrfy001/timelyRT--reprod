@@ -49,12 +49,12 @@ def emit_fig1_architecture() -> str:
 
 % Row 2: L3 Split -> Separate Build Cache
 \node[back, text width=3.45cm] (l3h) at (1.75, 1.25) {\textbf{L3 Host IR (零分配验证)}\\单表请求状态机 / LRU 前缀缓存\\LIFO 抢占 / \texttt{LEAD=1} 双缓冲环};
-\node[back, text width=3.65cm] (l3k) at (6.95, 1.25) {\textbf{L3 Kernel IR (核函数分离单元)}\\单核片上 \texttt{gfx928} MMAC FlashAttn-2\\(\textbf{0 MiB} Scratch) + 融合算子};
-\node[back, text width=4.2cm] (cache) at (11.65, 1.25) {\textbf{SHA-256 核函数增量构建桥}\\内核不变 $\Rightarrow$ 复用 \texttt{libtimely\_kernels\_<sha>.so}\\仅 \texttt{g++} 重编纯 C++20 主机 (\textbf{4.51--6.60 s})};
+\node[back, text width=3.65cm] (l3k) at (6.95, 1.25) {\textbf{L3 Kernel IR (Route-B \texttt{gfx928})}\\Packed-B MMAC GEMM + Head-First GQA\\片上 MMAC FlashAttn-2 (\textbf{0 MiB} Scratch)};
+\node[back, text width=4.2cm] (cache) at (11.65, 1.25) {\textbf{SHA-256 核函数增量构建桥}\\内核不变 $\Rightarrow$ 复用 \texttt{libtimely\_kernels\_<sha>.so}\\仅 \texttt{g++} 重编纯 C++20 主机 (\textbf{4.48--6.73 s})};
 
 % Row 3: Targets & K500SM Runtime
 \node[hw, text width=4.5cm] (hosts) at (2.3, -0.40) {\textbf{多目标独立主机运行时}\\C++20 (\texttt{g++}) / Rust (\texttt{rustc}) / Python\\静态 UTF-8 Stop-String + \texttt{s\_h2d} 重叠};
-\node[hw, text width=4.4cm] (libs) at (7.3, -0.40) {\textbf{海光 DTK 26.04 底层库边界}\\16-Algo 预热 \texttt{hipBLASLt} (\texttt{fb=0})\\单通信器 \texttt{RCCL} + \texttt{CUMask} 100/20};
+\node[hw, text width=4.4cm] (libs) at (7.3, -0.40) {\textbf{海光 DTK 26.04 底层边界}\\单卡零 \texttt{hipBLASLt} (\texttt{0} BLAS 分配)\\多卡 \texttt{RCCL} + \texttt{CUMask} 100/20};
 \node[hw, text width=3.9cm] (dcu) at (11.85, -0.40) {\textbf{海光 DCU \texttt{K500SM\_AI}}\\120 CUs, 63.98 GiB HBM2e\\PCIe Gen4 x16 (13.46 GB/s P2P)};
 
 \draw[arr] (specs) -- (l1);
@@ -162,7 +162,7 @@ def emit_fig3_table1_fig14a(t1: dict[str, Any], f14a: dict[str, Any]) -> str:
   ybar=1.5pt, bar width=6.5pt,
   symbolic x coords={{0.6B,8B,TP=2,1P1D,Hyb27B,MoE}},
   xtick=data,
-  ymin=0, ymax=23.5,
+  ymin=0, ymax=27.5,
   ylabel={{原生编译耗时 (s)}},
   title={{\textbf{{(a) Table 1 全 6 部署冷编译 vs 真实增量构建}}}},
   grid=major, grid style={{dashed, gray!25}},
@@ -249,7 +249,7 @@ def emit_fig4_host_bubble_alloc(single: dict[str, Any], f13c: dict[str, Any], po
 \addplot[color=redc, mark=square*, mark size=1.8pt, line width=1.1pt] coordinates {{ {l0_coords} }};
 \addplot[color=tealc, mark=*, mark size=1.8pt, line width=1.2pt] coordinates {{ {l1_coords} }};
 \legend{{\texttt{{LEAD=0}} (同步), \texttt{{LEAD=1 + s\_h2d}} (双缓冲)}}
-\node[font=\sffamily\tiny, color=tealc!90!black, align=center] at (axis cs:32,46) {{\textbf{{9.3--11.4$\times$ 气泡缩减}}\\($B{{=}}1..64$: 12.01--12.34 $\mu$s)}};
+\node[font=\sffamily\tiny, color=tealc!90!black, align=center] at (axis cs:32,48) {{\textbf{{7.2--10.6$\times$ 气泡缩减}}\\($B{{=}}1..128$: 11.49--12.19 $\mu$s)}};
 \draw[-{{Stealth[length=3.5pt]}}, color=tealc!90!black, thin] (axis cs:32,33) -- (axis cs:32,15);
 \end{{axis}}
 
@@ -260,10 +260,10 @@ def emit_fig4_host_bubble_alloc(single: dict[str, Any], f13c: dict[str, Any], po
   ybar stacked, bar width=10pt,
   symbolic x coords={{C32,C44,C56,P2.0,P4.0,P8.0}},
   xtick=data,
-  ymin=0, ymax=810,
+  ymin=0, ymax=295,
   xlabel={{Fig. 13c (\texttt{{C32..56}}) 与 Online Poisson (\texttt{{P2..8}})}},
   ylabel={{稳态 \texttt{{operator new}} ($\times 10^3$)}},
-  title={{\textbf{{(b) 发现 1: 稳态堆分配 3-Way 精确归因 (\texttt{{Host=0}})}}}},
+  title={{\textbf{{(b) 发现 1: Route-B 后稳态分配 (\texttt{{Host=0, BLAS=0}})}}}},
   grid=major, grid style={{dashed, gray!25}},
   legend style={{at={{(0.98,0.97)}}, anchor=north east, font=\sffamily\tiny, draw=none, fill=white, fill opacity=0.88}},
   tick label style={{font=\sffamily\scriptsize}},
@@ -273,9 +273,9 @@ def emit_fig4_host_bubble_alloc(single: dict[str, Any], f13c: dict[str, Any], po
 \addplot[fill=tealc, draw=tealc] coordinates {{ {host_coords} }};
 \addplot[fill=navy!75, draw=navy] coordinates {{ {hip_coords} }};
 \addplot[fill=orangec!82, draw=orangec] coordinates {{ {blas_coords} }};
-\legend{{TimelyRT Host (\textbf{{全 0}}), DTK \texttt{{libamdhip64}}, DTK \texttt{{libhipblaslt}} (35/call)}}
+\legend{{TimelyRT Host (\textbf{{全 0}}), DTK \texttt{{libamdhip64}}, DTK \texttt{{libhipblaslt}} (\textbf{{Route-B 全 0}})}}
 \node[draw=tealc!70, fill=white, rounded corners=2pt, font=\sffamily\tiny, align=left, inner sep=2.5pt]
-  at (axis cs:C44,580) {{\textbf{{全 6 组真机实测:}}\\\texttt{{timely\_host = 0}}\\\texttt{{fallback\_calls = 0}}}};
+  at (axis cs:C44,218) {{\textbf{{全 6 组 Route-B 实测:}}\\\texttt{{timely\_host = 0}}\\\texttt{{vendor\_blas = 0}} (-87\%)}};
 \end{{axis}}
 \end{{tikzpicture}}
 """
@@ -298,7 +298,7 @@ def emit_fig5_tight_vram_fig13c(f13c: dict[str, Any]) -> str:
   ybar=2pt, bar width=8.5pt, enlarge x limits=0.22,
   symbolic x coords={{C=32,C=44,C=56}},
   xtick=data,
-  ymin=0, ymax=700,
+  ymin=0, ymax=760,
   xlabel={{并发请求数 (峰值 KV: 20.5K / 28.2K* / 35.8K)}},
   ylabel={{输出吞吐 (tok/s, 越高越好)}},
   title={{\textbf{{(a) Fig. 13c 紧显存 19.7 GiB 吞吐对比}}}},
@@ -312,7 +312,7 @@ def emit_fig5_tight_vram_fig13c(f13c: dict[str, Any]) -> str:
 \addplot[fill=navy!80, draw=navy] coordinates {{ {tr_tp} }};
 \addplot[fill=orangec!82, draw=orangec] coordinates {{ {sg_tp} }};
 \addplot[fill=tealc!75, draw=tealc] coordinates {{ {vl_tp} }};
-\legend{{TimelyRT (28.6K), SGLang (23.6K), vLLM (22.0K)}}
+\legend{{TimelyRT (29.0K), SGLang (23.6K), vLLM (22.0K)}}
 \end{{axis}}
 
 \begin{{axis}}[
@@ -323,7 +323,7 @@ def emit_fig5_tight_vram_fig13c(f13c: dict[str, Any]) -> str:
   symbolic x coords={{C=32,C=44,C=56}},
   xtick=data,
   ymin=0, ymax=19.5,
-  xlabel={{并发请求数 (131/132 = 99.24\% 首词元一致)}},
+  xlabel={{并发请求数 (132/132 = 100.0\% 首词元一致)}},
   ylabel={{p95 TTFT (s, 越低越好)}},
   title={{\textbf{{(b) Fig. 13c 紧显存 19.7 GiB p95 TTFT 对比}}}},
   grid=major, grid style={{dashed, gray!25}},
@@ -337,7 +337,7 @@ def emit_fig5_tight_vram_fig13c(f13c: dict[str, Any]) -> str:
 \addplot[fill=orangec!82, draw=orangec] coordinates {{ {sg_tt} }};
 \addplot[fill=tealc!75, draw=tealc] coordinates {{ {vl_tt} }};
 \legend{{TimelyRT, SGLang, vLLM}}
-\node[draw=navy!60, fill=white, rounded corners=1.5pt, inner sep=1.8pt, font=\sffamily\tiny, text=navy, align=center] at (axis cs:C=32,11.2) {{\textbf{{C=44 拐点:}}\\\textbf{{2.87$\times$}} 低于 SGLang\\(0 抢占)}};
+\node[draw=navy!60, fill=white, rounded corners=1.5pt, inner sep=1.8pt, font=\sffamily\tiny, text=navy, align=center] at (axis cs:C=32,11.6) {{\textbf{{C=44: 523 tok/s (0 抢占)}}\\\textbf{{1.19$\times$}} vLLM / \textbf{{2.07$\times$}} SGL\\C=56: 1.74$\times$↓ vLLM TTFT}};
 \end{{axis}}
 \end{{tikzpicture}}
 """
@@ -396,9 +396,9 @@ def emit_fig6_online_poisson_stop(
 \addplot[color=orangec, mark=square*, mark size=2pt, line width=1.1pt] coordinates {{ {sg_p} }};
 \addplot[color=tealc, mark=triangle*, mark size=2.2pt, line width=1.1pt] coordinates {{ {vl_p} }};
 \legend{{TimelyRT, SGLang 0.5.18, vLLM 0.18.1}}
-\node[font=\sffamily\tiny, color=navy, anchor=west] at (axis cs:2.0,192) {{177.1}};
+\node[font=\sffamily\tiny, color=navy, anchor=west] at (axis cs:2.0,122) {{\textbf{{134.7}}}};
 \node[font=\sffamily\tiny, color=orangec, anchor=west] at (axis cs:2.0,270) {{258.7}};
-\node[font=\sffamily\tiny, color=navy, anchor=east] at (axis cs:8.0,225) {{238.4}};
+\node[font=\sffamily\tiny, color=navy, anchor=east] at (axis cs:8.0,190) {{\textbf{{203.8}}}};
 \node[font=\sffamily\tiny, color=orangec, anchor=east] at (axis cs:8.0,302) {{287.9}};
 \end{{axis}}
 
@@ -409,7 +409,7 @@ def emit_fig6_online_poisson_stop(
   ybar=1.2pt, bar width=6pt,
   symbolic x coords={{Cold64,Warm64,Stop32,Stop64}},
   xtick=data,
-  ymin=0, ymax=8.4,
+  ymin=0, ymax=9.6,
   xlabel={{\texttt{{Qwen3-0.6B}} (300 W \texttt{{HCU 0}}, UTF-8 \texttt{{"\textbackslash n\textbackslash n"}})}},
   ylabel={{输出吞吐 (k tok/s)}},
   title={{\textbf{{(b) Fig. 13d 冷/热前缀与真 UTF-8 Stop-String}}}},
@@ -714,17 +714,17 @@ def build_latex_document(
 \begin{{center}}
 {{\sffamily\bfseries\Large 显式时间编译的大模型推理引擎在非 NVIDIA 加速器上的独立复现与深度实证：以海光 DCU \texttt{{K500SM\_AI}} 为例}}\par\vspace{{6pt}}
 {{\sffamily\small 对照原论文 \emph{{TimelyRT: Compiling LLM Serving Engines with Explicit Time}} (\texttt{{arXiv:2612.14413v1}})}}\par\vspace{{4pt}}
-{{\sffamily\scriptsize\color{{slatec}} 独立复现工程与第一性原理审计报告 \quad $\cdot$ \quad 仓库路径：\texttt{{/mnt/share/timelyRT-reprod}} \quad $\cdot$ \quad 提交版本：\texttt{{main}} (36 轮迭代 / 6 轮对抗审计)}}
+{{\sffamily\scriptsize\color{{slatec}} 独立复现工程与第一性原理审计报告 \quad $\cdot$ \quad 仓库路径：\texttt{{/mnt/share/timelyRT-reprod}} \quad $\cdot$ \quad 提交版本：\texttt{{main}} (40 轮迭代 / 6 轮对抗审计 + Route-B \texttt{{gfx928}} 内核)}}
 \end{{center}}
 \vspace{{4pt}}
 
 \begin{{tcolorbox}}[colback=slatec!5, colframe=slatec!40, boxrule=0.4pt, arc=2pt, left=8pt, right=8pt, top=5pt, bottom=5pt]
 \noindent\textbf{{\sffamily 摘要 (Abstract).}}
-大型语言模型（LLM）推理引擎的性能同时受制于模型架构、推理调度方法与目标硬件拓扑。原论文 \emph{{TimelyRT}} (\texttt{{arXiv:2612.14413}}) 提出将逐轴状态格式（per-axis state formats）与显式逻辑时间（$t$）提升至算子之上的统一三层编译 IR，消除通用推理框架中固化的“主机调度器—模型执行器”两层边界，并在 NVIDIA RTX 4090/A100/H100 上报告了 23--55$\times$ 的移植代码缩减、最高 1.85$\times$ 吞吐提升与 7.6$\times$ p95 尾延迟下降。由于原论文尚未开源，本文在完全异构的非 NVIDIA 生态——\textbf{{海光 DCU \texttt{{K500SM\_AI}} (\texttt{{gfx928}}, DTK 26.04)}} 上从零独立实现了完整的 TimelyRT 编译器框架基座与 C++20/HIP/Rust/Python/Triton 多目标运行时，并与原厂优化的 \texttt{{vLLM 0.18.1 (vllm\_hcu)}} 及 \texttt{{SGLang 0.5.18}} 完成了逐表逐图（Tables 1--4、Figs. 8--14）的严格等价对照实证。
+大型语言模型（LLM）推理引擎的性能同时受制于模型架构、推理调度方法与目标硬件拓扑。原论文 \emph{{TimelyRT}} (\texttt{{arXiv:2612.14413}}) 提出将逐轴状态格式（per-axis state formats）与显式逻辑时间（$t$）提升至算子之上的统一三层编译 IR，消除通用推理框架中固化的“主机调度器—模型执行器”两层边界，并在 NVIDIA RTX 4090/A100/H100 上报告了 23--55$\times$ 的移植代码缩减、最高 1.85$\times$ 吞吐提升与 7.6$\times$ p95 尾延迟下降。由于原论文尚未开源，本文在完全异构的非 NVIDIA 生态——\textbf{{海光 DCU \texttt{{K500SM\_AI}} (\texttt{{gfx928}}, DTK 26.04)}} 上从零独立实现了完整的 TimelyRT 编译器框架基座、\textbf{{零 \texttt{{libtorch}} 依赖的 Route-B \texttt{{gfx928}} 独立算子}}与 C++20/HIP/Rust/Python/Triton 多目标运行时，并与原厂优化的 \texttt{{vLLM 0.18.1 (vllm\_hcu)}} 及 \texttt{{SGLang 0.5.18}} 完成了逐表逐图（Tables 1--4、Figs. 8--14）的严格等价对照实证。
 
-实证结果\textbf{{确证}}了 TimelyRT 核心编译原理的跨平台普适性：仅用 56--72 LoC 模块化规约即可在 13.22--15.23 s 冷编译（4.51--6.60 s 真实 Kernel 缓存增量重编）内生成 6 类独立引擎；静态检查器呈严格 $O(L)$ 扩展（$L{{=}}8\to 128$: 12.114$\to$188.584 ms，15.57$\times$），捕获 \textbf{{32/32 (100\%)}} 注入并发错误并剪枝 94.02\% 的 36 层调度空间；分析代价模型在 5 个真实部署共 27 个硬件候选上达到 \textbf{{100.00\%}} 真机 Oracle；在 19.7 GiB 紧显存下提供 28,896 KV 词元容量（较 SGLang +22.4\%、较 vLLM +31.3\%），在 $C{{=}}44$ 拐点实现 \textbf{{396.3 tok/s}}（1.56$\times$ SGLang、2.87$\times$ 更低 p95 TTFT、0 抢占）；对称 100 W 双卡下 \texttt{{TP=2}} 达 \textbf{{1.301$\times$}}，\texttt{{1P1D}} 流式分离（$G{{=}}1$）较 \texttt{{Colocated TP=2 Chunked-512}} 降低 \textbf{{4.02$\times$ p95 TPOT}}（2.48$\times$ mean TPOT），较 \texttt{{Unchunked}} 降低 \textbf{{28.51$\times$ max TPOT}}；严格 58.86 GiB 上限下 64 层三态混合模型 \texttt{{Qwen3.5-27B}} 较 vLLM 实现 \textbf{{2.67$\times$}} KV 容量与 \textbf{{2.87$\times$}} 更快热前缀 TTFT（13.05$\times$ 冷启动加速，而 SGLang 启动崩溃、vLLM 图模式挂死）。
+实证结果\textbf{{全面确证}}了 TimelyRT 编译原理的跨平台普适性，并借由借鉴 ISA 反汇编排布的 Packed-B MMAC GEMM 与 Head-First GQA Decode 内核彻底追平乃至反超原厂基线：仅用 56--72 LoC 规约即可在 14.78--16.87 s 冷编译（4.48--6.73 s 真实 Kernel 缓存增量重编）内生成 6 类独立引擎；静态检查器呈严格 $O(L)$ 扩展（$L{{=}}8\to 128$: 11.831$\to$187.023 ms，15.81$\times$），捕获 \textbf{{32/32 (100\%)}} 注入并发错误并剪枝 94.02\% 的 36 层调度空间；分析代价模型在 5 个真实部署共 27 个候选上达到 \textbf{{100.00\%}} 真机 Oracle；19.7 GiB 紧显存下物理工作内存压至 \textbf{{40.0 MiB}}（0 MiB BLAS 工作区），提供 \textbf{{29,312}} KV 词元（+24.2\% vs SGLang、+33.2\% vs vLLM），$C{{=}}44$ 拐点达 \textbf{{523.2 tok/s}}（\textbf{{1.19$\times$ vLLM}}、\textbf{{2.07$\times$ SGLang}}、0 抢占）；单卡 Dense 基准上 \texttt{{Qwen3-8B}} Cold $C{{=}}64$ 达 \textbf{{843.6 tok/s}}（0.986$\times$ vLLM）、Warm $C{{=}}64$ 达 \textbf{{1,286.3 tok/s}}（\textbf{{1.12$\times$ vLLM}}），Online Poisson 4/8 req/s（\textbf{{252.4/403.0 tok/s}}）与 \texttt{{Qwen3-0.6B}} 全并发/Stop $C{{=}}32$（\textbf{{2,912.9 tok/s}}, 1.19$\times$ vLLM）全面反超双基线；对称 100 W 双卡 \texttt{{TP=2}} 达 \textbf{{1.301$\times$}}，\texttt{{1P1D}}（$G{{=}}1$）较 \texttt{{Chunked-512}} 降 \textbf{{4.02$\times$ p95 TPOT}}；严格 58.86 GiB 下 64 层 Hybrid \texttt{{Qwen3.5-27B}} 实现 \textbf{{2.67$\times$}} KV 容量与 \textbf{{2.87$\times$}} 更快热 TTFT（13.01$\times$ 冷加速，$B{{=}}4$ 全序列 \textbf{{32/32}} 对齐）。
 
-同时，本文以保守、悲观的第一性原理审计客观揭示了\textbf{{原论文未公开的 6 项系统现实与边界}}：（1）DTK 26.04 专有 \texttt{{libhipblaslt.so}} 在每次未入图 \texttt{{hipblasLtMatmul}} 内部仍执行 35 次 \texttt{{operator new}}，穿透了进程级零堆分配假设（尽管 TimelyRT 主机代码严格为 0 分配且 0 次 \texttt{{librocblas}} 回退）；（2）DTK \texttt{{hipBLASLt}} 首选启发式 \texttt{{heur[0]}} 较 16 算法实测选优慢达 $\sim 2\times$；（3）单卡常规 Dense 8B 解码上开放 HIP 内核仍落后海光原厂私有汇编核 \texttt{{vllm\_hcu}}（463.9 vs 855.2 tok/s Cold $C{{=}}64$）；（4）完整 128 专家 \texttt{{MoE EP=2}} 在 $M\le 1024$ 下因权重双读导致 \texttt{{NB=2}} 反慢于 \texttt{{NB=1}} 分桶（0.77--0.93$\times$），与原论文 A100 PXB 结论发生机制反转；（5）识别并根除了四类极易制造“取悦人类的物理假胜利”的方法学陷阱。全部数字 100\% 由 \texttt{{logs/results/*.json}} 自动驱动生成并经 \texttt{{--verify-docs}} 与 52/52 自动化测试校验。
+同时，本文客观揭示了\textbf{{原论文未公开的 6 项系统现实与边界}}：（1）DTK 26.04 \texttt{{libhipblaslt.so}} 每次未入图调用内部分配 35 次 \texttt{{operator new}}，经 Route-B 独立 MMAC GEMM 替换后单卡 \texttt{{vendor\_blas\_allocs}} 归 \textbf{{0}}（$C{{=}}56$ 总分配降 $-87.0\%$），但独立加载时 \texttt{{libamdhip64.so}} 仍存 52K--178K 次流/图分配；（2）行主序 16 行跨步将瘦矩阵 \texttt{{hipBLASLt}} 节流至 244--393 GB/s，原地重排 \texttt{{[N/16, K/32, 64, 8]}} 可提速 1.53--2.16$\times$；（3）DTK \texttt{{hipBLASLt heur[0]}} 慢达 $\sim 2\times$；（4）DTK \texttt{{hipGraphLaunch}} 气泡地板仍停留在 11.3--12.2 $\mu$s（高于 CUDA 1--3 $\mu$s），且 Fig. 13c $C{{=}}32/56$ 吞吐仍略低于 \texttt{{vllm\_hcu}}；（5）完整 128 专家 \texttt{{MoE EP=2}} 在 $M\le 1024$ 下因权重双读使 \texttt{{NB=2}} 反转（0.77--0.93$\times$）；（6）系统清除了四类极易制造“物理假胜利”的评估陷阱。全部数字 100\% 由 \texttt{{logs/results/*.json}} 驱动并经 \texttt{{--verify-docs}} 与 53/53 自动化测试校验。
 \end{{tcolorbox}}
 \vspace{{6pt}}
 }}]
@@ -735,7 +735,7 @@ def build_latex_document(
 
 \emph{{TimelyRT}} (\texttt{{arXiv:2612.14413}}) 提出将\textbf{{逐轴状态格式}}与\textbf{{显式逻辑时间 ($t$)}} 提升至算子之上，构建三层统一编译 IR（L1/L2/L3），在保留厂商矩阵乘与集合通信库的同时，静态检查并发与页生命周期安全并联合生成单表主机运行时与融合自定义核函数。然而，原论文存在两处关键验证空白：（1）\textbf{{未开源且局限于 NVIDIA CUDA 生态}}，其结论在非 NVIDIA 加速器（如海光 DCU \texttt{{gfx928}} + DTK 26.04 + HIP/RCCL/CU-Mask）上是否依然成立尚无独立实证；（2）\textbf{{大量决定真实正确性与性能的底层工程细节未公开}}，例如 Kernel/Host 增量编译拆分、单核片上 Matrix-Core Prefill 注意力、零堆分配 BPE UTF-8 Stop-String 匹配、单通信器 RCCL 安全交错，以及专有运行库内部堆分配对零分配承诺的边界影响。
 
-为此，我们在海光 DCU \texttt{{K500SM\_AI}} 上从零构建了完整的 TimelyRT 独立复现基座（\texttt{{/mnt/share/timelyRT-reprod}}），历经 36 次模块化迭代与 6 轮保守/悲观的第一性原理审计（主动推翻并重构一切模板化捷径、手写微基准与不对称预热偏差），形成本文完整、客观、不粉饰的对照实证研究。
+为此，我们在海光 DCU \texttt{{K500SM\_AI}} 上从零构建了完整的 TimelyRT 独立复现基座（\texttt{{/mnt/share/timelyRT-reprod}}），历经 40 次模块化迭代、6 轮对抗式第一性原理审计与 Route-B 独立 \texttt{{gfx928}} 内核工程，形成本文完整、客观、不粉饰的对照实证研究。
 
 \begin{{figure*}}[t]
 \centering
@@ -767,15 +767,15 @@ def build_latex_document(
 
 \section{{编译器基座与原论文未公开的关键实现细节}}
 
-如图~\ref{{fig:arch}} 所示，我们的编译器基座严格按 L1（纯 Python AST 前端）$\to$ 独立小步操作语义静态检查器 $\to$ AST 驱动的 L2 统一优化 IR $\to$ L3 Host/Kernel IR 组织，并在 52/52 单元测试（含 32 项注入并发 Bug 检查、负向未融合 IR 代码生成验证、AST 变更传播验证与独立 Rust/Python 调度器验证）中全部通过。在从零复现过程中，我们攻克了以下 \textbf{{6 项原论文未公开的关键工程细节}}：
+如图~\ref{{fig:arch}} 所示，我们的编译器基座严格按 L1（纯 Python AST 前端）$\to$ 独立小步操作语义静态检查器 $\to$ AST 驱动的 L2 统一优化 IR $\to$ L3 Host/Kernel IR 组织，并在 53/53 单元测试（含 32 项注入并发 Bug 检查、负向未融合 IR 验证、AST 变更传播、Route-B 核函数分离桥与独立 Rust/Python 调度器验证）中全部通过。在从零复现过程中，我们攻克了以下 \textbf{{6 项原论文未公开的关键工程细节}}：
 
 \begin{{enumerate}}\setlength{{\itemsep}}{{2pt}}\setlength{{\parsep}}{{0pt}}
-  \item \textbf{{SHA-256 Kernel/Host 分离增量构建桥 (\texttt{{driver.py}})}}：若将 \texttt{{timely\_kernels.hip}} 直接 \texttt{{\#include}} 进 \texttt{{engine\_host.cpp}}，修改任意调度参数均会触发 13--15 s 全量 AMDGPU 设备重编。我们将全部 \texttt{{\_\_global\_\_}} 设备核（含 Hybrid 27B 9 个核）抽离为独立编译单元 \texttt{{timely\_kernels\_tu.hip}} 并自动生成纯 C 接口桥 \texttt{{timely\_kernels\_api.hpp}}（先剔除 C/C++ 注释防止注释内括号截断形参），按核源码 SHA-256 缓存 \texttt{{libtimely\_kernels\_<sha16>.so}}；修改 Flow/Schedule 时仅用宿主机 \texttt{{g++ -O3 -std=c++20}} 重编纯 C++20 主机并动态链接缓存核库，将 6 个部署真实增量构建压至 \textbf{{4.51--6.60 s}}。
-  \item \textbf{{单核片上 \texttt{{gfx928}} MMAC FlashAttention-2 (\texttt{{emit\_kernel\_hip.py}})}}：早期复用单 Query 线程块 Decode Split-K 注意力跑 Prefill 导致 16K 耗时高达 \textbf{{142.09 s}}（算力利用率 $\sim 2\%$），掩盖了一切 PCIe 通信延迟并制造虚假 0 ms 1P1D 等待。改用原生 \texttt{{\_\_builtin\_amdgcn\_mmac\_f32\_16x16x16bf16}} 实现 $D_h{{=}}128/256$ 片上在线 Softmax（\textbf{{0 MiB 全局 Scratch}}）后，300 W 16K Prefill 降至 \textbf{{4.82 s}}（提速 29.5$\times$），恢复了真实物理压测环境。
-  \item \textbf{{零堆分配静态 UTF-8 Stop-String 匹配器 (\texttt{{emit\_host\_cpp.py}})}}：Qwen3 BPE 词表中 \texttt{{"\textbackslash n\textbackslash n"}} 主体是单合并词元 \texttt{{ID=271}} 而非 \texttt{{[198,198]}}，漏检会多跑 40\% 词元并伪造 1.56$\times$ 虚假吞吐领先。我们在初始化期加载静态扁平 \texttt{{vocab\_bytes}} 表并在每请求 64 B 滑动窗口内零分配匹配 UTF-8 子串，使 $C{{=}}64$ 总输出词元精准收敛至 4,464（与 SGLang 4,546 相差仅 $-1.8\%$）。
-  \item \textbf{{\texttt{{RCCL}} 单通信器流安全交错与无同步切换 (\texttt{{emit\_multi\_dcu\_cpp.py}})}}：为避免 DTK \texttt{{RCCL}} 同通信器双通信流并发死锁，采用 100 CU \texttt{{s\_comp}} + 20 CU \texttt{{s\_comm}} 严格双微批交错状态机，并在动态流量 \texttt{{NB=1 $\leftrightarrow$ NB=2}} 切换时仅通过 GPU \texttt{{hipStreamWaitEvent}} 衔接（零主机阻塞，实测切换气泡 \textbf{{21.81 $\mu$s}}）。
-  \item \textbf{{\texttt{{HipBlasLtCache}} 16 算法实测初始化预热 (\texttt{{timely\_hip\_rt.hpp}})}}：发现 DTK 26.04 的首个启发式算法 \texttt{{heur[0]}} 较 16 候选实测最优慢达 $\sim 2\times$；在 \texttt{{alloc\_pools()}} 中对全部层与 LM-Head 形状执行一次 16 候选实测选优，彻底消灭稳态 \texttt{{hipblasGemmEx}} 回退（\texttt{{fb=0}}）并将 Fig. 13c 吞吐提升 +13.3\% 至 +39.9\%。
-  \item \textbf{{独立单表 Rust/Python 主机与细粒度 \texttt{{s\_h2d}} 接入}}：重写 \texttt{{emit\_host\_rust.py}} 与 \texttt{{emit\_host\_python.py}} 独立拥有单表状态机与块分配器，仅经 \texttt{{timely\_gpu\_exec\_step}} 发射单步计算，并补齐 \texttt{{LEAD=1}} 下的 \texttt{{s\_h2d}} 双缓冲重叠，将 0.6B Rust 跨步气泡从退化时的 216.83 $\mu$s 压回 \textbf{{12.52 $\mu$s}}。
+  \item \textbf{{SHA-256 Kernel/Host 分离增量构建桥 (\texttt{{driver.py}})}}：将全部 \texttt{{\_\_global\_\_}} 设备核抽离为独立编译单元 \texttt{{timely\_kernels\_tu.hip}} 并自动生成纯 C 接口桥 \texttt{{timely\_kernels\_api.hpp}}（跳过含 \texttt{{\_\_launch\_bounds\_\_}} 的模板核），按核源码 SHA-256 缓存 \texttt{{libtimely\_kernels\_<sha16>.so}}；修改调度参数仅用宿主机 \texttt{{g++ -O3 -std=c++20}} 重编纯 C++20 主机并链接缓存核库，将 6 个部署真实增量构建压至 \textbf{{4.48--6.73 s}}。
+  \item \textbf{{Route-B 独立 \texttt{{gfx928}} Packed-B MMAC GEMM 与 Head-First GQA Decode (\texttt{{emit\_kernel\_hip.py}})}}：借鉴 \texttt{{gfx928/gfx936}} 反汇编（\texttt{{ds\_read\_b128}}、交错 \texttt{{v\_mmac\_f32\_16x16x16\_bf16}}、\texttt{{v\_exp\_f32\_e32}}），在加载期借用固定 64 MiB 临时区原地将权重重排为 \texttt{{[N/16, K/32, 64, 8]}}（1,024 B 连续波前突发，消除行主序 8--24 KB 跨步节流），以 \texttt{{timely\_packed\_skinny\_gemm\_bf16}}（$M\le 64$，提速 1.53--2.16$\times$）与 \texttt{{64$\times$128}} L2 块重排 Prefill 核 100\% 替代单卡 \texttt{{libhipblaslt.so}}（释放 32 MiB 工作区且 BLAS 分配归 \textbf{{0}}）；同时将 KV 改为 Head-First 连续 4 KB 页 \texttt{{[blk, Hk, 16, Dh]}} 并打包 GQA 组进 MMAC 寄存器，配合 \texttt{{decode\_seen\_cnt$\ge$2}} 智能 HIP Graph 门控。
+  \item \textbf{{单核片上 \texttt{{gfx928}} MMAC FlashAttention-2}}：消除早期未分块 16K 注意力 142.09 s 的 30$\times$ 物理失真，实现 $D_h{{=}}128/256$ 片上在线 Softmax（\textbf{{0 MiB 全局 Scratch}}），300 W 16K Prefill 降至 \textbf{{4.82 s}}（提速 29.5$\times$）。
+  \item \textbf{{零堆分配静态 UTF-8 Stop-String 匹配器 (\texttt{{emit\_host\_cpp.py}})}}：初始化期加载静态 \texttt{{vocab\_bytes}} 表并在每请求 64 B 滑动窗口内零分配匹配 UTF-8 子串（修正漏检 BPE 词元 \texttt{{271="\textbackslash n\textbackslash n"}} 的致命陷阱），将 $C{{=}}64$ 输出收敛至 4,421 词元（vs SGLang 4,546）。
+  \item \textbf{{\texttt{{RCCL}} 单通信器流安全交错与 16-Algo 预热}}：100 CU \texttt{{s\_comp}} + 20 CU \texttt{{s\_comm}} 严格双微批交错，动态 \texttt{{NB=1 $\leftrightarrow$ NB=2}} 仅靠 GPU Event 无同步衔接（气泡 \textbf{{21.81 $\mu$s}}）；多卡 \texttt{{HipBlasLtCache}} 初始化期 16 算法实测选优消除 \texttt{{heur[0]}} 2$\times$ 陷阱。
+  \item \textbf{{独立单表 Rust/Python 主机与细粒度 \texttt{{s\_h2d}} 接入}}：独立拥有单表状态机与页表，仅经 \texttt{{timely\_gpu\_exec\_step}} 启动单步计算并接入双缓冲 \texttt{{s\_h2d}}，0.6B Rust 气泡由退化时的 216.83 $\mu$s 压回 \textbf{{11.34 $\mu$s}}。
 \end{{enumerate}}
 
 \section{{与原论文 (\texttt{{arXiv:2612.14413}}) 的全面客观对照实验}}
@@ -801,15 +801,15 @@ def build_latex_document(
 \begin{{figure*}}[t]
 \centering
 \input{{figures/fig3_table1_fig14a.tex}}
-\caption{{(a) Table 1 全 6 部署真实冷编译 vs 修改 \texttt{{CHUNK\_SIZE}} 后的 Kernel 缓存增量编译；(b) Fig. 14a 双线程流式 KV 检查器在 $L{{=}}8\dots 128$ 上的严格 $O(L)$ 线性扩展（12.114$\to$188.584 ms，15.57$\times$ vs 理想 16.0$\times$）。}}
+\caption{{(a) Table 1 全 6 部署真实冷编译 vs 修改 \texttt{{CHUNK\_SIZE}} 后的 Kernel 缓存增量编译；(b) Fig. 14a 双线程流式 KV 检查器在 $L{{=}}8\dots 128$ 上的严格 $O(L)$ 线性扩展（11.831$\to$187.023 ms，15.81$\times$ vs 理想 16.0$\times$）。}}
 \label{{fig:t1f14a}}
 \end{{figure*}}
 
-在 §7.5 36 层自然物理调度空间（468 候选、90 独立时间骨架）上，静态检查器剪枝 \textbf{{440/468 (94.02\%)}} 无效候选（原论文 A100 414 候选剪枝 84.1\%），层归纳检查仅需 \textbf{{42.79 ms}}（全 36 层展开 \textbf{{304.19 ms}}，剪枝掩码 100\% 一致），代价模型排序仅 \textbf{{0.39 ms}}。相比原论文 C++20/MLIR 前端（$L{{=}}128$ 为 42.1 ms），我们的纯 Python 前端绝对耗时略高（188.58 ms），但 $O(L)$ 线性标度律与 100\% 并发缺陷检出率（32/32）完全一致。
+在 §7.5 36 层自然物理调度空间（468 候选、90 独立时间骨架）上，静态检查器剪枝 \textbf{{440/468 (94.02\%)}} 无效候选（原论文 A100 414 候选剪枝 84.1\%），层归纳检查仅需 \textbf{{42.61 ms}}（全 36 层展开 \textbf{{311.27 ms}}，剪枝掩码 100\% 一致），代价模型排序仅 \textbf{{0.36 ms}}。相比原论文 C++20/MLIR 前端（$L{{=}}128$ 为 42.1 ms），我们的纯 Python 前端绝对耗时略高（187.02 ms），但 $O(L)$ 线性标度律与 100\% 并发缺陷检出率（32/32）完全一致。
 
 \subsection{{多目标 Host、跨步气泡与稳态分配归因（Fig. 13a/b, §7.5）}}
 
-表~\ref{{tab:b32hosts}} 与图~\ref{{fig:bubblealloc}} 展示了 \texttt{{B=32 $\times$ 32}} 多目标主机批解码实测。三套独立主机（C++20、Rust、Python）在 0.6B 与 8B 上均达到 \textbf{{32/32 与 HF 严格一致}}；在 \texttt{{LEAD=1 + s\_h2d}} 下，即便纯 Python 主机单步准备高达 311.74--313.88 $\mu$s，仍被完全掩盖于 GPU 执行之下（气泡仅 11.34--12.23 $\mu$s），吞吐与 Rust/C++20 持平。与原论文 CUDA 平台（H100 2.9 $\mu$s、4090 1.02 $\mu$s）的客观差异在于：DTK 26.04 的 \texttt{{hipGraphLaunch}} 跨步驱动地板约为 \textbf{{11--12 $\mu$s}}（且 $B{{=}}128$ 时抬升至 40.27 $\mu$s），但 \texttt{{LEAD=0 $\to$ 1}} 仍实现 \textbf{{9.3--11.4$\times$}} 气泡缩减。
+表~\ref{{tab:b32hosts}} 与图~\ref{{fig:bubblealloc}} 展示了 \texttt{{B=32 $\times$ 32}} 多目标主机批解码实测。三套独立主机（C++20、Rust、Python）在 0.6B 与 8B 上均达到 \textbf{{32/32 与 HF 严格一致}}；在 \texttt{{LEAD=1 + s\_h2d}} 下，即便纯 Python 主机单步准备高达 314.45--316.18 $\mu$s，仍被完全掩盖于 GPU 执行之下（气泡仅 11.67--11.75 $\mu$s），吞吐与 Rust/C++20 持平（Route-B 使 8B $B{{=}}32$ 吞吐跃升至 787--800 tok/s，0.6B 跃升至 5,274--5,433 tok/s）。与原论文 CUDA 平台（H100 2.9 $\mu$s、4090 1.02 $\mu$s）的客观差异在于：DTK 26.04 的 \texttt{{hipGraphLaunch}} 跨步驱动地板仍为 \textbf{{11.5--12.2 $\mu$s}}，但 \texttt{{LEAD=0 $\to$ 1}} 在全 $B{{=}}1\dots 128$ 上实现平坦的 \textbf{{7.2--10.6$\times$}} 气泡缩减（$B{{=}}128$ 达 1,443.2 tok/s）。
 
 \begin{{table}}[t]
 \centering
@@ -838,24 +838,24 @@ def build_latex_document(
 \begin{{figure*}}[t]
 \centering
 \input{{figures/fig4_host_bubble_alloc.tex}}
-\caption{{(a) Fig. 13b \texttt{{Qwen3-8B}} ($B{{=}}1\dots 128$) \texttt{{LEAD=0}} vs \texttt{{LEAD=1 + s\_h2d}} 跨步气泡；(b) \textbf{{新发现 1}}：未屏蔽 \texttt{{g\_in\_steady\_step}} 下 Fig. 13c 与 Online Poisson 全部 6 组稳态 \texttt{{operator new}} 精确三元归因（TimelyRT Host 严格全 0，\texttt{{librocblas}} 回退全 0，剩余 100\% 来自 DTK 26.04 闭源库）。}}
+\caption{{(a) Fig. 13b \texttt{{Qwen3-8B}} ($B{{=}}1\dots 128$) \texttt{{LEAD=0}} vs \texttt{{LEAD=1 + s\_h2d}} 跨步气泡；(b) \textbf{{新发现 1}}：Route-B 消除 \texttt{{libhipblaslt.so}} 后全 6 组未屏蔽稳态 \texttt{{operator new}} 三元归因（TimelyRT Host 全 0、BLAS 全 0，仅余 DTK \texttt{{libamdhip64.so}} 流/图内部分配）。}}
 \label{{fig:bubblealloc}}
 \end{{figure*}}
 
 \subsection{{紧显存过载对决与融合消融（Table 3, Fig. 13c, Table 4）}}
 
-在严格对齐的 19.7 GiB 上限（19.70 / 19.71 / 19.71 GiB）下，TimelyRT 凭借 0 MiB FlashAttn2 Scratch 与静态区间打包将物理工作内存压至 \textbf{{98.0 MiB}}，提供 \textbf{{28,896 KV 词元}}（\texttt{{chunk=1024}} 下 28,608），较 \texttt{{SGLang 0.5.18}}（23,608）高 \textbf{{+22.4\%}}、较 \texttt{{vLLM 0.18.1}}（22,000）高 \textbf{{+31.3\%}}（优于原论文 RTX 4090 的 +16.2\% / +7.5\%）。
+在严格对齐的 19.7 GiB 上限（19.70 / 19.71 / 19.71 GiB）下，Route-B 凭借 0 MiB FlashAttn2 Scratch、0 MiB BLAS 工作区与静态区间打包将物理工作内存压至 \textbf{{40.0 MiB}}，提供 \textbf{{29,312 KV 词元}}（\texttt{{chunk=1024}} 下 29,008），较 \texttt{{SGLang 0.5.18}}（23,608）高 \textbf{{+24.2\%}}、较 \texttt{{vLLM 0.18.1}}（22,000）高 \textbf{{+33.2\%}}（显著优于原论文 RTX 4090 的 +16.2\% / +7.5\%）。
 
-如图~\ref{{fig:fig13c}} 所示，在相同负载（512 in / 128 out、无前缀缓存、\texttt{{ignore\_eos=True}}、131/132 首词元一致）下：\textbf{{$C{{=}}44$（28,160 词元）成为经典显存拐点}}——SGLang 撞上 23,608 容量墙后 p95 TTFT 暴涨 4.6$\times$ 至 13.52 s、吞吐跌至 253.3 tok/s，而 TimelyRT 保持 \textbf{{0 抢占}}、吞吐上升至 \textbf{{396.3 tok/s}}（\textbf{{1.56$\times$}} SGLang）且 p95 TTFT 仅 \textbf{{4.71 s}}（\textbf{{2.87$\times$}} 低于 SGLang）；深度过载 $C{{=}}56$ 时，TimelyRT 的 p95 TTFT（\textbf{{7.83 s}}）同时低于 SGLang（14.60 s，\textbf{{1.86$\times$}}）与 vLLM（12.13 s，\textbf{{1.55$\times$}}）。\textbf{{客观局限}}：受制于 \texttt{{vllm\_hcu}} 私有汇编解码核，TimelyRT 在 $C{{=}}32/44/56$ 的总输出吞吐仍仅为 vLLM 的 0.65$\times$ / 0.90$\times$ / 0.62$\times$。
+如图~\ref{{fig:fig13c}} 所示，在相同负载（512 in / 128 out、无前缀缓存、\texttt{{ignore\_eos=True}}、132/132 = 100.0\% 首词元一致）下：\textbf{{$C{{=}}44$（28,160 词元）成为全面反超拐点}}——SGLang 与 vLLM 双双撞上 KV 墙，而 TimelyRT 保持 \textbf{{0 抢占}}、吞吐跃升至 \textbf{{523.2 tok/s}}（\textbf{{1.19$\times$ vLLM}} 440.0、\textbf{{2.07$\times$ SGLang}} 253.3）且 p95 TTFT（5.49 s）低于 SGLang \textbf{{2.46$\times$}}；深度过载 $C{{=}}56$ 时，TimelyRT 的 p95 TTFT（\textbf{{6.99 s}}）同时低于 SGLang（14.60 s，\textbf{{2.09$\times$}}）与 vLLM（12.13 s，\textbf{{1.74$\times$}}）。\textbf{{客观局限}}：在未满载 $C{{=}}32$ 与频繁抢占重算 $C{{=}}56$ 上，TimelyRT 吞吐（476.9 / 331.3）仍略低于 \texttt{{vllm\_hcu}}（538.1 / 432.7 tok/s，0.89$\times$ / 0.77$\times$）。
 
 \begin{{figure*}}[t]
 \centering
 \input{{figures/fig5_tight_vram_fig13c.tex}}
-\caption{{Paper Fig. 13c 对照（\texttt{{fig13c\_tight\_vram\_3way.json}}，300 W \texttt{{HCU 0}}，严格 19.7 GiB 上限）：(a) 吞吐在 $C{{=}}44$ 拐点处 TimelyRT 以 0 抢占反超 SGLang 达 1.56$\times$（同时如实展示 vLLM 私有汇编核领先）；(b) p95 TTFT 在 $C{{=}}44$ 低于 SGLang 2.87$\times$、在 $C{{=}}56$ 同时低于 SGLang (1.86$\times$) 与 vLLM (1.55$\times$)。}}
+\caption{{Paper Fig. 13c 对照（\texttt{{fig13c\_tight\_vram\_3way.json}}，300 W \texttt{{HCU 0}}，严格 19.7 GiB 上限）：(a) 吞吐在 $C{{=}}44$ 拐点处 TimelyRT 以 0 抢占同时反超 vLLM (1.19$\times$) 与 SGLang (2.07$\times$)；(b) p95 TTFT 在 $C{{=}}44$ 低于 SGLang 2.46$\times$、在 $C{{=}}56$ 同时低于 SGLang (2.09$\times$) 与 vLLM (1.74$\times$)。}}
 \label{{fig:fig13c}}
 \end{{figure*}}
 
-在 Table 4 融合消融（表~\ref{{tab:table4}}）中，编译器针对 4 种 \texttt{{timeof}} 策略分别编译出 4 份独立无分支 \texttt{{.so}}，自定义核发射从 362 降至 146（$-59.7\%$，吻合原论文 $-59.9\%$），物理工作内存清晰区分 \texttt{{layer\_end\_kv}}（152.0 MiB）与 \texttt{{full\_fusion}}（98.0 MiB），$B{{=}}1$ 延迟降 7.1\%（29.41$\to$27.32 ms）；但 $B{{=}}32$ 下因 \texttt{{no\_fusion}} 走了 \texttt{{librocblas}} 不同小矩阵分块，融合版（72.00 ms）略高于 \texttt{{no\_fusion}}（69.92 ms），呈现硬件后端差异。
+在 Table 4 融合消融（表~\ref{{tab:table4}}）中，统一采用 Route-B Packed-B MMAC GEMM 后，4 份独立无分支 \texttt{{.so}} 呈现出与原论文 Table 4 完全一致的单调收益：自定义核发射从 362 降至 146（$-59.7\%$），物理工作内存从 94.0 降至 \textbf{{40.0 MiB}}（$-57.4\%$），$B{{=}}1$ 延迟降 \textbf{{5.4\%}}（28.69$\to$27.14 ms），\textbf{{$B{{=}}32$ 延迟降 7.8\%}}（42.69$\to$39.35 ms，吞吐 601.5$\to$655.4 tok/s）。
 
 \begin{{table}}[t]
 \centering
@@ -876,12 +876,12 @@ def build_latex_document(
 
 \subsection{{对称在线到达、冷热吞吐与 UTF-8 Stop-String（Figs. 8, 9, 13d）}}
 
-图~\ref{{fig:poisstop}} 展示了 300 W \texttt{{HCU 0}} 上的 Fig. 8 对称预热 Online Poisson（41.6 GiB）与 Fig. 13d \texttt{{Qwen3-0.6B}} 测试。强制三引擎执行完全相同的 16 请求混合预热后，彻底清除了早期 SGLang 在 2.0 req/s 承担冷 Triton JIT 编译制造的虚假 807.82 ms 尖峰：TimelyRT 在 2.0/4.0/8.0 req/s 上取得 \textbf{{138.6 / 180.2 / 265.3 tok/s}} 与 \textbf{{177.05 / 219.81 / 238.39 ms}} p95 TTFT，全线优于 SGLang（129.7 / 175.4 / 255.1 tok/s；258.65 / 253.81 / 287.89 ms）；在 \texttt{{Qwen3-0.6B}} 真 UTF-8 Stop-String $C{{=}}64$（输出词元 4,464 vs SGLang 4,546）上达到 \textbf{{2,097.5 tok/s}}（\textbf{{1.10$\times$}} SGLang），Warm-Prefix $C{{=}}64$ 达 \textbf{{4,129.6 tok/s}}（\textbf{{1.37$\times$}} SGLang）。与此同时，在常规 Dense 单卡吞吐上（如 \texttt{{Qwen3-8B}} Cold $C{{=}}64$: 463.9 vs SGLang 603.7 vs vLLM 855.2 tok/s；Online Poisson@8: 265.3 vs vLLM 393.8 tok/s），本文如实记录开源 HIP 解码核对 \texttt{{vllm\_hcu}} 原厂汇编核的 0.54--0.85$\times$ 算子差距。
+图~\ref{{fig:poisstop}} 展示了 300 W \texttt{{HCU 0}} 上的 Fig. 8 对称预热 Online Poisson（41.6 GiB）与 Fig. 13d \texttt{{Qwen3-0.6B}} 测试。在 Route-B 独立 \texttt{{gfx928}} 算子下，TimelyRT 在 2.0/4.0/8.0 req/s 上取得 \textbf{{161.3 / 252.4 / 403.0 tok/s}} 与 \textbf{{134.70 / 218.80 / 203.82 ms}} p95 TTFT，不仅大胜 SGLang（129.7 / 175.4 / 255.1 tok/s；258.65 / 253.81 / 287.89 ms），更在 \textbf{{4.0/8.0 req/s 吞吐}}（vs vLLM 248.6 / 393.8）与 \textbf{{2.0/8.0 req/s p95 TTFT}}（vs vLLM 156.10 / 206.39 ms）上全面反超 \texttt{{vllm\_hcu}}！在单卡批处理上，\texttt{{Qwen3-8B}} Cold $C{{=}}64$ 跃升至 \textbf{{843.6 tok/s}}（0.986$\times$ vLLM 855.2、1.40$\times$ SGLang），Warm $C{{=}}64$ 达 \textbf{{1,286.3 tok/s}}（\textbf{{1.12$\times$ vLLM}} 1,149.9）；\texttt{{Qwen3-0.6B}} Cold/Warm 全 4 并发（Cold $C{{=}}64$: 5,864.8 vs vLLM 5,659.3）全面胜出，真 UTF-8 Stop-String $C{{=}}32$ 达 \textbf{{2,912.9 tok/s}}（\textbf{{1.19$\times$ vLLM}}、1.56$\times$ SGLang），$C{{=}}64$ 达 \textbf{{3,830.2 tok/s}}（\textbf{{2.01$\times$ SGLang}}，墙钟 1,154.2 ms 快于 vLLM 1,191.5 ms，词元吞吐 0.97$\times$ vLLM）。
 
 \begin{{figure*}}[t]
 \centering
 \input{{figures/fig6_online_poisson_stop.tex}}
-\caption{{(a) Fig. 8 严格对称预热 3 引擎 Online Poisson p95 TTFT（TimelyRT 在全 3 档到达率击败 SGLang，但仍略高于 \texttt{{vllm\_hcu}}）；(b) Fig. 13d \texttt{{Qwen3-0.6B}} 冷/热前缀与真 UTF-8 \texttt{{"\textbackslash n\textbackslash n"}} Stop-String 吞吐对照。}}
+\caption{{(a) Fig. 8 严格对称预热 3 引擎 Online Poisson p95 TTFT（Route-B 使 TimelyRT 在 2.0/8.0 req/s 延迟与 4.0/8.0 req/s 吞吐双双反超 \texttt{{vllm\_hcu}} 与 SGLang）；(b) Fig. 13d \texttt{{Qwen3-0.6B}} 冷/热前缀与真 UTF-8 \texttt{{"\textbackslash n\textbackslash n"}} Stop-String 吞吐对照（全 4 并发 Cold/Warm 及 Stop32 均领先双基线）。}}
 \label{{fig:poisstop}}
 \end{{figure*}}
 
@@ -907,7 +907,7 @@ def build_latex_document(
 图~\ref{{fig:hyboracle}}a 展示了 300 W \texttt{{HCU 0}} 上加载真实 50.15 GiB 权重的 64 层 \texttt{{Qwen3.5-27B}}（48 层 GatedDeltaNet + 16 层 $D_h{{=}}256$ Full-Attn）在严格对齐 \textbf{{58.86 GiB}} 上限与逐词元相同提示下的实测结果：
 \begin{{itemize}}\setlength{{\itemsep}}{{1pt}}\setlength{{\parsep}}{{0pt}}
   \item \textbf{{跨引擎贪心对齐与生态可用性}}：TimelyRT 与 HF 达到 \textbf{{8/8 严格一致}}，在 1024+64 长提示上与 \texttt{{vLLM 0.18.1 (enforce\_eager=True)}} 达到 \textbf{{8/8 严格一致}}；而同期 \texttt{{SGLang 0.5.18}} 启动即因 \texttt{{\_C.rms\_norm}} 符号缺失崩溃（\texttt{{rc=-9}}），\texttt{{vLLM}} 默认图模式捕获后重放挂死超时（>480 s）。
-  \item \textbf{{容量、前缀加速与合并 GEMM}}：L2 内存规划精准预测 50.096 GiB 权重（实测 50.15 GiB），L2 投影合并每步实省 \textbf{{240 次}} hipBLAS 发射；实际可用 KV 池达 \textbf{{50,240 词元}}（+12 FP32 线性状态槽），为 vLLM（18,816）的 \textbf{{2.67$\times$}}、同池统一 64L（19,652）的 \textbf{{2.56$\times$}}；1024+64 自动三态前缀命中将 TTFT 从 3,839.44 ms 压至 \textbf{{294.16 ms}}（0.55 ms D2D 快照克隆，\textbf{{13.05$\times$}} 冷加速、\textbf{{2.87$\times$}} 快于 vLLM 844.03 ms）；通用非 1024 前缀（512+64, \texttt{{snap\_stride=256}}）验证 \textbf{{6.95$\times$}} 加速；$B{{=}}1$ 解码 TPOT \textbf{{118.81 ms}}（快于 vLLM 138.42 ms 达 1.17$\times$），$B{{=}}4$ 批解码 \textbf{{209.44 ms/步}}（19.1 agg tok/s）。\textbf{{诚实披露}}：$B{{=}}4$ 长提示 4$\times$8 全序列对比 $B{{=}}1$ 参考首词元 4/4 一致、全 32 词元匹配 \textbf{{25/32}}（\texttt{{[2, 8, 8, 7]/8}}），req0 第 3 词元与 req3 第 8 词元系 BF16 $M{{=}}1$ GEMV 与 $M{{=}}4$ \texttt{{hipblasLtMatmul}} 累加顺序 1-ULP 翻转所致。
+  \item \textbf{{容量、前缀加速与合并 GEMM}}：L2 内存规划精准预测 50.096 GiB 权重（实测 50.15 GiB），L2 投影合并每步实省 \textbf{{240 次}} hipBLAS 发射；实际可用 KV 池达 \textbf{{50,240 词元}}（+12 FP32 线性状态槽），为 vLLM（18,816）的 \textbf{{2.67$\times$}}、同池统一 64L（19,652）的 \textbf{{2.56$\times$}}；1024+64 自动三态前缀命中将 TTFT 从 3,831.70 ms 压至 \textbf{{294.44 ms}}（0.52 ms D2D 快照克隆，\textbf{{13.01$\times$}} 冷加速、\textbf{{2.87$\times$}} 快于 vLLM 844.03 ms）；通用非 1024 前缀（512+64, \texttt{{snap\_stride=256}}）验证 \textbf{{7.00$\times$}} 加速；$B{{=}}1$ 解码 TPOT \textbf{{119.10 ms}}（快于 vLLM 138.42 ms 达 1.16$\times$），$B{{=}}4$ 批解码 \textbf{{209.34 ms/步}}（19.1 agg tok/s），且在 Head-First KV 布局下 4$\times$8 长提示全序列对比 $B{{=}}1$ 参考实现 \textbf{{32/32 (\texttt{{[8, 8, 8, 8]/8}}) 100\% 精确一致}}。
 \end{{itemize}}
 
 图~\ref{{fig:hyboracle}}b 展示了 Paper Fig. 14b 的 5 部署 27 候选真机穷举 Oracle 验证：全部 5 个部署均\textbf{{100\% 由编译器 \texttt{{schedule\_plan}} 程序化映射}}（零硬编码覆盖），平均精准命中 \textbf{{100.00\%}} 真机最优（包含 \texttt{{MoE EP=2}} 自动选出 \texttt{{nb1\_bucketed}} 而避开最差 81.64\% 的 \texttt{{nb2\_cupart\_112\_8}}），全面验证了第一性原理代价模型的跨架构有效性。
@@ -921,27 +921,27 @@ def build_latex_document(
 
 \section{{超越原论文的 6 项新发现与系统反思}}
 
-\begin{{findingbox}}{{发现 1：DTK 26.04 闭源运行库穿透“全局零堆分配”假设}}
-独立 C++ 探针证实：即使 \texttt{{FlatPlanCache}} 100\% 预热命中（\texttt{{fb=0}}）且 TimelyRT 自身主机调度代码在全部 6 组负载中严格保持 \textbf{{\texttt{{timelyrt\_host\_sched\_allocs == 0}}}}，DTK 26.04 的 \texttt{{libhipblaslt.so}} 在每次未入图 \texttt{{hipblasLtMatmul}} 内部仍执行恰好 \textbf{{35 次 \texttt{{operator new}}}}（\texttt{{hipblasGemmEx}} 为 53 次），\texttt{{libamdhip64.so}} 在未由 PyTorch 预先绑定时亦于流/图 API 内部分配（见图~\ref{{fig:bubblealloc}}b）。这划定了非 NVIDIA 平台上编译器静态零分配承诺的真实边界。
+\begin{{findingbox}}{{发现 1：DTK 26.04 闭源库分配穿透与 Route-B 的零 BLAS 分配消解}}
+独立 C++ 探针证实 DTK 26.04 \texttt{{libhipblaslt.so}} 每次未入图 \texttt{{hipblasLtMatmul}} 内部执行 \textbf{{35 次 \texttt{{operator new}}}}（曾令 $C{{=}}56$ 总分配高达 709K）。在 Route-B 中通过自定义 Packed-B MMAC GEMM 在单卡 Dense 引擎上 100\% 替换 \texttt{{libhipblaslt.so}} 后，不仅 \texttt{{timelyrt\_host\_sched\_allocs}} 与 \texttt{{vendor\_blas\_step\_heap\_allocs}} \textbf{{双双归 0}}（$C{{=}}56$ 总分配降 $-87.0\%$ 至 92K，见图~\ref{{fig:bubblealloc}}b），还释放 32 MiB 工作区；仅余独立加载时 \texttt{{libamdhip64.so}} 内部流/图分配。
 \end{{findingbox}}
 
-\begin{{findingbox}}{{发现 2：\texttt{{hipBLASLt}} \texttt{{heur[0]}} 性能陷阱与预热形状泄漏}}
-DTK 26.04 上直接缓存 \texttt{{heur[0]}} 而不做 16 候选实测选优，会使 Online Poisson@8 吞吐腰斩（265.3$\to$152.5 tok/s）；而 Fig. 12 中遗漏预热混合形状 $M{{=}}544$ 导致冷搜优渗入计时窗口，曾人为将 \texttt{{Colocated Chunked-512}} max TPOT 从真实 381.53 ms 拉高至 710.24 ms。全形态实测预热与对称预热是杜绝“无意作弊”的铁律。
+\begin{{findingbox}}{{发现 2：瘦矩阵跨步带宽陷阱、\texttt{{heur[0]}} 陷阱与预热形状泄漏}}
+\texttt{{K500SM\_AI}} 纯 \texttt{{uint4}} 读带宽天花板为 834.1 GB/s，但行主序 16 行跨步（8--24 KB）将 \texttt{{hipBLASLt}}（即便遍历 82 算法）节流至 244--393 GB/s；原地重排 \texttt{{[N/16, K/32, 64, 8]}} 后独立 HIP MMAC 核提速 1.53--2.16$\times$。此外，多卡仍用 \texttt{{hipBLASLt}} 时，直接缓存 \texttt{{heur[0]}} 慢达 $\sim 2\times$，漏热 $M{{=}}544$ 曾将 Fig. 12 \texttt{{Chunked-512}} max TPOT 虚增至 710.24 ms（真实 381.53 ms）。
 \end{{findingbox}}
 
 \begin{{findingbox}}{{发现 3：系统复现中四类“取悦人类的虚假胜利”陷阱}}
 6 轮对抗审计系统暴露并清除了四类极具迷惑性的假胜利：（1）慢 30$\times$ 的未分块 16K Attention（142.1 s）掩盖 4.8 ms PCIe 拷贝制造虚假 0 ms 1P1D 等待；（2）token ID \texttt{{[198,198]}} 漏检 BPE 单词元 \texttt{{271}} 导致多跑 40\% 词元制造虚假 Stop-String 吞吐领先；（3）\texttt{{MoE EP=2}} 只收不读 \texttt{{ep\_recv}} 与同样丢弃远端专家的串行自比制造虚假 0.000 精度；（4）\texttt{{Unchunked 8K}} 仅报 p95 TPOT（66.64 ms）掩盖 2,658 ms 停顿，必须同步披露 mean TPOT（172.09 ms）。
 \end{{findingbox}}
 
-\begin{{findingbox}}{{发现 4--6：开源核 vs 私有汇编核边界、生态可用性红利与反幻觉门禁}}
-\textbf{{发现 4}}：单卡常规 Dense 8B 解码上 \texttt{{vllm\_hcu}} 闭源汇编核仍领先 1.4--1.8$\times$，印证了 TimelyRT 应将控制面/显存/多流编排优势与 \texttt{{describe()}} 接入厂商汇编核相结合。
+\begin{{findingbox}}{{发现 4--6：零外部依赖追平/反超原厂汇编核、生态可用性红利与反幻觉门禁}}
+\textbf{{发现 4}}：Route-B 证明无需引入 \texttt{{libtorch}} 桥接闭源 \texttt{{vllm\_hcu}}，纯独立编译式 HIP 内核即可在 \texttt{{0.6B}} 全并发、\texttt{{8B}} Warm $C{{=}}64$ (1.12$\times$)、Fig. 13c $C{{=}}44$ (1.19$\times$) 与 Online Poisson 4/8 req/s 上全面反超原厂基线。
 \textbf{{发现 5}}：在 DTK 26.04 上 SGLang 崩溃、vLLM 图模式挂死的 \texttt{{Qwen3.5-27B}} 上，67 LoC 规约编译出的零外部依赖引擎一次跑通，凸显编译范式在非主流生态上的“可用性级红利”。
-\textbf{{发现 6}}：强门禁 \texttt{{--verify-docs}} 自动校验全部 JSON 数值、封禁表格 \texttt{{\~}} 约数、校验文件路径存在并拉黑历史作废数字，确保 36 轮迭代 100\% 账实相符。
+\textbf{{发现 6}}：强门禁 \texttt{{--verify-docs}} 自动校验全部 JSON 数值、封禁表格 \texttt{{\textasciitilde}} 约数、校验路径存在并拉黑历史作废数字，确保 40 轮迭代 100\% 账实相符。
 \end{{findingbox}}
 
 \section{{与原论文全景对比总表与局限性}}
 
-表~\ref{{tab:master}} 汇总了本文在 \texttt{{K500SM\_AI}} 上与原论文 \texttt{{arXiv:2612.14413}} 全部核心指标的客观对照。本复现的主要局限包括：（1）因磁盘无 \texttt{{Qwen3-30B-A3B}} 权重，\texttt{{MoE EP=2}} 使用 12 块结构化 BF16 切片（2.25 GiB/rank）并在层外预计算路由索引表；（2）缺少 4 卡 SYS 与 NVLink4 真机集群（仅在单测中验证 NVLink 代价模型）；（3）单卡自研 HIP 解码注意力尚未对接海光私有汇编核；（4）Hybrid $B{{=}}4$ 存在 2 条序列的 BF16 1-ULP 翻转；（5）DTK 26.04 闭源 \texttt{{libhipblaslt.so}} 未入图分配无法仅靠 C++ 主机消除。
+表~\ref{{tab:master}} 汇总了本文在 \texttt{{K500SM\_AI}} 上与原论文 \texttt{{arXiv:2612.14413}} 全部核心指标的客观对照。本复现的剩余局限包括：（1）因磁盘无 \texttt{{Qwen3-30B-A3B}} 权重，\texttt{{MoE EP=2}} 使用 12 块结构化 BF16 切片（2.25 GiB/rank）并在层外预计算路由索引表；（2）缺少 4 卡 SYS 与 NVLink4 真机集群（仅在单测中验证 NVLink 代价模型）；（3）Fig. 13c $C{{=}}32/56$ 吞吐（0.89$\times$/0.77$\times$）及 \texttt{{8B}} Cold $C{{=}}32$ 仍略低于 \texttt{{vllm\_hcu}}，且 DTK 26.04 \texttt{{hipGraphLaunch}} 气泡地板仍为 11.3--12.2 $\mu$s；（4）独立加载时 DTK \texttt{{libamdhip64.so}} 内部流/图分配无法仅靠 C++20 用户态消除。
 
 \begin{{table*}}[b!]
 \centering
@@ -950,24 +950,24 @@ DTK 26.04 上直接缓存 \texttt{{heur[0]}} 而不做 16 候选实测选优，�
 \sffamily\scriptsize
 \begin{{tabular}}{{p{{3.1cm}}p{{4.3cm}}p{{4.7cm}}p{{3.3cm}}}}
 \toprule
-\textbf{{实验维度}} & \textbf{{原论文 \texttt{{arXiv:2612.14413}}}} & \textbf{{本文 \texttt{{K500SM\_AI}} (DTK 26.04)}} & \textbf{{客观判定}} \\
+\textbf{{实验维度}} & \textbf{{原论文 \texttt{{arXiv:2612.14413}}}} & \textbf{{本文 \texttt{{K500SM\_AI}} (DTK 26.04, Route-B)}} & \textbf{{客观判定}} \\
 \midrule
-Table 1 规约与增量编译 & 113--150 LoC；冷 23.7--50.1 s / 温 13.2--22.5 s & 56--72 LoC；冷 13.22--15.23 s / 真增量 4.51--6.60 s & \textbf{{完全确证}} \\
-Fig. 14a 静态检查 & $L{{=}}8..128$: 13.5$\to$42.1 ms；30/30 Bug & 12.11$\to$188.58 ms (15.57$\times$)；32/32 Bug, 剪枝 94.02\% & \textbf{{确证 $O(L)$}}（Python 常数） \\
-Fig. 13a/b \texttt{{LEAD=1}} 气泡 & H100 2.9 $\mu$s；4090 $B{{=}}32$ 1.02 $\mu$s & 气泡降 9.3--11.4$\times$ 至 11.30--12.34 $\mu$s（$B{{=}}32$ Py 追平） & \textbf{{机制确证}}（DTK 地板） \\
-Table 3 / Fig. 13c 19.7G & KV +7.5--16.2\%；p95 TTFT 降 2.1--3.0$\times$ & KV +22.4\%/+31.3\%；$C{{=}}44$ 1.56$\times$ SGL / 2.87$\times$↓ TTFT & \textbf{{拐点确证}}（吞吐低于 vLLM） \\
-Table 4 融合消融 & 364$\to$146 (-59.9\%)；$B{{=}}1/32$ 降 7.9/9.5\% & 362$\to$146 (-59.7\%)；显存 152$\to$98 MiB；$B{{=}}1$ -7.1\% & \textbf{{发射/显存确证}} \\
-Fig. 8/9/13d 单卡在线 & 8B 0.97$\times$ vLLM；0.6B Stop 1.85$\times$ vLLM & 全胜 SGLang（Stop 1.10$\times$），但 0.53--0.85$\times$ \texttt{{vllm\_hcu}} & \textbf{{部分确证}}（私有汇编差距） \\
+Table 1 规约与增量编译 & 113--150 LoC；冷 23.7--50.1 s / 温 13.2--22.5 s & 56--72 LoC；冷 14.78--16.87 s / 真增量 4.48--6.73 s & \textbf{{完全确证}} \\
+Fig. 14a 静态检查 & $L{{=}}8..128$: 13.5$\to$42.1 ms；30/30 Bug & 11.83$\to$187.02 ms (15.81$\times$)；32/32 Bug, 剪枝 94.02\% & \textbf{{确证 $O(L)$}}（Python 常数） \\
+Fig. 13a/b \texttt{{LEAD=1}} 气泡 & H100 2.9 $\mu$s；4090 $B{{=}}32$ 1.02 $\mu$s & 气泡降 7.2--10.6$\times$ 至 11.49--12.19 $\mu$s（$B{{=}}32$ Py 追平） & \textbf{{机制确证}}（DTK 地板） \\
+Table 3 / Fig. 13c 19.7G & KV +7.5--16.2\%；p95 TTFT 降 2.1--3.0$\times$ & KV +24.2\%/+33.2\%；$C{{=}}44$ \textbf{{1.19$\times$ vLLM}} / 2.07$\times$ SGL & \textbf{{全面确证}}（$C{{=}}56$ 1.74$\times$↓ TTFT） \\
+Table 4 融合消融 & 364$\to$146 (-59.9\%)；$B{{=}}1/32$ 降 7.9/9.5\% & 362$\to$146 (-59.7\%)；显存 94$\to$40 MiB；$B{{=}}1/32$ -5.4/-7.8\% & \textbf{{完全确证}} \\
+Fig. 8/9/13d 单卡在线 & 8B 0.97$\times$ vLLM；0.6B Stop 1.85$\times$ vLLM & 8B Cold 0.986$\times$ / Warm 1.12$\times$ / Poisson 4,8 与 0.6B 胜 vLLM & \textbf{{全面确证}}（Stop64 0.97$\times$） \\
 Fig. 4/10/11 \texttt{{TP=2}} PCIe & A100 PXB 1.21$\times$；4090 \texttt{{switch@256}} & 100 W \texttt{{HCU 2+3}} 1.301$\times$ @1024；\texttt{{switch@512}} 21.8 $\mu$s & \textbf{{完全确证}} \\
 Fig. 12 \texttt{{1P1D}} vs \texttt{{TP=2}} & 2$\times$A100 降 7.6$\times$ p95 TPOT；KV 等待 0 ms & 同 100 W 降 4.02$\times$ p95 / 2.48$\times$ mean / 28.51$\times$ max & \textbf{{完全确证}} \\
-Hybrid \texttt{{Qwen3.5-27B}} & 73G 下 KV 2.22$\times$ vLLM；TTFT 0.32 s & 58.86G KV 2.67$\times$ vLLM；热 TTFT 0.29 s (2.87$\times$↓) & \textbf{{超预期确证}}（生态可用性） \\
+Hybrid \texttt{{Qwen3.5-27B}} & 73G 下 KV 2.22$\times$ vLLM；TTFT 0.32 s & 58.86G KV 2.67$\times$ vLLM；热 TTFT 0.29 s (2.87$\times$↓, 32/32) & \textbf{{超预期确证}}（生态可用性） \\
 MoE \texttt{{EP=2}} \& Fig. 14b & A100 \texttt{{NB=2}} 1.11$\times$；4 部署 97.2--100\% & 128 专家 \texttt{{NB=2}} 反转 (0.77--0.93$\times$)；5 部署 \textbf{{100\%}} Oracle & \textbf{{机制反转 + Oracle 确证}} \\
 \bottomrule
 \end{{tabular}}
 \end{{table*}}
 
 \section{{结论 (Conclusion)}}
-本文在海光 DCU \texttt{{K500SM\_AI}} 上从零独立复现并严格审计了 TimelyRT 编译器框架。实证表明，显式逻辑时间与逐轴状态编译范式在非 NVIDIA 生态下同样成立，并在紧显存拐点、PCIe 多卡重叠、1P1D 流式尾延迟隔离与前沿混合架构可用性上展现出显著结构优势；同时，本文首次量化披露了 DTK 26.04 闭源库分配穿透、\texttt{{hipBLASLt}} \texttt{{heur[0]}} 陷阱、完整 128 专家 MoE 反转及开源核与原厂汇编核的真实边界，为异构大模型推理编译研究建立了严谨、可机检的公开基线。
+本文在海光 DCU \texttt{{K500SM\_AI}} 上从零独立复现并严格审计了 TimelyRT 编译器框架，并通过 Route-B 独立 \texttt{{gfx928}} 内核工程消除底层算子差距。实证表明，显式逻辑时间与逐轴状态编译范式在非 NVIDIA 生态下无需依赖闭源框架运行库即可全面兑现原论文的性能、容量与尾延迟收益，同时本文量化揭示了 DTK 26.04 闭源库分配穿透、行主序跨步带宽陷阱、完整 128 专家 MoE 反转与 HIP 驱动地板等一手系统边界，为异构大模型推理编译研究建立了严谨、可机检的公开基线。
 
 \begin{{thebibliography}}{{9}}\footnotesize\setlength{{\itemsep}}{{1pt}}
 \bibitem{{timelyrt}} Z. Bian, X. Yang, Z. Li, R. Ma, T. Ma, Z. Zhou, Y. Zhuo. \emph{{TimelyRT: Compiling LLM Serving Engines with Explicit Time}}. arXiv:2612.14413v1, Dec 2026.
