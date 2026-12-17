@@ -1432,9 +1432,10 @@ void timely_1p1d_prefill_and_transfer_g(
     int64_t lkv = (int64_t)np.num_kv_blocks * CFG_BLOCK_SIZE * CFG_HK * CFG_DH;
     float sm_scale = 1.0f / sqrtf((float)CFG_DH);
 
+    int step_chunk_cap = (np.max_toks / CFG_BLOCK_SIZE) * CFG_BLOCK_SIZE;
     TIMELY_HIP_CHECK(hipEventRecord(h->ev_pre_start, np.s_comp));
-    for (int off = 0; off < S; off += np.max_toks) {{
-        int chunk = std::min(np.max_toks, S - off);
+    for (int off = 0; off < S; off += step_chunk_cap) {{
+        int chunk = std::min(step_chunk_cap, S - off);
         bool is_last_chunk = (off + chunk == S);
         std::vector<int32_t> pos(chunk), sl(chunk), ri(chunk, 0);
         for (int i = 0; i < chunk; ++i) {{ pos[i] = off + i; sl[i] = off + i; }}
@@ -1448,8 +1449,14 @@ void timely_1p1d_prefill_and_transfer_g(
         hipLaunchKernelGGL(timely_rms_norm_bf16, dim3(chunk), dim3(BLOCK_THREADS), 0, np.s_comp,
             np.act_hidden, np.layers[0].in_norm, np.act_norm, chunk, CFG_D, CFG_RMS_EPS);
 
-        size_t chunk_kv_bytes = (size_t)chunk * CFG_HK * CFG_DH * 2ULL;
-        size_t chunk_kv_off = (size_t)off * CFG_HK * CFG_DH;
+        // Page-aligned transfer for Head-First KV layout [phys_blk, Hk, block_size, Dh]:
+        // Tail partial pages store kh=1..Hk-1 at offsets beyond (S * Hk * Dh), so always copy whole physical pages.
+        int start_page = off / CFG_BLOCK_SIZE;
+        int end_page = (off + chunk + CFG_BLOCK_SIZE - 1) / CFG_BLOCK_SIZE;
+        int chunk_pages = end_page - start_page;
+        size_t page_elems = (size_t)CFG_BLOCK_SIZE * CFG_HK * CFG_DH;
+        size_t chunk_kv_off = (size_t)start_page * page_elems;
+        size_t chunk_kv_bytes = (size_t)chunk_pages * page_elems * sizeof(hip_bfloat16);
 
         for (int l = 0; l < CFG_L; ++l) {{
             const auto& lw = np.layers[l];
@@ -1506,7 +1513,8 @@ void timely_1p1d_prefill_and_transfer_g(
     TIMELY_HIP_CHECK(hipEventRecord(h->ev_pre_end, np.s_comp));
     if (!stream_mode) {{
         TIMELY_HIP_CHECK(hipStreamWaitEvent(np.s_tx, h->ev_pre_end, 0));
-        size_t total_layer_kv = (size_t)S * CFG_HK * CFG_DH * 2ULL;
+        int total_pages = (S + CFG_BLOCK_SIZE - 1) / CFG_BLOCK_SIZE;
+        size_t total_layer_kv = (size_t)total_pages * (size_t)CFG_BLOCK_SIZE * CFG_HK * CFG_DH * sizeof(hip_bfloat16);
         for (int l = 0; l < CFG_L; ++l) {{
             hip_bfloat16* kl_p = np.d_k_cache + (int64_t)l * lkv;
             hip_bfloat16* vl_p = np.d_v_cache + (int64_t)l * lkv;

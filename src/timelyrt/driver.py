@@ -105,7 +105,9 @@ def _emit_separate_kernel_bridge(hip_src: str) -> Tuple[str, str]:
         kernels.append((kname, ", ".join(decl_parts), ", ".join(arg_names)))
 
     has_flash = "timely_run_flash_prefill_gqa_bf16" in hip_src
+    has_flash_batched = "timely_run_flash_prefill_gqa_batched_bf16" in hip_src
     has_packed_gemm = "timely_run_packed_mmac_gemm_bf16" in hip_src
+    has_packed_gate_up_silu = "timely_run_packed_gate_up_silu_bf16" in hip_src
     has_gqa_decode = "timely_run_paged_gqa_decode_bf16" in hip_src
 
     tu_lines = [
@@ -157,6 +159,29 @@ def _emit_separate_kernel_bridge(hip_src: str) -> Tuple[str, str]:
         )
         api_lines.append('}')
 
+    if has_flash_batched:
+        fb_sig = (
+            "hipStream_t stream, const hip_bfloat16* q_in, const hip_bfloat16* k_cache_layer, "
+            "const hip_bfloat16* v_cache_layer, const int32_t* block_tables, const int32_t* seg_meta, "
+            "hip_bfloat16* o_out, int num_segs, int max_seg_toks, int max_blocks_per_req, "
+            "int Hq, int Hk, int Dh, int block_size, float sm_scale"
+        )
+        tu_lines.append(f'void timely_run_flash_prefill_gqa_batched_bf16_api({fb_sig}) {{')
+        tu_lines.append(
+            '    timely_run_flash_prefill_gqa_batched_bf16('
+            'stream, q_in, k_cache_layer, v_cache_layer, block_tables, seg_meta, o_out, '
+            'num_segs, max_seg_toks, max_blocks_per_req, Hq, Hk, Dh, block_size, sm_scale);'
+        )
+        tu_lines.append('}')
+        api_lines.append(f'void timely_run_flash_prefill_gqa_batched_bf16_api({fb_sig});')
+        api_lines.append(f'inline void timely_run_flash_prefill_gqa_batched_bf16({fb_sig}) {{')
+        api_lines.append(
+            '    timely_run_flash_prefill_gqa_batched_bf16_api('
+            'stream, q_in, k_cache_layer, v_cache_layer, block_tables, seg_meta, o_out, '
+            'num_segs, max_seg_toks, max_blocks_per_req, Hq, Hk, Dh, block_size, sm_scale);'
+        )
+        api_lines.append('}')
+
     if has_packed_gemm:
         pgemm_sig = (
             "hipStream_t stream, const hip_bfloat16* A, const hip_bfloat16* B_pack, "
@@ -170,26 +195,49 @@ def _emit_separate_kernel_bridge(hip_src: str) -> Tuple[str, str]:
         api_lines.append('    timely_run_packed_mmac_gemm_bf16_api(stream, A, B_pack, C, M, N, K);')
         api_lines.append('}')
 
+    if has_packed_gate_up_silu:
+        pgus_sig = (
+            "hipStream_t stream, const hip_bfloat16* A, const hip_bfloat16* B_gate_pack, "
+            "const hip_bfloat16* B_up_pack, hip_bfloat16* C, int M, int I, int K"
+        )
+        tu_lines.append(f'void timely_run_packed_gate_up_silu_bf16_api({pgus_sig}) {{')
+        tu_lines.append('    timely_run_packed_gate_up_silu_bf16(stream, A, B_gate_pack, B_up_pack, C, M, I, K);')
+        tu_lines.append('}')
+        api_lines.append(f'void timely_run_packed_gate_up_silu_bf16_api({pgus_sig});')
+        api_lines.append(f'inline void timely_run_packed_gate_up_silu_bf16({pgus_sig}) {{')
+        api_lines.append('    timely_run_packed_gate_up_silu_bf16_api(stream, A, B_gate_pack, B_up_pack, C, M, I, K);')
+        api_lines.append('}')
+
     if has_gqa_decode:
-        dec_sig = (
+        dec_sig_tu = (
             "hipStream_t stream, const hip_bfloat16* q, const hip_bfloat16* k_cache_layer, "
             "const hip_bfloat16* v_cache_layer, const int32_t* block_tables, "
             "const int32_t* token_req_idx, const int32_t* positions, hip_bfloat16* out, "
-            "int num_tokens, int Hq, int Hk, int Dh, int block_size, int max_blocks_per_req, float sm_scale"
+            "int num_tokens, int Hq, int Hk, int Dh, int block_size, int max_blocks_per_req, float sm_scale, "
+            "float* splitk_part_o, float* splitk_part_ml, int splitk_max_tok_splits"
         )
-        tu_lines.append(f'void timely_run_paged_gqa_decode_bf16_api({dec_sig}) {{')
+        dec_sig_api = (
+            "hipStream_t stream, const hip_bfloat16* q, const hip_bfloat16* k_cache_layer, "
+            "const hip_bfloat16* v_cache_layer, const int32_t* block_tables, "
+            "const int32_t* token_req_idx, const int32_t* positions, hip_bfloat16* out, "
+            "int num_tokens, int Hq, int Hk, int Dh, int block_size, int max_blocks_per_req, float sm_scale, "
+            "float* splitk_part_o = nullptr, float* splitk_part_ml = nullptr, int splitk_max_tok_splits = 0"
+        )
+        tu_lines.append(f'void timely_run_paged_gqa_decode_bf16_api({dec_sig_tu}) {{')
         tu_lines.append(
             '    timely_run_paged_gqa_decode_bf16('
             'stream, q, k_cache_layer, v_cache_layer, block_tables, token_req_idx, positions, '
-            'out, num_tokens, Hq, Hk, Dh, block_size, max_blocks_per_req, sm_scale);'
+            'out, num_tokens, Hq, Hk, Dh, block_size, max_blocks_per_req, sm_scale, '
+            'splitk_part_o, splitk_part_ml, splitk_max_tok_splits);'
         )
         tu_lines.append('}')
-        api_lines.append(f'void timely_run_paged_gqa_decode_bf16_api({dec_sig});')
-        api_lines.append(f'inline void timely_run_paged_gqa_decode_bf16({dec_sig}) {{')
+        api_lines.append(f'void timely_run_paged_gqa_decode_bf16_api({dec_sig_tu});')
+        api_lines.append(f'inline void timely_run_paged_gqa_decode_bf16({dec_sig_api}) {{')
         api_lines.append(
             '    timely_run_paged_gqa_decode_bf16_api('
             'stream, q, k_cache_layer, v_cache_layer, block_tables, token_req_idx, positions, '
-            'out, num_tokens, Hq, Hk, Dh, block_size, max_blocks_per_req, sm_scale);'
+            'out, num_tokens, Hq, Hk, Dh, block_size, max_blocks_per_req, sm_scale, '
+            'splitk_part_o, splitk_part_ml, splitk_max_tok_splits);'
         )
         api_lines.append('}')
 
@@ -475,6 +523,7 @@ def compile_specs(
             "weights_gib": round(mp.weights_bytes / 1024**3, 3) if mp else 0.0,
             "scratch_shared_mib": round(mp.scratch_shared_bytes / 1024**2, 2) if mp else 0.0,
             "scratch_unshared_mib": round(mp.scratch_unshared_bytes / 1024**2, 2) if mp else 0.0,
+            "workspace_mib": round(mp.workspace_bytes / 1024**2, 2) if mp else 0.0,
             "kv_capacity_tokens": mp.kv_capacity_tokens if mp else 0,
             "h2d_copies_per_step": mp.h2d_copies_per_step if mp else 1,
         },

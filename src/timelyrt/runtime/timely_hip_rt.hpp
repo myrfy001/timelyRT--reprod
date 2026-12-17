@@ -258,6 +258,36 @@ public:
         return dptr;
     }
 
+    /* Load [gate, up] interleaved by tile_rows (e.g. 16) into [2*I, K] device tensor!
+     * Eliminates 96 MiB HBM bank-aliasing conflicts between gate_proj and up_proj on K500SM. */
+    void* load_interleaved_tile_rows_to_device(
+        const std::string& gate_name, const std::string& up_name, int tile_rows, uint64_t row_bytes, uint64_t& total_bytes_out
+    ) const {
+        auto it_g = entries.find(gate_name);
+        auto it_u = entries.find(up_name);
+        if (it_g == entries.end() || it_u == entries.end()) {
+            throw std::runtime_error("Missing gate/up weight: " + gate_name + ", " + up_name);
+        }
+        uint64_t half_b = it_g->second.nbytes;
+        if (it_u->second.nbytes != half_b) {
+            throw std::runtime_error("Gate/Up byte mismatch: " + gate_name);
+        }
+        total_bytes_out = half_b * 2ULL;
+        std::vector<uint8_t> hg(half_b), hu(half_b), hout(total_bytes_out);
+        load_to_host(gate_name, hg.data(), half_b);
+        load_to_host(up_name, hu.data(), half_b);
+        uint64_t tile_b = (uint64_t)tile_rows * row_bytes;
+        uint64_t num_tiles = half_b / tile_b;
+        for (uint64_t t = 0; t < num_tiles; ++t) {
+            std::memcpy(hout.data() + (t * 2ULL) * tile_b, hg.data() + t * tile_b, tile_b);
+            std::memcpy(hout.data() + (t * 2ULL + 1ULL) * tile_b, hu.data() + t * tile_b, tile_b);
+        }
+        void* dptr = nullptr;
+        TIMELY_HIP_CHECK(hipMalloc(&dptr, total_bytes_out));
+        TIMELY_HIP_CHECK(hipMemcpy(dptr, hout.data(), total_bytes_out, hipMemcpyHostToDevice));
+        return dptr;
+    }
+
     /* Load TP-sharded rows [out/tp, K] (column-parallel Linear: Q/K/V/Gate/Up) for rank in [0, tp). */
     void* load_merged_col_shards_to_device(
         const std::vector<std::string>& names, int tp_rank, int tp_size, uint64_t& total_bytes_out

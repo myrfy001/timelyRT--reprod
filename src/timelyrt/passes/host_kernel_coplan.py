@@ -110,23 +110,45 @@ def run_host_kernel_coplan(l2: L2Module, *, hbm_cap_bytes: int | None = None) ->
         weights_bytes = L * layer_w + embed_w
 
     # 3. Build temporary activation scratch buffers with exact [birth, death] lifetimes
+    #    When Route-B fused Packed-B GateUp+SiLU*Mul is active (single-DCU dense, 0B BLAS ws,
+    #    merged gate_up_proj + silu_mul), the [T, 2*I] `act_gate_up` intermediate is eliminated!
     max_toks = aligned_chunk
+    layer0_ops = l2.layer_blocks[0].ops if l2.layer_blocks else []
+    op_names_l0 = {op.op_name for op in layer0_ops}
+    fused_gate_up_silu = (
+        descs["gemm"].workspace_bytes == 0
+        and tp == 1
+        and "gate_up_proj" in op_names_l0
+        and "silu_mul" in op_names_l0
+        and (I % 16 == 0)
+        and (D % 32 == 0)
+    )
     scratch_bufs: List[L2Buffer] = [
         L2Buffer("act_hidden", "bf16", max_toks * D * dtype_bytes, "hbm_scratch", 1, birth_phase=0, death_phase=10),
         L2Buffer("act_norm", "bf16", max_toks * D * dtype_bytes, "hbm_scratch", 1, birth_phase=1, death_phase=3),
         L2Buffer("act_qkv", "bf16", max_toks * (Hq + 2 * Hk) * Dh * dtype_bytes // tp, "hbm_scratch", 1, birth_phase=2, death_phase=5),
         L2Buffer("act_attn_out", "bf16", max_toks * Hq * Dh * dtype_bytes // tp, "hbm_scratch", 1, birth_phase=4, death_phase=6),
         L2Buffer("act_proj_out", "bf16", max_toks * D * dtype_bytes, "hbm_scratch", 1, birth_phase=5, death_phase=7),
-        L2Buffer("act_gate_up", "bf16", max_toks * 2 * (I // tp) * dtype_bytes, "hbm_scratch", 1, birth_phase=7, death_phase=9),
-        L2Buffer("act_silu", "bf16", max_toks * (I // tp) * dtype_bytes, "hbm_scratch", 1, birth_phase=8, death_phase=10),
-        L2Buffer("act_logits", "bf16", int(c.get("R", 64)) * V * dtype_bytes, "hbm_scratch", 1, birth_phase=10, death_phase=12),
     ]
+    if fused_gate_up_silu:
+        scratch_bufs.extend([
+            L2Buffer("act_silu", "bf16", max_toks * (I // tp) * dtype_bytes, "hbm_scratch", 1, birth_phase=7, death_phase=9),
+            L2Buffer("act_down_out", "bf16", max_toks * D * dtype_bytes, "hbm_scratch", 1, birth_phase=9, death_phase=10),
+        ])
+    else:
+        scratch_bufs.extend([
+            L2Buffer("act_gate_up", "bf16", max_toks * 2 * (I // tp) * dtype_bytes, "hbm_scratch", 1, birth_phase=7, death_phase=9),
+            L2Buffer("act_silu", "bf16", max_toks * (I // tp) * dtype_bytes, "hbm_scratch", 1, birth_phase=8, death_phase=10),
+        ])
+    scratch_bufs.append(
+        L2Buffer("act_logits", "bf16", int(c.get("R", 64)) * V * dtype_bytes, "hbm_scratch", 1, birth_phase=10, death_phase=12)
+    )
     scratch_unshared, scratch_shared = _pack_scratch_intervals(scratch_bufs)
     for b in scratch_bufs:
         l2.buffers[b.name] = b
 
-    # 4. Bounded hipBLAS / attention workspace & HIP Graph pool
-    workspace_bytes = max(descs["gemm"].workspace_bytes, descs["attn"].workspace_bytes)
+    # 4. Bounded GEMM / Split-K attention workspace & HIP Graph pool (synced with backend `describe()`)
+    workspace_bytes = descs["gemm"].workspace_bytes + descs["attn"].workspace_bytes
     hip_graph_pool_bytes = 32 * 1024 * 1024 if l2.schedule_plan.use_hip_graph_decode else 0
 
     # 5. Heterogeneous per-axis state budgeting (Hybrid linear slots + Paged KV pool)

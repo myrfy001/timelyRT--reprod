@@ -387,3 +387,84 @@ def test_route_b_packed_mmac_gemm_headfirst_gqa_and_bridge() -> None:
         assert "decode_seen_cnt[num_tokens] >= 2" in host_cpp
 
 
+def test_route_b_v2_audit_r1_1p1d_pages_kernels_host_and_l2_coplan() -> None:
+    """Route-B Round 1 Audit regression checks:
+    - P0 Bug: 1P1D KV peer transfers page-align chunk boundaries and full tail pages for Head-First KV.
+    - P0 Perf: Route-B v2 kernels (128x128/64x64 XOR-swizzled double-buffered GEMM, fused gate_up+SiLU,
+      GQA-shared FlashPrefill, Split-K FlashDecoding, zero-copy packed TIED embedding), KV watermark
+      admission control, and bucketed pre-captured Decode HIP Graphs are emitted and bridged cleanly.
+    - P1 L2 Coplan: describe_backend() reports 0 B BLAS workspace + exact Split-K scratch on Route-B
+      single-DCU dense, and 0.6B TIED_EMBEDDINGS packs w_embed in-place with zero duplicate lm_p copy.
+    """
+    import tempfile
+    from timelyrt.driver import compile_specs
+    from timelyrt.backends.descriptor import describe_backend
+
+    with tempfile.TemporaryDirectory(prefix="timelyrt_rbv2_test_") as td:
+        tmp = Path(td)
+        res_8b = compile_specs(
+            [SPECS / "models/qwen3_dense.py", SPECS / "flows/continuous_batch.py", SPECS / "hardware/k500sm_1x.py"],
+            tmp / "b_8b",
+            build_native=False,
+        )
+        res_06b = compile_specs(
+            [SPECS / "models/qwen3_06b.py", SPECS / "flows/continuous_batch.py", SPECS / "hardware/k500sm_1x.py"],
+            tmp / "b_06b",
+            build_native=False,
+        )
+        compile_specs(
+            [SPECS / "models/qwen3_dense.py", SPECS / "flows/pd_streaming.py", SPECS / "hardware/k500sm_2x_pcie.py"],
+            tmp / "b_1p1d",
+            build_native=False,
+        )
+
+        krn_8b = (tmp / "b_8b/timely_kernels.hip").read_text(encoding="utf-8")
+        api_8b = (tmp / "b_8b/timely_kernels_api.hpp").read_text(encoding="utf-8")
+        host_8b = (tmp / "b_8b/engine_host.cpp").read_text(encoding="utf-8")
+        host_06b = (tmp / "b_06b/engine_host.cpp").read_text(encoding="utf-8")
+        pd_cpp = (tmp / "b_1p1d/engine_host.cpp").read_text(encoding="utf-8")
+
+        # 1. P0 1P1D page-aligned Head-First KV transfer
+        assert "int step_chunk_cap = (np.max_toks / CFG_BLOCK_SIZE) * CFG_BLOCK_SIZE;" in pd_cpp
+        assert "int start_page = off / CFG_BLOCK_SIZE;" in pd_cpp
+        assert "int end_page = (off + chunk + CFG_BLOCK_SIZE - 1) / CFG_BLOCK_SIZE;" in pd_cpp
+        assert "int total_pages = (S + CFG_BLOCK_SIZE - 1) / CFG_BLOCK_SIZE;" in pd_cpp
+
+        # 2. Route-B v2 kernels + bridge + host control plane
+        for sym in [
+            "timely_embed_lookup_packed_bf16",
+            "timely_flash_prefill_gqa_shared_bf16",
+            "timely_packed_skinny_gate_up_silu_bf16",
+            "timely_packed_prefill_128x128_db_bf16",
+            "timely_packed_prefill_128x128_db_silu_bf16",
+            "timely_packed_prefill_64x64_db_bf16",
+            "timely_packed_prefill_64x64_db_silu_bf16",
+            "timely_run_packed_gate_up_silu_bf16",
+            "timely_paged_gqa_splitk_mmac_bf16",
+            "timely_paged_gqa_splitk_reduce_bf16",
+        ]:
+            assert sym in krn_8b, f"Missing Route-B v2 symbol {sym}"
+        assert "void timely_run_packed_gate_up_silu_bf16(" in api_8b
+        assert "timely_run_packed_gate_up_silu_bf16(" in host_8b
+        assert "precapture_decode_graphs();" in host_8b
+        assert "reserved_headroom" in host_8b
+        assert "d_splitk_part_o" in host_8b
+        # Single-table 1-H2D invariant: prefill_segs folded into PackedStepMeta (NO separate d_prefill_segs[slot] H2D copy!)
+        assert "int32_t* prefill_segs(void* base)" in host_8b
+        assert "d_prefill_segs[slot]" not in host_8b
+
+        # 3. Zero-copy TIED_EMBEDDINGS + L2 memory_plan alignment (act_gate_up omitted under fused GateUp+SiLU!)
+        assert "hipMalloc(&lm_p" not in host_06b
+        assert "embed_is_packed = true;" in host_06b
+        assert "timely_embed_lookup_packed_bf16" in host_06b
+        descs_8b = describe_backend("gfx928", {"MODEL_ARCH": "qwen3_dense", "TP": 1, "D": 4096, "I": 12288, "Hq": 32, "Hk": 8, "Dh": 128, "V": 151936})
+        assert descs_8b["gemm"].workspace_bytes == 0
+        assert descs_8b["attn"].workspace_bytes == 256 * 32 * 130 * 4
+        assert abs(res_06b.summary["memory_plan"]["weights_gib"] - 1.11) < 0.02
+        assert res_8b.summary["memory_plan"]["workspace_mib"] < 5.0
+        assert res_8b.summary["memory_plan"]["scratch_shared_mib"] < 55.0, (
+            f"Expected fused GateUp+SiLU L2 scratch_shared_mib < 55 MiB (eliminating act_gate_up), got {res_8b.summary['memory_plan']['scratch_shared_mib']}"
+        )
+
+
+

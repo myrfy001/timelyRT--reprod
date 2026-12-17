@@ -196,7 +196,51 @@ def run_1p1d_sym(dev_p: int, dev_d: int) -> dict:
             f"8K TTFT = {apre.value+await_ms.value:.2f} ms (wait={await_ms.value:.2f}ms)"
         )
 
+    # 3. Non-16-Multiple Head-First KV Tail-Page Parity (S=37, S=250: verifies kh=1..Hk-1 on tail page!)
+    non16_parity = {}
+    for S_odd in (37, 250):
+        arr = (ctypes.c_int32 * S_odd)(*[500 + ((i * 17) % 20000) for i in range(S_odd)])
+        pb, wb, ftb = ctypes.c_double(), ctypes.c_double(), ctypes.c_int32()
+        ps, ws, fts = ctypes.c_double(), ctypes.c_double(), ctypes.c_int32()
+        lib.timely_1p1d_prefill_and_transfer(h, arr, S_odd, 0, ctypes.byref(pb), ctypes.byref(wb), ctypes.byref(ftb))
+        toks_b = [int(ftb.value)]
+        cur = int(ftb.value)
+        for st in range(7):
+            cur = int(lib.timely_1p1d_decode_step(h, cur, S_odd + st, 0, 1))
+            toks_b.append(cur)
+        lib.timely_1p1d_prefill_and_transfer(h, arr, S_odd, 1, ctypes.byref(ps), ctypes.byref(ws), ctypes.byref(fts))
+        toks_s = [int(fts.value)]
+        cur = int(fts.value)
+        for st in range(7):
+            cur = int(lib.timely_1p1d_decode_step(h, cur, S_odd + st, 1, 0))
+            toks_s.append(cur)
+        assert toks_b == toks_s, f"1P1D non-16 parity mismatch bulk vs stream on S={S_odd}: {toks_b} vs {toks_s}"
+        non16_parity[f"S{S_odd}"] = {
+            "prompt_len": S_odd,
+            "bulk_g36_8tok": toks_b,
+            "stream_g1_8tok": toks_s,
+            "bulk_eq_stream": True,
+        }
+        print(f"  [1P1D Non-16 Head-First Parity S={S_odd:3d}] bulk==stream 8/8 EXACT: {toks_s}")
+
     lib.timely_1p1d_destroy(h)
+
+    # Verify non-16-multiple S=37 & S=250 8-token outputs against PyTorch HuggingFace BF16 reference
+    import torch
+    from transformers import AutoModelForCausalLM
+    hf = AutoModelForCausalLM.from_pretrained(MODEL_8B, torch_dtype=torch.bfloat16, device_map=f"cuda:{dev_p}").eval()
+    for S_odd in (37, 250):
+        ids = torch.tensor([[500 + ((i * 17) % 20000) for i in range(S_odd)]], dtype=torch.long, device=f"cuda:{dev_p}")
+        with torch.no_grad():
+            out_hf = hf.generate(ids, max_new_tokens=8, do_sample=False)[0, S_odd:].tolist()
+        key = f"S{S_odd}"
+        non16_parity[key]["hf_ref_8tok"] = out_hf
+        non16_parity[key]["exact_vs_hf"] = (non16_parity[key]["stream_g1_8tok"] == out_hf)
+        assert non16_parity[key]["exact_vs_hf"], f"1P1D S={S_odd} mismatch vs HF: {non16_parity[key]['stream_g1_8tok']} vs {out_hf}"
+        print(f"  [1P1D Non-16 HF Parity S={S_odd:3d}] EXACT_VS_HF=True (8/8): {out_hf}")
+    del hf
+    torch.cuda.empty_cache()
+
     return {
         "dev_p": dev_p,
         "dev_d": dev_d,
@@ -204,6 +248,7 @@ def run_1p1d_sym(dev_p: int, dev_d: int) -> dict:
         "p2p_capable": p2p_ok,
         "prompts_sweep": prompts_sweep,
         "mixed_b32_8k": modes,
+        "non16_headfirst_parity": non16_parity,
     }
 
 

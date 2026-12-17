@@ -223,21 +223,31 @@ def verify_model(name: str, model_spec: Path, model_dir: str, max_new: int = 32)
           f"B=32 prep={rust_b32['cpu_prep_us']:.1f}us, bub={rust_b32['gpu_bubble_us']:.1f}us, tput={rust_b32['throughput_tok_s']:.1f}tok/s")
 
     # 5. Real LIFO Preemption + Prefix Cache LRU Eviction Test (on Qwen3-0.6B with ultra-tight HBM cap!)
+    #    Use max_new=192 (> 8-block initial decode lease headroom) so 4 concurrent requests admitted under
+    #    the watermark grow past the 45-block KV pool (54 > 45 blocks) and genuinely trigger LIFO preemption!
     preempt_info = None
     if name == "qwen3_06b":
-        # Qwen3-0.6B weights=1.11 GiB + phys_work~0.1 GiB + 0.38 GiB reserve -> hbm_cap_gb=1.60 leaves ~8-16 KV blocks!
+        eng_ref_long = CppEngine(lib_path, model_dir, max_reqs=8, max_seq_len=512, chunk_size=256, lead_steps=0, use_hip_graph=False, hbm_cap_gb=6.0)
+        ref_long = eng_ref_long.generate_batch([prompt_ids], 192).tokens[0]
+        eng_ref_long.close()
+        assert ref_long[:max_new] == ref_toks, "192-tok reference diverged from HF 32-tok reference!"
+
         eng_t = CppEngine(lib_path, model_dir, max_reqs=32, max_seq_len=512, chunk_size=256, lead_steps=0, use_hip_graph=False, hbm_cap_gb=1.58)
         mst = eng_t.mem_stats()
-        # Submit 6 requests each needing ~5 blocks (30 blocks > num_kv_blocks) -> forces LIFO preemption!
-        r_pre = eng_t.generate_batch([prompt_ids for _ in range(6)], 16)
+        r_pre = eng_t.generate_batch([prompt_ids for _ in range(5)], 192)
         mst2 = eng_t.mem_stats()
         eng_t.close()
+        assert mst2.total_preemptions > 0, (
+            f"LIFO preemption stress must actually trigger preemption (got {mst2.total_preemptions}, kv_blocks={mst.num_kv_blocks})!"
+        )
         for idx, seq in enumerate(r_pre.tokens):
-            assert seq == ref_toks[:16], f"Preempted request {idx} output corrupted!"
+            assert seq == ref_long, f"Preempted request {idx} output corrupted after LIFO recompute!"
         print(f"[LIFO Preemption + LRU Eviction] kv_blocks={mst.num_kv_blocks}, preemptions={mst2.total_preemptions}, "
-              f"prefix_evictions={mst2.total_prefix_evictions}, 6/6 requests 100% EXACT!")
+              f"prefix_evictions={mst2.total_prefix_evictions}, 5/5 x 192-tok requests 100% EXACT!")
         preempt_info = {
             "kv_blocks": mst.num_kv_blocks,
+            "num_requests": 5,
+            "max_new_tokens": 192,
             "total_preemptions": mst2.total_preemptions,
             "total_prefix_evictions": mst2.total_prefix_evictions,
             "exact_parity_after_preemption": True,
