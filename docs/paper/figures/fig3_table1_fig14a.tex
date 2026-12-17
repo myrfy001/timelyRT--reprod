@@ -1,0 +1,46 @@
+\begin{tikzpicture}
+\begin{axis}[
+  name=ax1,
+  width=0.49\textwidth, height=4.4cm,
+  ybar=1.5pt, bar width=6.5pt,
+  symbolic x coords={0.6B,8B,TP=2,1P1D,Hyb27B,MoE},
+  xtick=data,
+  ymin=0, ymax=23.5,
+  ylabel={原生编译耗时 (s)},
+  title={\textbf{(a) Table 1 全 6 部署冷编译 vs 真实增量构建}},
+  grid=major, grid style={dashed, gray!25},
+  legend style={at={(0.5,0.98)}, anchor=north, legend columns=2, font=\sffamily\tiny, draw=none, fill=white, fill opacity=0.90},
+  nodes near coords, nodes near coords style={font=\sffamily\tiny, rotate=90, anchor=west, /pgf/number format/fixed, /pgf/number format/precision=1},
+  tick label style={font=\sffamily\scriptsize},
+  label style={font=\sffamily\scriptsize},
+  title style={font=\sffamily\scriptsize, yshift=-3pt},
+]
+\addplot[fill=navy!78, draw=navy] coordinates { (0.6B,15.08) (8B,15.2) (TP=2,15.23) (1P1D,13.22) (Hyb27B,14.32) (MoE,13.23) };
+\addplot[fill=tealc!82, draw=tealc] coordinates { (0.6B,6.48) (8B,6.56) (TP=2,6.6) (1P1D,4.51) (Hyb27B,4.57) (MoE,4.63) };
+\legend{冷编译 (\texttt{hipcc+g++}), 温增量 (\texttt{g++}链接缓存\texttt{.so})}
+\end{axis}
+
+\begin{axis}[
+  name=ax2,
+  at={($(ax1.outer east)+(0.45cm,0)$)}, anchor=outer west,
+  width=0.47\textwidth, height=4.4cm,
+  ybar stacked, bar width=9pt,
+  symbolic x coords={8,16,36,48,96,128},
+  xtick=data,
+  ymin=0, ymax=218,
+  xlabel={模型层数 $L$ (双线程流式 KV + Presburger 切片)},
+  ylabel={静态检查耗时 (ms)},
+  title={\textbf{(b) Fig. 14a 静态检查器 $O(L)$ 分阶段扩展性}},
+  grid=major, grid style={dashed, gray!25},
+  legend style={at={(0.03,0.97)}, anchor=north west, font=\sffamily\tiny, draw=none, fill=white, fill opacity=0.85},
+  tick label style={font=\sffamily\scriptsize},
+  label style={font=\sffamily\scriptsize},
+  title style={font=\sffamily\scriptsize, yshift=-3pt},
+]
+\addplot[fill=navy!75, draw=navy] coordinates { (8,2.165) (16,4.196) (36,9.551) (48,12.731) (96,25.734) (128,34.618) };
+\addplot[fill=orangec!80, draw=orangec] coordinates { (8,9.23) (16,18.18) (36,40.724) (48,54.064) (96,107.856) (128,144.193) };
+\addplot[fill=tealc!80, draw=tealc] coordinates { (8,0.724) (16,1.244) (36,2.735) (48,3.635) (96,7.123) (128,9.773) };
+\legend{\texttt{t\_order}, \texttt{slice} (Presburger), \texttt{lease}}
+\node[font=\sffamily\tiny, color=navy, align=left] at (axis cs:48,162) {\textbf{$L{=}128 / L{=}8 = 15.57\times$}\\理想线性 $16.00\times$\\($L{=}128$: 188.6 ms)};
+\end{axis}
+\end{tikzpicture}

@@ -1,0 +1,55 @@
+\begin{tikzpicture}
+\begin{axis}[
+  name=ax1,
+  width=0.49\textwidth, height=4.1cm,
+  xmode=log, log basis x=2,
+  xtick={8,32,64,128,256,512,1024,2048},
+  xticklabels={8,32,64,128,256,512,1K,2K},
+  ymin=0.5, ymax=1.55,
+  xlabel={步活跃词元数 $M$ (对称 100 W \texttt{HCU 2+3})},
+  ylabel={相对 \texttt{NB=1} 串行加速比 ($\times$)},
+  title={\textbf{(a) Fig. 4b/10 \texttt{TP=2} 收益与 \texttt{MoE EP=2} 反转}},
+  grid=major, grid style={dashed, gray!25},
+  legend style={at={(0.02,0.98)}, anchor=north west, font=\sffamily\tiny, draw=none, fill=white, fill opacity=0.88},
+  tick label style={font=\sffamily\scriptsize},
+  label style={font=\sffamily\scriptsize},
+  title style={font=\sffamily\scriptsize, yshift=-3pt},
+]
+\addplot[dashed, color=slatec!70, domain=8:2048] {1.0};
+\addplot[color=navy, mark=*, mark size=1.8pt, line width=1.2pt] coordinates { (8,0.593) (32,0.661) (64,0.745) (128,0.775) (256,0.883) (512,1.053) (1024,1.301) (2048,1.294) };
+\addplot[color=navy!50, mark=o, mark size=1.6pt, dashed, line width=0.9pt] coordinates { (8,0.594) (32,0.646) (64,0.736) (128,0.749) (256,0.844) (512,1.046) (1024,1.290) (2048,1.252) };
+\addplot[color=tealc, mark=triangle*, mark size=2pt, line width=1.1pt] coordinates { (64,1.437) (256,1.149) (512,1.186) (1024,1.143) };
+\addplot[color=redc, mark=square*, mark size=1.8pt, line width=1.1pt] coordinates { (64,0.775) (256,0.802) (512,0.765) (1024,0.928) };
+\legend{1.0$\times$ 基线, Dense TP=2 \texttt{NB=2 (100/20)}, Dense TP=2 无分区, MoE \texttt{NB=1} 4-stream 分桶, MoE \texttt{NB=2} (权重双读反转)}
+\node[font=\sffamily\tiny, color=navy, anchor=south] at (axis cs:1024,1.32) {\textbf{1.301$\times$}};
+\end{axis}
+
+\begin{axis}[
+  name=ax2,
+  at={($(ax1.outer east)+(0.45cm,0)$)}, anchor=outer west,
+  width=0.47\textwidth, height=4.1cm,
+  ybar=1.2pt, bar width=6pt, enlarge x limits=0.20,
+  ymode=log, log origin=infty,
+  symbolic x coords={Unchunk,Chunk512,1P1D-G36,1P1D-G1},
+  xtick=data,
+  ymin=40, ymax=6200,
+  ytick={50,100,250,500,1000,2500},
+  yticklabels={50,100,250,500,1K,2.5K},
+  xlabel={部署方案 (对称 100 W \texttt{HCU 2+3}, \texttt{B=32+8K})},
+  ylabel={Decode TPOT (ms, 对数刻度)},
+  title={\textbf{(b) Fig. 12 Colocated TP=2 vs 1P1D 混合尾延迟}},
+  grid=major, grid style={dashed, gray!25},
+  legend style={at={(0.98,0.98)}, anchor=north east, font=\sffamily\tiny, draw=none, fill=white, fill opacity=0.88},
+  tick label style={font=\sffamily\scriptsize},
+  label style={font=\sffamily\scriptsize},
+  title style={font=\sffamily\scriptsize, yshift=-3pt},
+]
+\addplot[fill=navy!80, draw=navy] coordinates { (Unchunk,172.09) (Chunk512,224.13) (1P1D-G36,90.34) (1P1D-G1,90.38) };
+\addplot[fill=orangec!85, draw=orangec] coordinates { (Unchunk,66.64) (Chunk512,370.93) (1P1D-G36,92.44) (1P1D-G1,92.27) };
+\addplot[fill=redc!80, draw=redc] coordinates { (Unchunk,2658.43) (Chunk512,381.53) (1P1D-G36,95.23) (1P1D-G1,93.25) };
+\legend{mean TPOT, p95 TPOT, max TPOT}
+\node[font=\sffamily\tiny, color=redc, anchor=south] at (axis cs:Unchunk,2750) {\textbf{2658}};
+\node[font=\sffamily\tiny, color=orangec!90!black, anchor=south] at (axis cs:Chunk512,415) {371/382};
+\node[draw=tealc!70, fill=white, rounded corners=1.5pt, inner sep=1.8pt, font=\sffamily\tiny, text=tealc!90!black, align=center] at (axis cs:1P1D-G36,280) {\textbf{G=1: 90.4/92.3/93.3}\\(4.02$\times$↓ p95 vs Chunk)};
+\end{axis}
+\end{tikzpicture}
