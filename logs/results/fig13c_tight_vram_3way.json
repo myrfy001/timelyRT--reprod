@@ -6,7 +6,7 @@
     "vllm": 19.71
   },
   "kv_capacity_tokens": {
-    "timelyrt": 29008,
+    "timelyrt": 29216,
     "sglang": 23608,
     "vllm": 22000
   },
@@ -34,17 +34,17 @@
         "concurrency": 32,
         "peak_kv_tokens_needed": 20480,
         "total_output_tokens": 4096,
-        "wall_s": 8.588,
-        "output_tput_tok_s": 476.9,
-        "p50_ttft_ms": 2237.43,
-        "p95_ttft_ms": 3983.36,
-        "max_ttft_ms": 4067.73,
-        "p50_tpot_ms": 48.09,
-        "p95_tpot_ms": 61.54,
+        "wall_s": 7.277,
+        "output_tput_tok_s": 562.9,
+        "p50_ttft_ms": 1646.9,
+        "p95_ttft_ms": 2935.52,
+        "max_ttft_ms": 3026.64,
+        "p50_tpot_ms": 42.53,
+        "p95_tpot_ms": 51.99,
         "preemptions": 0,
-        "step_heap_allocs": 53228,
+        "step_heap_allocs": 49151,
         "timelyrt_host_sched_allocs": 0,
-        "vendor_hip_runtime_allocs": 53228,
+        "vendor_hip_runtime_allocs": 49151,
         "vendor_blas_step_heap_allocs": 0,
         "vendor_blas_lt_calls": 0,
         "vendor_blas_fallback_calls": 0
@@ -73,10 +73,10 @@
         "p50_tpot_ms": 42.22,
         "p95_tpot_ms": 55.59
       },
-      "timely_vs_sglang_p95_ttft_x": 0.74,
-      "timely_vs_vllm_p95_ttft_x": 0.79,
-      "timely_vs_sglang_tput_x": 1.43,
-      "timely_vs_vllm_tput_x": 0.89
+      "timely_vs_sglang_p95_ttft_x": 1.0,
+      "timely_vs_vllm_p95_ttft_x": 1.07,
+      "timely_vs_sglang_tput_x": 1.68,
+      "timely_vs_vllm_tput_x": 1.05
     },
     "44": {
       "concurrency": 44,
@@ -85,17 +85,17 @@
         "concurrency": 44,
         "peak_kv_tokens_needed": 28160,
         "total_output_tokens": 5632,
-        "wall_s": 10.764,
-        "output_tput_tok_s": 523.2,
-        "p50_ttft_ms": 2987.05,
-        "p95_ttft_ms": 5489.52,
-        "max_ttft_ms": 5623.39,
-        "p50_tpot_ms": 58.52,
-        "p95_tpot_ms": 75.12,
+        "wall_s": 9.198,
+        "output_tput_tok_s": 612.3,
+        "p50_ttft_ms": 2198.13,
+        "p95_ttft_ms": 4047.87,
+        "max_ttft_ms": 4160.87,
+        "p50_tpot_ms": 52.58,
+        "p95_tpot_ms": 64.15,
         "preemptions": 0,
-        "step_heap_allocs": 52660,
+        "step_heap_allocs": 51106,
         "timelyrt_host_sched_allocs": 0,
-        "vendor_hip_runtime_allocs": 52660,
+        "vendor_hip_runtime_allocs": 51106,
         "vendor_blas_step_heap_allocs": 0,
         "vendor_blas_lt_calls": 0,
         "vendor_blas_fallback_calls": 0
@@ -124,10 +124,10 @@
         "p50_tpot_ms": 64.36,
         "p95_tpot_ms": 73.79
       },
-      "timely_vs_sglang_p95_ttft_x": 2.46,
-      "timely_vs_vllm_p95_ttft_x": 0.77,
-      "timely_vs_sglang_tput_x": 2.07,
-      "timely_vs_vllm_tput_x": 1.19
+      "timely_vs_sglang_p95_ttft_x": 3.34,
+      "timely_vs_vllm_p95_ttft_x": 1.05,
+      "timely_vs_sglang_tput_x": 2.42,
+      "timely_vs_vllm_tput_x": 1.39
     },
     "56": {
       "concurrency": 56,
@@ -136,17 +136,17 @@
         "concurrency": 56,
         "peak_kv_tokens_needed": 35840,
         "total_output_tokens": 7168,
-        "wall_s": 21.636,
-        "output_tput_tok_s": 331.3,
-        "p50_ttft_ms": 3740.92,
-        "p95_ttft_ms": 6988.02,
-        "max_ttft_ms": 17732.8,
-        "p50_tpot_ms": 113.69,
-        "p95_tpot_ms": 123.31,
-        "preemptions": 93,
-        "step_heap_allocs": 92005,
+        "wall_s": 13.593,
+        "output_tput_tok_s": 527.3,
+        "p50_ttft_ms": 2752.23,
+        "p95_ttft_ms": 9667.17,
+        "max_ttft_ms": 9808.83,
+        "p50_tpot_ms": 57.0,
+        "p95_tpot_ms": 65.03,
+        "preemptions": 0,
+        "step_heap_allocs": 89352,
         "timelyrt_host_sched_allocs": 0,
-        "vendor_hip_runtime_allocs": 92005,
+        "vendor_hip_runtime_allocs": 89352,
         "vendor_blas_step_heap_allocs": 0,
         "vendor_blas_lt_calls": 0,
         "vendor_blas_fallback_calls": 0
@@ -175,10 +175,10 @@
         "p50_tpot_ms": 75.8,
         "p95_tpot_ms": 87.15
       },
-      "timely_vs_sglang_p95_ttft_x": 2.09,
-      "timely_vs_vllm_p95_ttft_x": 1.74,
-      "timely_vs_sglang_tput_x": 1.0,
-      "timely_vs_vllm_tput_x": 0.77
+      "timely_vs_sglang_p95_ttft_x": 1.51,
+      "timely_vs_vllm_p95_ttft_x": 1.25,
+      "timely_vs_sglang_tput_x": 1.59,
+      "timely_vs_vllm_tput_x": 1.22
     }
   }
 }

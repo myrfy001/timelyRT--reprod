@@ -14,13 +14,13 @@
   label style={font=\sffamily\scriptsize},
   title style={font=\sffamily\scriptsize, yshift=-3pt},
 ]
-\addplot[color=navy, mark=*, mark size=2pt, line width=1.2pt] coordinates { (2.0,134.7) (4.0,218.8) (8.0,203.82) };
+\addplot[color=navy, mark=*, mark size=2pt, line width=1.2pt] coordinates { (2.0,133.67) (4.0,178.06) (8.0,167.98) };
 \addplot[color=orangec, mark=square*, mark size=2pt, line width=1.1pt] coordinates { (2.0,258.65) (4.0,253.81) (8.0,287.89) };
 \addplot[color=tealc, mark=triangle*, mark size=2.2pt, line width=1.1pt] coordinates { (2.0,156.1) (4.0,198.25) (8.0,206.39) };
 \legend{TimelyRT, SGLang 0.5.18, vLLM 0.18.1}
-\node[font=\sffamily\tiny, color=navy, anchor=west] at (axis cs:2.0,122) {\textbf{134.7}};
+\node[font=\sffamily\tiny, color=navy, anchor=west] at (axis cs:2.0,120) {\textbf{133.7}};
 \node[font=\sffamily\tiny, color=orangec, anchor=west] at (axis cs:2.0,270) {258.7};
-\node[font=\sffamily\tiny, color=navy, anchor=east] at (axis cs:8.0,190) {\textbf{203.8}};
+\node[font=\sffamily\tiny, color=navy, anchor=east] at (axis cs:8.0,152) {\textbf{168.0}};
 \node[font=\sffamily\tiny, color=orangec, anchor=east] at (axis cs:8.0,302) {287.9};
 \end{axis}
 
@@ -31,7 +31,7 @@
   ybar=1.2pt, bar width=6pt,
   symbolic x coords={Cold64,Warm64,Stop32,Stop64},
   xtick=data,
-  ymin=0, ymax=9.6,
+  ymin=0, ymax=12.0,
   xlabel={\texttt{Qwen3-0.6B} (300 W \texttt{HCU 0}, UTF-8 \texttt{"\textbackslash n\textbackslash n"})},
   ylabel={输出吞吐 (k tok/s)},
   title={\textbf{(b) Fig. 13d 冷/热前缀与真 UTF-8 Stop-String}},
@@ -42,7 +42,7 @@
   label style={font=\sffamily\scriptsize},
   title style={font=\sffamily\scriptsize, yshift=-3pt},
 ]
-\addplot[fill=navy!80, draw=navy] coordinates { (Cold64,5.86) (Warm64,5.80) (Stop32,2.91) (Stop64,3.83) };
+\addplot[fill=navy!80, draw=navy] coordinates { (Cold64,6.68) (Warm64,6.91) (Stop32,3.44) (Stop64,4.60) };
 \addplot[fill=orangec!82, draw=orangec] coordinates { (Cold64,2.97) (Warm64,3.02) (Stop32,1.86) (Stop64,1.91) };
 \addplot[fill=tealc!75, draw=tealc] coordinates { (Cold64,5.66) (Warm64,5.29) (Stop32,2.45) (Stop64,3.97) };
 \legend{TimelyRT, SGLang, vLLM}

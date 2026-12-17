@@ -5,7 +5,7 @@
   ybar=1.5pt, bar width=6.5pt,
   symbolic x coords={0.6B,8B,TP=2,1P1D,Hyb27B,MoE},
   xtick=data,
-  ymin=0, ymax=27.5,
+  ymin=0, ymax=35.0,
   ylabel={原生编译耗时 (s)},
   title={\textbf{(a) Table 1 全 6 部署冷编译 vs 真实增量构建}},
   grid=major, grid style={dashed, gray!25},
@@ -15,8 +15,8 @@
   label style={font=\sffamily\scriptsize},
   title style={font=\sffamily\scriptsize, yshift=-3pt},
 ]
-\addplot[fill=navy!78, draw=navy] coordinates { (0.6B,16.85) (8B,16.87) (TP=2,16.79) (1P1D,14.78) (Hyb27B,15.96) (MoE,14.79) };
-\addplot[fill=tealc!82, draw=tealc] coordinates { (0.6B,6.71) (8B,6.73) (TP=2,6.57) (1P1D,4.48) (Hyb27B,4.55) (MoE,4.54) };
+\addplot[fill=navy!78, draw=navy] coordinates { (0.6B,20.11) (8B,20.23) (TP=2,19.83) (1P1D,17.9) (Hyb27B,19.16) (MoE,18.19) };
+\addplot[fill=tealc!82, draw=tealc] coordinates { (0.6B,6.99) (8B,7.0) (TP=2,6.76) (1P1D,4.53) (Hyb27B,4.66) (MoE,4.58) };
 \legend{冷编译 (\texttt{hipcc+g++}), 温增量 (\texttt{g++}链接缓存\texttt{.so})}
 \end{axis}
 
@@ -37,10 +37,10 @@
   label style={font=\sffamily\scriptsize},
   title style={font=\sffamily\scriptsize, yshift=-3pt},
 ]
-\addplot[fill=navy!75, draw=navy] coordinates { (8,2.135) (16,4.206) (36,9.497) (48,12.78) (96,25.782) (128,34.442) };
-\addplot[fill=orangec!80, draw=orangec] coordinates { (8,8.952) (16,18.039) (36,39.986) (48,53.917) (96,106.505) (128,142.181) };
-\addplot[fill=tealc!80, draw=tealc] coordinates { (8,0.714) (16,1.244) (36,2.664) (48,3.615) (96,7.133) (128,9.809) };
+\addplot[fill=navy!75, draw=navy] coordinates { (8,2.168) (16,4.207) (36,9.535) (48,12.638) (96,25.634) (128,34.523) };
+\addplot[fill=orangec!80, draw=orangec] coordinates { (8,8.944) (16,17.851) (36,40.08) (48,53.239) (96,106.196) (128,141.481) };
+\addplot[fill=tealc!80, draw=tealc] coordinates { (8,0.716) (16,1.237) (36,2.682) (48,3.567) (96,7.097) (128,9.716) };
 \legend{\texttt{t\_order}, \texttt{slice} (Presburger), \texttt{lease}}
-\node[font=\sffamily\tiny, color=navy, align=left] at (axis cs:48,162) {\textbf{$L{=}128 / L{=}8 = 15.81\times$}\\理想线性 $16.00\times$\\($L{=}128$: 187.0 ms)};
+\node[font=\sffamily\tiny, color=navy, align=left] at (axis cs:48,162) {\textbf{$L{=}128 / L{=}8 = 15.62\times$}\\理想线性 $16.00\times$\\($L{=}128$: 185.7 ms)};
 \end{axis}
 \end{tikzpicture}

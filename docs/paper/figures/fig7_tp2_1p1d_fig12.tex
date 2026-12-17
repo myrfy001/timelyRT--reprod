@@ -44,12 +44,12 @@
   label style={font=\sffamily\scriptsize},
   title style={font=\sffamily\scriptsize, yshift=-3pt},
 ]
-\addplot[fill=navy!80, draw=navy] coordinates { (Unchunk,172.09) (Chunk512,224.13) (1P1D-G36,90.34) (1P1D-G1,90.38) };
-\addplot[fill=orangec!85, draw=orangec] coordinates { (Unchunk,66.64) (Chunk512,370.93) (1P1D-G36,92.44) (1P1D-G1,92.27) };
-\addplot[fill=redc!80, draw=redc] coordinates { (Unchunk,2658.43) (Chunk512,381.53) (1P1D-G36,95.23) (1P1D-G1,93.25) };
+\addplot[fill=navy!80, draw=navy] coordinates { (Unchunk,172.24) (Chunk512,228.29) (1P1D-G36,88.87) (1P1D-G1,88.89) };
+\addplot[fill=orangec!85, draw=orangec] coordinates { (Unchunk,66.13) (Chunk512,382.6) (1P1D-G36,90.94) (1P1D-G1,90.79) };
+\addplot[fill=redc!80, draw=redc] coordinates { (Unchunk,2665.07) (Chunk512,396.15) (1P1D-G36,91.72) (1P1D-G1,91.62) };
 \legend{mean TPOT, p95 TPOT, max TPOT}
-\node[font=\sffamily\tiny, color=redc, anchor=south] at (axis cs:Unchunk,2750) {\textbf{2658}};
-\node[font=\sffamily\tiny, color=orangec!90!black, anchor=south] at (axis cs:Chunk512,415) {371/382};
-\node[draw=tealc!70, fill=white, rounded corners=1.5pt, inner sep=1.8pt, font=\sffamily\tiny, text=tealc!90!black, align=center] at (axis cs:1P1D-G36,280) {\textbf{G=1: 90.4/92.3/93.3}\\(4.02$\times$↓ p95 vs Chunk)};
+\node[font=\sffamily\tiny, color=redc, anchor=south] at (axis cs:Unchunk,2750) {\textbf{2665}};
+\node[font=\sffamily\tiny, color=orangec!90!black, anchor=south] at (axis cs:Chunk512,425) {383/396};
+\node[draw=tealc!70, fill=white, rounded corners=1.5pt, inner sep=1.8pt, font=\sffamily\tiny, text=tealc!90!black, align=center] at (axis cs:1P1D-G36,280) {\textbf{G=1: 88.9/90.8/91.6}\\(4.21$\times$↓ p95 vs Chunk)};
 \end{axis}
 \end{tikzpicture}

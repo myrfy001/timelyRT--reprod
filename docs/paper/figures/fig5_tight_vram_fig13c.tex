@@ -5,7 +5,7 @@
   ybar=2pt, bar width=8.5pt, enlarge x limits=0.22,
   symbolic x coords={C=32,C=44,C=56},
   xtick=data,
-  ymin=0, ymax=760,
+  ymin=0, ymax=920,
   xlabel={并发请求数 (峰值 KV: 20.5K / 28.2K* / 35.8K)},
   ylabel={输出吞吐 (tok/s, 越高越好)},
   title={\textbf{(a) Fig. 13c 紧显存 19.7 GiB 吞吐对比}},
@@ -16,10 +16,10 @@
   label style={font=\sffamily\scriptsize},
   title style={font=\sffamily\scriptsize, yshift=-3pt},
 ]
-\addplot[fill=navy!80, draw=navy] coordinates { (C=32,476.9) (C=44,523.2) (C=56,331.3) };
+\addplot[fill=navy!80, draw=navy] coordinates { (C=32,562.9) (C=44,612.3) (C=56,527.3) };
 \addplot[fill=orangec!82, draw=orangec] coordinates { (C=32,334.2) (C=44,253.3) (C=56,331.2) };
 \addplot[fill=tealc!75, draw=tealc] coordinates { (C=32,538.1) (C=44,440.0) (C=56,432.7) };
-\legend{TimelyRT (29.0K), SGLang (23.6K), vLLM (22.0K)}
+\legend{TimelyRT (29.2K), SGLang (23.6K), vLLM (22.0K)}
 \end{axis}
 
 \begin{axis}[
@@ -40,10 +40,10 @@
   label style={font=\sffamily\scriptsize},
   title style={font=\sffamily\scriptsize, yshift=-3pt},
 ]
-\addplot[fill=navy!80, draw=navy] coordinates { (C=32,3.98) (C=44,5.49) (C=56,6.99) };
+\addplot[fill=navy!80, draw=navy] coordinates { (C=32,2.94) (C=44,4.05) (C=56,9.67) };
 \addplot[fill=orangec!82, draw=orangec] coordinates { (C=32,2.94) (C=44,13.52) (C=56,14.60) };
 \addplot[fill=tealc!75, draw=tealc] coordinates { (C=32,3.13) (C=44,4.24) (C=56,12.13) };
 \legend{TimelyRT, SGLang, vLLM}
-\node[draw=navy!60, fill=white, rounded corners=1.5pt, inner sep=1.8pt, font=\sffamily\tiny, text=navy, align=center] at (axis cs:C=32,11.6) {\textbf{C=44: 523 tok/s (0 抢占)}\\\textbf{1.19$\times$} vLLM / \textbf{2.07$\times$} SGL\\C=56: 1.74$\times$↓ vLLM TTFT};
+\node[draw=navy!60, fill=white, rounded corners=1.5pt, inner sep=1.8pt, font=\sffamily\tiny, text=navy, align=center] at (axis cs:C=32,12.2) {\textbf{全 3 档 0 抢占双胜双基线}\\C=44: 612 (\textbf{1.39$\times$} vLLM)\\C=56: 527 (\textbf{1.22$\times$} vLLM)};
 \end{axis}
 \end{tikzpicture}

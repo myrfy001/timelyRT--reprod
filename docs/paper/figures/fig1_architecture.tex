@@ -14,9 +14,9 @@
 \node[pass, text width=3.3cm] (l2) at (11.7, 3.0) {\textbf{L2 统一联合优化 IR}\\AST 算子图下降 / \texttt{timeof} 融合\\跨流通信交接 / 物理 HBM 规划\\分析代价模型 (\textbf{100\%} Oracle)};
 
 % Row 2: L3 Split -> Separate Build Cache
-\node[back, text width=3.45cm] (l3h) at (1.75, 1.25) {\textbf{L3 Host IR (零分配验证)}\\单表请求状态机 / LRU 前缀缓存\\LIFO 抢占 / \texttt{LEAD=1} 双缓冲环};
-\node[back, text width=3.65cm] (l3k) at (6.95, 1.25) {\textbf{L3 Kernel IR (Route-B \texttt{gfx928})}\\Packed-B MMAC GEMM + Head-First GQA\\片上 MMAC FlashAttn-2 (\textbf{0 MiB} Scratch)};
-\node[back, text width=4.2cm] (cache) at (11.65, 1.25) {\textbf{SHA-256 核函数增量构建桥}\\内核不变 $\Rightarrow$ 复用 \texttt{libtimely\_kernels\_<sha>.so}\\仅 \texttt{g++} 重编纯 C++20 主机 (\textbf{4.48--6.73 s})};
+\node[back, text width=3.45cm] (l3h) at (1.75, 1.25) {\textbf{L3 Host IR (零分配验证)}\\单表 \texttt{PackedStepMeta} (1 H2D)\\水位门控 / 16 档分桶预捕获图};
+\node[back, text width=3.65cm] (l3k) at (6.95, 1.25) {\textbf{L3 Kernel IR (Route-B v2)}\\112 TFLOP/s SB-LDS + 融合 \texttt{GateUp+SiLU}\\1 KB 突发 Head-First GQA (\textbf{0} Scratch)};
+\node[back, text width=4.2cm] (cache) at (11.65, 1.25) {\textbf{SHA-256 核函数增量构建桥}\\内核不变 $\Rightarrow$ 复用 \texttt{libtimely\_kernels\_<sha>.so}\\仅 \texttt{g++} 重编纯 C++20 主机 (\textbf{4.53--7.00 s})};
 
 % Row 3: Targets & K500SM Runtime
 \node[hw, text width=4.5cm] (hosts) at (2.3, -0.40) {\textbf{多目标独立主机运行时}\\C++20 (\texttt{g++}) / Rust (\texttt{rustc}) / Python\\静态 UTF-8 Stop-String + \texttt{s\_h2d} 重叠};
