@@ -784,6 +784,7 @@ struct HybridLayerWeights {{
 struct HybridPrefixEntry {{
     bool valid = false;
     uint64_t hash = 0;
+    uint64_t lru_stamp = 0;
     int prefix_len = 0;
     int snap_slot = -1;
     std::vector<int32_t> kv_blocks;
@@ -820,8 +821,10 @@ struct TimelyHybridHandle {{
     std::vector<int32_t> kv_refcount;
     std::vector<int32_t> free_lin_slots;
     std::vector<HybridPrefixEntry> prefix_cache;
+    uint64_t lru_clock = 0;
     int total_prefix_hits = 0;
     int total_prefix_snaps = 0;
+    int total_prefix_evictions = 0;
 
     // Physical HBM telemetry (measured via hipMemGetInfo!)
     uint64_t phys_weights_bytes = 0, phys_work_bytes = 0, phys_state_pool_bytes = 0;
@@ -849,6 +852,44 @@ struct TimelyHybridHandle {{
     int32_t *d_lin_slot_ids = nullptr;
     int32_t *d_block_tables = nullptr, *d_samp_rows = nullptr, *d_samp_reqs = nullptr, *d_sampled = nullptr;
 
+    // Pre-allocated pinned host staging buffers (eliminates stack std::vector UAF in hipMemcpyAsync!)
+    int32_t *h_tok_ids = nullptr, *h_positions = nullptr, *h_slots = nullptr, *h_req_idx = nullptr;
+    int32_t *h_lin_slot_ids = nullptr, *h_block_tables = nullptr;
+    int32_t *h_samp_rows = nullptr, *h_samp_reqs = nullptr, *h_sampled = nullptr;
+
+    ~TimelyHybridHandle() {{
+        if (s_comp) (void)hipStreamSynchronize(s_comp);
+        auto dfree = [](void* p) {{ if (p) (void)hipFree(p); }};
+        auto hfree = [](void* p) {{ if (p) (void)hipHostFree(p); }};
+        dfree(w_embed);
+        if (w_lm_head && w_lm_head != w_embed) dfree(w_lm_head);
+        dfree(w_final_norm);
+        for (int l = 0; l < HCFG_L; ++l) {{
+            auto& lw = layers[l];
+            dfree(lw.in_norm); dfree(lw.post_norm);
+            dfree(lw.gate_up_w); dfree(lw.gate_proj); dfree(lw.up_proj); dfree(lw.down_proj);
+            dfree(lw.qkv_w); dfree(lw.q_proj); dfree(lw.k_proj); dfree(lw.v_proj);
+            dfree(lw.q_norm); dfree(lw.k_norm); dfree(lw.o_proj);
+            dfree(lw.in_proj_all); dfree(lw.in_proj_qkv); dfree(lw.in_proj_z);
+            dfree(lw.in_proj_a); dfree(lw.in_proj_b);
+            dfree(lw.conv1d_w); dfree(lw.A_log); dfree(lw.dt_bias); dfree(lw.lin_norm); dfree(lw.out_proj);
+        }}
+        dfree(act_hidden); dfree(act_norm); dfree(act_full_qkv); dfree(act_qg);
+        dfree(act_k); dfree(act_v); dfree(act_q); dfree(act_gate);
+        dfree(act_attn_out); dfree(act_proj_out);
+        dfree(act_lin_all); dfree(act_qkv_lin); dfree(act_z); dfree(act_a); dfree(act_b); dfree(act_lin_out);
+        dfree(act_gate_up); dfree(act_silu); dfree(act_down_out);
+        dfree(act_sample_h); dfree(act_logits);
+        dfree(d_k_cache); dfree(d_v_cache); dfree(d_conv_states); dfree(d_rec_states);
+        dfree(d_tok_ids); dfree(d_positions); dfree(d_slots); dfree(d_req_idx);
+        dfree(d_lin_slot_ids); dfree(d_block_tables); dfree(d_samp_rows); dfree(d_samp_reqs); dfree(d_sampled);
+        hfree(h_tok_ids); hfree(h_positions); hfree(h_slots); hfree(h_req_idx);
+        hfree(h_lin_slot_ids); hfree(h_block_tables);
+        hfree(h_samp_rows); hfree(h_samp_reqs); hfree(h_sampled);
+        if (blas) (void)hipblasDestroy(blas);
+        if (s_comp) (void)hipStreamDestroy(s_comp);
+    }}
+
     void gemm(int M, int N, int K, const hip_bfloat16* A, const hip_bfloat16* B, hip_bfloat16* C) {{
         if (M == 1 && (K % 8 == 0)) {{
             hipLaunchKernelGGL(timely_gemv_bf16_nt, dim3((N + 3) / 4, 1), dim3(BLOCK_THREADS), 0, s_comp, A, B, C, M, N, K);
@@ -857,10 +898,39 @@ struct TimelyHybridHandle {{
         }}
     }}
 
-    int32_t alloc_kv_block() {{
-        if (free_kv_blocks.empty()) {{
-            fprintf(stderr, "[TimelyHybrid] Out of dynamic KV blocks!\\n");
-            std::abort();
+    bool evict_lru_snapshot(int exclude_idx = -1, const std::vector<bool>* protected_mask = nullptr) {{
+        int vic = -1;
+        uint64_t best_stamp = UINT64_MAX;
+        for (int pass = 0; pass < 2 && vic < 0; ++pass) {{
+            for (int i = 0; i < (int)prefix_cache.size(); ++i) {{
+                if (i == exclude_idx || !prefix_cache[i].valid) continue;
+                if (pass == 0 && protected_mask && i < (int)protected_mask->size() && (*protected_mask)[i]) continue;
+                if (prefix_cache[i].lru_stamp < best_stamp) {{
+                    best_stamp = prefix_cache[i].lru_stamp;
+                    vic = i;
+                }}
+            }}
+        }}
+        if (vic < 0) return false;
+        auto& e = prefix_cache[vic];
+        for (int32_t b : e.kv_blocks) release_kv_block(b);
+        if (e.snap_slot >= 0) release_lin_slot(e.snap_slot);
+        e.valid = false;
+        e.hash = 0;
+        e.lru_stamp = 0;
+        e.prefix_len = 0;
+        e.snap_slot = -1;
+        e.kv_blocks.clear();
+        e.prefix_toks.clear();
+        total_prefix_evictions++;
+        return true;
+    }}
+
+    int32_t alloc_kv_block(int exclude_idx = -1, const std::vector<bool>* protected_mask = nullptr) {{
+        while (free_kv_blocks.empty()) {{
+            if (!evict_lru_snapshot(exclude_idx, protected_mask)) {{
+                return -1;
+            }}
         }}
         int32_t blk = free_kv_blocks.back();
         free_kv_blocks.pop_back();
@@ -870,15 +940,16 @@ struct TimelyHybridHandle {{
 
     void release_kv_block(int32_t blk) {{
         if (blk < 0 || blk >= num_kv_blocks) return;
-        if (--kv_refcount[blk] == 0) {{
+        if (kv_refcount[blk] > 0 && --kv_refcount[blk] == 0) {{
             free_kv_blocks.push_back(blk);
         }}
     }}
 
-    int alloc_lin_slot() {{
-        if (free_lin_slots.empty()) {{
-            fprintf(stderr, "[TimelyHybrid] Out of linear state slots!\\n");
-            std::abort();
+    int alloc_lin_slot(int exclude_idx = -1, const std::vector<bool>* protected_mask = nullptr) {{
+        while (free_lin_slots.empty()) {{
+            if (!evict_lru_snapshot(exclude_idx, protected_mask)) {{
+                return -1;
+            }}
         }}
         int s = free_lin_slots.back();
         free_lin_slots.pop_back();
@@ -895,12 +966,14 @@ struct TimelyHybridHandle {{
             for (int32_t b : e.kv_blocks) release_kv_block(b);
             if (e.snap_slot >= 0) release_lin_slot(e.snap_slot);
             e.valid = false;
+            e.lru_stamp = 0;
             e.kv_blocks.clear();
             e.prefix_toks.clear();
             e.snap_slot = -1;
         }}
         total_prefix_hits = 0;
         total_prefix_snaps = 0;
+        total_prefix_evictions = 0;
     }}
 
     void init(const std::string& model_dir, int dev, int n_lin_slots, double hbm_cap_gb = 0.0) {{
@@ -990,6 +1063,15 @@ struct TimelyHybridHandle {{
         TIMELY_HIP_CHECK(hipMalloc(&d_samp_rows, (size_t)HCFG_MAX_BATCH * 4));
         TIMELY_HIP_CHECK(hipMalloc(&d_samp_reqs, (size_t)HCFG_MAX_BATCH * 4));
         TIMELY_HIP_CHECK(hipMalloc(&d_sampled, (size_t)HCFG_MAX_BATCH * 4));
+        TIMELY_HIP_CHECK(hipHostMalloc(&h_tok_ids, T * 4));
+        TIMELY_HIP_CHECK(hipHostMalloc(&h_positions, T * 4));
+        TIMELY_HIP_CHECK(hipHostMalloc(&h_slots, T * 4));
+        TIMELY_HIP_CHECK(hipHostMalloc(&h_req_idx, T * 4));
+        TIMELY_HIP_CHECK(hipHostMalloc(&h_lin_slot_ids, (size_t)HCFG_MAX_BATCH * 4));
+        TIMELY_HIP_CHECK(hipHostMalloc(&h_block_tables, (size_t)HCFG_MAX_BATCH * max_blocks_per_req * 4));
+        TIMELY_HIP_CHECK(hipHostMalloc(&h_samp_rows, (size_t)HCFG_MAX_BATCH * 4));
+        TIMELY_HIP_CHECK(hipHostMalloc(&h_samp_reqs, (size_t)HCFG_MAX_BATCH * 4));
+        TIMELY_HIP_CHECK(hipHostMalloc(&h_sampled, (size_t)HCFG_MAX_BATCH * 4));
 
         size_t f2 = 0;
         TIMELY_HIP_CHECK(hipMemGetInfo(&f2, &tot));
@@ -1029,9 +1111,11 @@ struct TimelyHybridHandle {{
     }}
 
     void upload_req_block_table(int req_row, const std::vector<int32_t>& bt) {{
+        int32_t* h_dst = h_block_tables + (size_t)req_row * max_blocks_per_req;
+        std::memcpy(h_dst, bt.data(), bt.size() * 4);
         TIMELY_HIP_CHECK(hipMemcpyAsync(
             d_block_tables + (size_t)req_row * max_blocks_per_req,
-            bt.data(), bt.size() * 4, hipMemcpyHostToDevice, s_comp));
+            h_dst, bt.size() * 4, hipMemcpyHostToDevice, s_comp));
     }}
 
     int32_t prefill_single_req(
@@ -1043,19 +1127,21 @@ struct TimelyHybridHandle {{
         upload_req_block_table(req_row, bt);
 
         for (int off = 0; off < M; off += max_toks) {{
+            if (off > 0) TIMELY_HIP_CHECK(hipStreamSynchronize(s_comp));
             int M_cur = std::min(max_toks, M - off);
             bool is_last = (off + M_cur == M);
-            std::vector<int32_t> pos(M_cur), sl(M_cur), ri(M_cur, req_row);
             for (int i = 0; i < M_cur; ++i) {{
                 int p = start_pos + off + i;
                 int phys_blk = bt[p / HCFG_BLOCK_SIZE];
-                pos[i] = p;
-                sl[i] = phys_blk * HCFG_BLOCK_SIZE + (p % HCFG_BLOCK_SIZE);
+                h_tok_ids[i] = toks[off + i];
+                h_positions[i] = p;
+                h_slots[i] = phys_blk * HCFG_BLOCK_SIZE + (p % HCFG_BLOCK_SIZE);
+                h_req_idx[i] = req_row;
             }}
-            TIMELY_HIP_CHECK(hipMemcpyAsync(d_tok_ids, toks + off, M_cur * 4, hipMemcpyHostToDevice, s_comp));
-            TIMELY_HIP_CHECK(hipMemcpyAsync(d_positions, pos.data(), M_cur * 4, hipMemcpyHostToDevice, s_comp));
-            TIMELY_HIP_CHECK(hipMemcpyAsync(d_slots, sl.data(), M_cur * 4, hipMemcpyHostToDevice, s_comp));
-            TIMELY_HIP_CHECK(hipMemcpyAsync(d_req_idx, ri.data(), M_cur * 4, hipMemcpyHostToDevice, s_comp));
+            TIMELY_HIP_CHECK(hipMemcpyAsync(d_tok_ids, h_tok_ids, M_cur * 4, hipMemcpyHostToDevice, s_comp));
+            TIMELY_HIP_CHECK(hipMemcpyAsync(d_positions, h_positions, M_cur * 4, hipMemcpyHostToDevice, s_comp));
+            TIMELY_HIP_CHECK(hipMemcpyAsync(d_slots, h_slots, M_cur * 4, hipMemcpyHostToDevice, s_comp));
+            TIMELY_HIP_CHECK(hipMemcpyAsync(d_req_idx, h_req_idx, M_cur * 4, hipMemcpyHostToDevice, s_comp));
 
             hipLaunchKernelGGL(timely_embed_lookup_bf16, dim3(M_cur), dim3(BLOCK_THREADS), 0, s_comp,
                 w_embed, d_tok_ids, nullptr, d_req_idx, nullptr, act_hidden, M_cur, HCFG_D);
@@ -1102,9 +1188,10 @@ struct TimelyHybridHandle {{
                     act_hidden, act_down_out, nw, act_norm, M_cur, HCFG_D, HCFG_RMS_EPS);
             }}
             if (is_last && sample_last) {{
-                int32_t sr = M_cur - 1, sq = 0;
-                TIMELY_HIP_CHECK(hipMemcpyAsync(d_samp_rows, &sr, 4, hipMemcpyHostToDevice, s_comp));
-                TIMELY_HIP_CHECK(hipMemcpyAsync(d_samp_reqs, &sq, 4, hipMemcpyHostToDevice, s_comp));
+                h_samp_rows[0] = M_cur - 1;
+                h_samp_reqs[0] = 0;
+                TIMELY_HIP_CHECK(hipMemcpyAsync(d_samp_rows, h_samp_rows, 4, hipMemcpyHostToDevice, s_comp));
+                TIMELY_HIP_CHECK(hipMemcpyAsync(d_samp_reqs, h_samp_reqs, 4, hipMemcpyHostToDevice, s_comp));
                 hipLaunchKernelGGL(timely_gather_rows_bf16, dim3(1), dim3(BLOCK_THREADS), 0, s_comp,
                     act_norm, d_samp_rows, act_sample_h, 1, HCFG_D);
                 gemm(1, HCFG_V, HCFG_D, act_sample_h, w_lm_head, act_logits);
@@ -1112,11 +1199,13 @@ struct TimelyHybridHandle {{
                     act_logits, d_samp_reqs, d_sampled, d_sampled, 1, HCFG_V);
             }}
         }}
-        if (!sample_last) return -1;
-        int32_t tok = 0;
-        TIMELY_HIP_CHECK(hipMemcpyAsync(&tok, d_sampled, 4, hipMemcpyDeviceToHost, s_comp));
+        if (!sample_last) {{
+            TIMELY_HIP_CHECK(hipStreamSynchronize(s_comp));
+            return -1;
+        }}
+        TIMELY_HIP_CHECK(hipMemcpyAsync(h_sampled, d_sampled, 4, hipMemcpyDeviceToHost, s_comp));
         TIMELY_HIP_CHECK(hipStreamSynchronize(s_comp));
-        return tok;
+        return h_sampled[0];
     }}
 
     void decode_batch_step(
@@ -1127,14 +1216,21 @@ struct TimelyHybridHandle {{
         int64_t lkv = (int64_t)num_kv_blocks * HCFG_BLOCK_SIZE * HCFG_HK * HCFG_DH;
         float sm_scale = 1.0f / sqrtf((float)HCFG_DH);
 
-        std::vector<int32_t> req_rows(B);
-        for (int b = 0; b < B; ++b) req_rows[b] = b;
+        for (int b = 0; b < B; ++b) {{
+            h_tok_ids[b] = tok_ids[b];
+            h_positions[b] = pos_ids[b];
+            h_slots[b] = kv_slots[b];
+            h_req_idx[b] = b;
+            h_lin_slot_ids[b] = lin_slots[b];
+            h_samp_rows[b] = b;
+            h_samp_reqs[b] = b;
+        }}
 
-        TIMELY_HIP_CHECK(hipMemcpyAsync(d_tok_ids, tok_ids, B * 4, hipMemcpyHostToDevice, s_comp));
-        TIMELY_HIP_CHECK(hipMemcpyAsync(d_positions, pos_ids, B * 4, hipMemcpyHostToDevice, s_comp));
-        TIMELY_HIP_CHECK(hipMemcpyAsync(d_slots, kv_slots, B * 4, hipMemcpyHostToDevice, s_comp));
-        TIMELY_HIP_CHECK(hipMemcpyAsync(d_req_idx, req_rows.data(), B * 4, hipMemcpyHostToDevice, s_comp));
-        TIMELY_HIP_CHECK(hipMemcpyAsync(d_lin_slot_ids, lin_slots, B * 4, hipMemcpyHostToDevice, s_comp));
+        TIMELY_HIP_CHECK(hipMemcpyAsync(d_tok_ids, h_tok_ids, B * 4, hipMemcpyHostToDevice, s_comp));
+        TIMELY_HIP_CHECK(hipMemcpyAsync(d_positions, h_positions, B * 4, hipMemcpyHostToDevice, s_comp));
+        TIMELY_HIP_CHECK(hipMemcpyAsync(d_slots, h_slots, B * 4, hipMemcpyHostToDevice, s_comp));
+        TIMELY_HIP_CHECK(hipMemcpyAsync(d_req_idx, h_req_idx, B * 4, hipMemcpyHostToDevice, s_comp));
+        TIMELY_HIP_CHECK(hipMemcpyAsync(d_lin_slot_ids, h_lin_slot_ids, B * 4, hipMemcpyHostToDevice, s_comp));
 
         hipLaunchKernelGGL(timely_embed_lookup_bf16, dim3(B), dim3(BLOCK_THREADS), 0, s_comp,
             w_embed, d_tok_ids, nullptr, d_req_idx, nullptr, act_hidden, B, HCFG_D);
@@ -1168,13 +1264,14 @@ struct TimelyHybridHandle {{
                 act_hidden, act_down_out, nw, act_norm, B, HCFG_D, HCFG_RMS_EPS);
         }}
 
-        TIMELY_HIP_CHECK(hipMemcpyAsync(d_samp_rows, req_rows.data(), B * 4, hipMemcpyHostToDevice, s_comp));
-        TIMELY_HIP_CHECK(hipMemcpyAsync(d_samp_reqs, req_rows.data(), B * 4, hipMemcpyHostToDevice, s_comp));
+        TIMELY_HIP_CHECK(hipMemcpyAsync(d_samp_rows, h_samp_rows, B * 4, hipMemcpyHostToDevice, s_comp));
+        TIMELY_HIP_CHECK(hipMemcpyAsync(d_samp_reqs, h_samp_reqs, B * 4, hipMemcpyHostToDevice, s_comp));
         gemm(B, HCFG_V, HCFG_D, act_norm, w_lm_head, act_logits);
         hipLaunchKernelGGL(timely_argmax_sample_bf16, dim3(B), dim3(BLOCK_THREADS), 0, s_comp,
             act_logits, d_samp_reqs, d_sampled, d_sampled, B, HCFG_V);
-        TIMELY_HIP_CHECK(hipMemcpyAsync(out_next_toks, d_sampled, B * 4, hipMemcpyDeviceToHost, s_comp));
+        TIMELY_HIP_CHECK(hipMemcpyAsync(h_sampled, d_sampled, B * 4, hipMemcpyDeviceToHost, s_comp));
         TIMELY_HIP_CHECK(hipStreamSynchronize(s_comp));
+        std::memcpy(out_next_toks, h_sampled, B * 4);
     }}
 
     int find_prefix_match(const int32_t* toks, int plen) {{
@@ -1191,22 +1288,52 @@ struct TimelyHybridHandle {{
         return best_idx;
     }}
 
-    void generate_batch_auto(
+    int generate_batch_auto(
         int B, const int32_t* const* prompts, const int32_t* prompt_lens, int gen_len,
         int32_t* out_tokens, double* out_ttft_ms, double* out_snap_ms,
         int32_t* out_cache_hit_toks, double* out_decode_tpot_ms
     ) {{
+        if (B <= 0 || B > HCFG_MAX_BATCH || B > num_linear_slots || gen_len <= 0 || !prompts || !prompt_lens) {{
+            return -1;
+        }}
+        int max_seq_cap = max_blocks_per_req * HCFG_BLOCK_SIZE;
+        int64_t total_needed_blks = 0;
+        for (int b = 0; b < B; ++b) {{
+            int plen = prompt_lens[b];
+            if (!prompts[b] || plen <= 0 || plen + gen_len > max_seq_cap) return -2;
+            total_needed_blks += (plen + gen_len + HCFG_BLOCK_SIZE - 1) / HCFG_BLOCK_SIZE;
+        }}
+        if (total_needed_blks > num_kv_blocks) return -3;
+
         TIMELY_HIP_CHECK(hipSetDevice(dev_id));
+        // Protect prefix cache entries matched by any request in this batch while evicting LRU snapshots to guarantee >= B free linear slots
+        std::vector<bool> protected_mask(prefix_cache.size(), false);
+        for (int b = 0; b < B; ++b) {{
+            int hi = find_prefix_match(prompts[b], prompt_lens[b]);
+            if (hi >= 0) protected_mask[hi] = true;
+        }}
+        while ((int)free_lin_slots.size() < B) {{
+            if (!evict_lru_snapshot(-1, &protected_mask)) return -4;
+        }}
+
         std::vector<int32_t> lin_slots(B, -1);
         std::vector<std::vector<int32_t>> bts(B);
         std::vector<int32_t> cur_toks(B, 0), cur_pos(B, 0);
+        auto cleanup_partial = [&]() {{
+            for (int b = 0; b < B; ++b) {{
+                for (int32_t pb : bts[b]) release_kv_block(pb);
+                bts[b].clear();
+                if (lin_slots[b] >= 0) {{ release_lin_slot(lin_slots[b]); lin_slots[b] = -1; }}
+            }}
+        }};
 
         // 1. Automatic 3-State Prefix Cache Lookup + Dynamic Block Allocation + Prefill for each request
         for (int b = 0; b < B; ++b) {{
             double t0 = now_us();
             int plen = prompt_lens[b];
             const int32_t* ptoks = prompts[b];
-            int lin_s = alloc_lin_slot();
+            int lin_s = alloc_lin_slot(-1, &protected_mask);
+            if (lin_s < 0) {{ cleanup_partial(); return -4; }}
             lin_slots[b] = lin_s;
 
             int hit_idx = find_prefix_match(ptoks, plen);
@@ -1217,7 +1344,8 @@ struct TimelyHybridHandle {{
 
             if (hit_idx >= 0) {{
                 // AUTOMATIC 3-State Prefix Cache HIT!
-                const auto& e = prefix_cache[hit_idx];
+                auto& e = prefix_cache[hit_idx];
+                e.lru_stamp = ++lru_clock;
                 matched_len = e.prefix_len;
                 total_prefix_hits++;
                 double ts0 = now_us();
@@ -1238,44 +1366,67 @@ struct TimelyHybridHandle {{
                     bts[b].push_back(pb);
                 }}
                 int need_blks = (plen + HCFG_BLOCK_SIZE - 1) / HCFG_BLOCK_SIZE;
-                while ((int)bts[b].size() < need_blks) bts[b].push_back(alloc_kv_block());
+                while ((int)bts[b].size() < need_blks) {{
+                    int32_t nb = alloc_kv_block(hit_idx, &protected_mask);
+                    if (nb < 0) {{ cleanup_partial(); return -5; }}
+                    bts[b].push_back(nb);
+                }}
                 cur_toks[b] = prefill_single_req(b, lin_s, bts[b], ptoks + matched_len, plen - matched_len, matched_len, true);
             }} else {{
                 // Cold Miss: zero linear state, dynamically allocate blocks
                 TIMELY_HIP_CHECK(hipMemsetAsync(d_conv_states + (size_t)lin_s * conv_slot_elems, 0, conv_slot_elems * 2ULL, s_comp));
                 TIMELY_HIP_CHECK(hipMemsetAsync(d_rec_states  + (size_t)lin_s * rec_slot_elems,  0, rec_slot_elems * 4ULL, s_comp));
                 int need_blks = (plen + HCFG_BLOCK_SIZE - 1) / HCFG_BLOCK_SIZE;
-                for (int k = 0; k < need_blks; ++k) bts[b].push_back(alloc_kv_block());
+                for (int k = 0; k < need_blks; ++k) {{
+                    int32_t nb = alloc_kv_block(-1, &protected_mask);
+                    if (nb < 0) {{ cleanup_partial(); return -5; }}
+                    bts[b].push_back(nb);
+                }}
 
                 // Automatically snapshot 3-state prefix at the longest generic `snap_stride` (256-tok) boundary < plen
+                // With LRU eviction when snapshot pool is full (so 12-prefix rotation & full-cache B=4 NEVER abort!)
                 int snap_len = (plen > snap_stride) ? (((plen - 1) / snap_stride) * snap_stride) : 0;
                 int free_cache_i = -1;
-                if (snap_len >= snap_stride && (int)free_lin_slots.size() >= (B - b + 1)) {{
-                    for (int i = 0; i < (int)prefix_cache.size(); ++i) {{
-                        if (!prefix_cache[i].valid) {{ free_cache_i = i; break; }}
+                int min_free_needed = (B - b); // (B - 1 - b) remaining batch slots + 1 slot for this snapshot
+                if (snap_len >= snap_stride && num_linear_slots > B) {{
+                    while ((int)free_lin_slots.size() < min_free_needed) {{
+                        if (!evict_lru_snapshot(-1, &protected_mask)) break;
+                    }}
+                    if ((int)free_lin_slots.size() >= min_free_needed) {{
+                        for (int i = 0; i < (int)prefix_cache.size(); ++i) {{
+                            if (!prefix_cache[i].valid) {{ free_cache_i = i; break; }}
+                        }}
+                        if (free_cache_i < 0 && evict_lru_snapshot(-1, &protected_mask)) {{
+                            for (int i = 0; i < (int)prefix_cache.size(); ++i) {{
+                                if (!prefix_cache[i].valid) {{ free_cache_i = i; break; }}
+                            }}
+                        }}
                     }}
                 }}
                 if (free_cache_i >= 0) {{
                     prefill_single_req(b, lin_s, bts[b], ptoks, snap_len, 0, false);
-                    int snap_s = alloc_lin_slot();
-                    TIMELY_HIP_CHECK(hipMemcpyAsync(
-                        d_conv_states + (size_t)snap_s * conv_slot_elems,
-                        d_conv_states + (size_t)lin_s * conv_slot_elems,
-                        conv_slot_elems * 2ULL, hipMemcpyDeviceToDevice, s_comp));
-                    TIMELY_HIP_CHECK(hipMemcpyAsync(
-                        d_rec_states + (size_t)snap_s * rec_slot_elems,
-                        d_rec_states + (size_t)lin_s * rec_slot_elems,
-                        rec_slot_elems * 4ULL, hipMemcpyDeviceToDevice, s_comp));
-                    auto& e = prefix_cache[free_cache_i];
-                    e.valid = true;
-                    e.prefix_len = snap_len;
-                    e.hash = hash_prefix_tokens(ptoks, snap_len);
-                    e.snap_slot = snap_s;
-                    e.prefix_toks.assign(ptoks, ptoks + snap_len);
-                    int n_pb = snap_len / HCFG_BLOCK_SIZE;
-                    e.kv_blocks.assign(bts[b].begin(), bts[b].begin() + n_pb);
-                    for (int32_t pb : e.kv_blocks) kv_refcount[pb]++;
-                    total_prefix_snaps++;
+                    int snap_s = alloc_lin_slot(-1, &protected_mask);
+                    if (snap_s >= 0) {{
+                        TIMELY_HIP_CHECK(hipMemcpyAsync(
+                            d_conv_states + (size_t)snap_s * conv_slot_elems,
+                            d_conv_states + (size_t)lin_s * conv_slot_elems,
+                            conv_slot_elems * 2ULL, hipMemcpyDeviceToDevice, s_comp));
+                        TIMELY_HIP_CHECK(hipMemcpyAsync(
+                            d_rec_states + (size_t)snap_s * rec_slot_elems,
+                            d_rec_states + (size_t)lin_s * rec_slot_elems,
+                            rec_slot_elems * 4ULL, hipMemcpyDeviceToDevice, s_comp));
+                        auto& e = prefix_cache[free_cache_i];
+                        e.valid = true;
+                        e.prefix_len = snap_len;
+                        e.hash = hash_prefix_tokens(ptoks, snap_len);
+                        e.lru_stamp = ++lru_clock;
+                        e.snap_slot = snap_s;
+                        e.prefix_toks.assign(ptoks, ptoks + snap_len);
+                        int n_pb = snap_len / HCFG_BLOCK_SIZE;
+                        e.kv_blocks.assign(bts[b].begin(), bts[b].begin() + n_pb);
+                        for (int32_t pb : e.kv_blocks) kv_refcount[pb]++;
+                        total_prefix_snaps++;
+                    }}
                     cur_toks[b] = prefill_single_req(b, lin_s, bts[b], ptoks + snap_len, plen - snap_len, snap_len, true);
                 }} else {{
                     cur_toks[b] = prefill_single_req(b, lin_s, bts[b], ptoks, plen, 0, true);
@@ -1297,7 +1448,9 @@ struct TimelyHybridHandle {{
                 int p = cur_pos[b];
                 int blk_i = p / HCFG_BLOCK_SIZE;
                 while ((int)bts[b].size() <= blk_i) {{
-                    bts[b].push_back(alloc_kv_block());
+                    int32_t nb = alloc_kv_block(-1, nullptr);
+                    if (nb < 0) {{ cleanup_partial(); return -5; }}
+                    bts[b].push_back(nb);
                     upload_req_block_table(b, bts[b]);
                 }}
                 kv_slots[b] = bts[b][blk_i] * HCFG_BLOCK_SIZE + (p % HCFG_BLOCK_SIZE);
@@ -1313,10 +1466,8 @@ struct TimelyHybridHandle {{
         *out_decode_tpot_ms = (gen_len > 1) ? (dec_ms / (double)(gen_len - 1)) : 0.0;
 
         // 3. Cleanly release unshared dynamic KV blocks & active linear slots
-        for (int b = 0; b < B; ++b) {{
-            for (int32_t pb : bts[b]) release_kv_block(pb);
-            release_lin_slot(lin_slots[b]);
-        }}
+        cleanup_partial();
+        return 0;
     }}
 }};
 
@@ -1356,7 +1507,11 @@ void timely_hybrid_mem_stats(
     *prefix_snaps = h->total_prefix_snaps;
 }}
 
-void timely_hybrid_generate_auto(
+int timely_hybrid_prefix_evictions(TimelyHybridHandle* h) {{
+    return h ? h->total_prefix_evictions : 0;
+}}
+
+int timely_hybrid_generate_auto(
     TimelyHybridHandle* h,
     int B,
     const int32_t* const* prompts,
@@ -1368,7 +1523,7 @@ void timely_hybrid_generate_auto(
     int32_t* out_cache_hit_toks,
     double* out_decode_tpot_ms
 ) {{
-    h->generate_batch_auto(B, prompts, prompt_lens, gen_len, out_tokens, out_ttft_ms, out_snap_ms, out_cache_hit_toks, out_decode_tpot_ms);
+    return h ? h->generate_batch_auto(B, prompts, prompt_lens, gen_len, out_tokens, out_ttft_ms, out_snap_ms, out_cache_hit_toks, out_decode_tpot_ms) : -1;
 }}
 
 }} // extern "C"

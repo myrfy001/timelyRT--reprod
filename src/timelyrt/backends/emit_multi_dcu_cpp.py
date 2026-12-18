@@ -626,8 +626,14 @@ int timely_tp2_generate_greedy(
 /* Single-step TP=2 latency benchmark (mode: 0=NB1, 1=NB2_unpart, 2=NB2_cu_part) */
 double timely_tp2_bench_step(TimelyTP2Handle* h, int M, int mode, int iters) {{
     int mbpr = h->ranks[0].max_blocks_per_req;
+    int n_kv = h->ranks[0].num_kv_blocks;
+    int stride_blks = std::max(1, n_kv / 128);
     std::vector<int32_t> toks(M), pos(M), sl(M), ri(M), btbl(128 * mbpr, 0);
-    for (int b = 0; b < 128 * mbpr; ++b) btbl[b] = b % 4096;
+    for (int r = 0; r < 128; ++r) {{
+        for (int b = 0; b < mbpr; ++b) {{
+            btbl[(size_t)r * mbpr + b] = (r * stride_blks + (b % stride_blks)) % n_kv;
+        }}
+    }}
     std::vector<TP2RankState::PrefillSeg> psegs;
     int n_dec = M;
     if (M >= 256) {{
@@ -641,14 +647,19 @@ double timely_tp2_bench_step(TimelyTP2Handle* h, int M, int mode, int iters) {{
             psegs.push_back({{r, off, len, 0}});
             for (int i = 0; i < len; ++i) {{
                 toks[off + i] = 500 + ((off + i) % 10000);
-                ri[off + i] = r; pos[off + i] = i; sl[off + i] = (r * 256 + i) % (4096 * 16);
+                ri[off + i] = r; pos[off + i] = i;
+                int pb = btbl[(size_t)r * mbpr + (i / CFG_BLOCK_SIZE)];
+                sl[off + i] = pb * CFG_BLOCK_SIZE + (i % CFG_BLOCK_SIZE);
             }}
         }}
     }} else {{
         for (int i = 0; i < M; ++i) {{
             toks[i] = 500 + (i % 10000);
             int r = i % 32;
-            ri[i] = r; pos[i] = 128 + (i / 32); sl[i] = (r * 256 + pos[i]) % (4096 * 16);
+            int p = 128 + (i / 32);
+            ri[i] = r; pos[i] = p;
+            int pb = btbl[(size_t)r * mbpr + (p / CFG_BLOCK_SIZE)];
+            sl[i] = pb * CFG_BLOCK_SIZE + (p % CFG_BLOCK_SIZE);
         }}
     }}
     std::vector<int32_t> sr = {{M - 1}}, sq = {{0}};
@@ -681,8 +692,14 @@ int timely_tp2_run_syncfree_trace(
     struct StepBuf {{ int32_t *tok, *pos, *sl, *ri; int M, n_dec; std::vector<TP2RankState::PrefillSeg> psegs; }};
     std::vector<StepBuf> bufs[2];
     int mbpr = h->ranks[0].max_blocks_per_req;
+    int n_kv = h->ranks[0].num_kv_blocks;
+    int stride_blks = std::max(1, n_kv / 128);
     std::vector<int32_t> btbl(128 * mbpr, 0);
-    for (int b = 0; b < 128 * mbpr; ++b) btbl[b] = b % 4096;
+    for (int r = 0; r < 128; ++r) {{
+        for (int b = 0; b < mbpr; ++b) {{
+            btbl[(size_t)r * mbpr + b] = (r * stride_blks + (b % stride_blks)) % n_kv;
+        }}
+    }}
 
     for (int r = 0; r < 2; ++r) {{
         TIMELY_HIP_CHECK(hipSetDevice(h->devs[r]));
@@ -699,10 +716,20 @@ int timely_tp2_run_syncfree_trace(
                 for (int k = 0; k < nr; ++k) {{
                     int off = k * per, ln = (k + 1 == nr) ? (M - off) : per;
                     psegs.push_back({{k, off, ln, 0}});
-                    for (int j = 0; j < ln; ++j) {{ q[off + j] = k; p[off + j] = j; s[off + j] = (k * 256 + j) % (4096 * 16); }}
+                    for (int j = 0; j < ln; ++j) {{
+                        q[off + j] = k; p[off + j] = j;
+                        int pb = btbl[(size_t)k * mbpr + (j / CFG_BLOCK_SIZE)];
+                        s[off + j] = pb * CFG_BLOCK_SIZE + (j % CFG_BLOCK_SIZE);
+                    }}
                 }}
             }} else {{
-                for (int j = 0; j < M; ++j) {{ q[j] = j % 32; p[j] = 128 + j / 32; s[j] = (q[j] * 256 + p[j]) % (4096 * 16); }}
+                for (int j = 0; j < M; ++j) {{
+                    int req = j % 32;
+                    int pos_j = 128 + j / 32;
+                    q[j] = req; p[j] = pos_j;
+                    int pb = btbl[(size_t)req * mbpr + (pos_j / CFG_BLOCK_SIZE)];
+                    s[j] = pb * CFG_BLOCK_SIZE + (pos_j % CFG_BLOCK_SIZE);
+                }}
             }}
             TIMELY_HIP_CHECK(hipMalloc(&bufs[r][i].tok, M * 4));
             TIMELY_HIP_CHECK(hipMalloc(&bufs[r][i].pos, M * 4));
@@ -746,6 +773,8 @@ int timely_tp2_run_syncfree_trace(
             TIMELY_HIP_CHECK(hipEventRecord(ev_e[r][i], cur_st));
             prev_nb = nb;
         }}
+        h->ranks[r].prefill_segs.clear();
+        h->ranks[r].num_dec_toks = 0;
     }};
     std::thread tr0([&]() {{ launch_rank_trace(0); }});
     std::thread tr1([&]() {{ launch_rank_trace(1); }});
@@ -1327,14 +1356,15 @@ struct P1D1Node {{
         return out_tok;
     }}
 
-    /* Round 3 Audit P1-6: Batched Decode step (B=1 or B=32 concurrent requests at ctx=pos) on node_d! */
+    /* Round 3 Audit P1-6 + R-14 Fix: Batched Decode step (B=1..32 concurrent requests at ctx=pos) on node_d!
+     * Always uses isolated Req 1..B physical KV pools [1152..] so B=1 NEVER collides with Req 0 P2P transfer [0..1087]! */
     void run_decode_batch(int B, int pos) {{
         TIMELY_HIP_CHECK(hipSetDevice(dev_id));
         std::vector<int32_t> toks(B, 888), poss(B, pos), slots(B), ridx(B), srows(B), sreqs(B);
         for (int i = 0; i < B; ++i) {{
-            int req_id = (B == 1) ? 0 : (1 + i);
+            int req_id = 1 + i;
             ridx[i] = req_id;
-            int blk_base = (B == 1) ? 0 : (1152 + i * 36);
+            int blk_base = 1152 + i * 36;
             slots[i] = (blk_base + (pos / CFG_BLOCK_SIZE)) * CFG_BLOCK_SIZE + (pos % CFG_BLOCK_SIZE);
             srows[i] = i; sreqs[i] = i;
         }}
@@ -1433,16 +1463,18 @@ void timely_1p1d_prefill_and_transfer_g(
     float sm_scale = 1.0f / sqrtf((float)CFG_DH);
 
     int step_chunk_cap = (np.max_toks / CFG_BLOCK_SIZE) * CFG_BLOCK_SIZE;
+    std::vector<int32_t> h_pos(step_chunk_cap), h_sl(step_chunk_cap), h_ri(step_chunk_cap, 0);
+    int32_t h_sr_val = 0, h_sq_val = 0;
     TIMELY_HIP_CHECK(hipEventRecord(h->ev_pre_start, np.s_comp));
     for (int off = 0; off < S; off += step_chunk_cap) {{
+        if (off > 0) TIMELY_HIP_CHECK(hipStreamSynchronize(np.s_comp));
         int chunk = std::min(step_chunk_cap, S - off);
         bool is_last_chunk = (off + chunk == S);
-        std::vector<int32_t> pos(chunk), sl(chunk), ri(chunk, 0);
-        for (int i = 0; i < chunk; ++i) {{ pos[i] = off + i; sl[i] = off + i; }}
+        for (int i = 0; i < chunk; ++i) {{ h_pos[i] = off + i; h_sl[i] = off + i; h_ri[i] = 0; }}
         TIMELY_HIP_CHECK(hipMemcpyAsync(np.d_tok_ids, prompt + off, chunk * 4, hipMemcpyHostToDevice, np.s_comp));
-        TIMELY_HIP_CHECK(hipMemcpyAsync(np.d_positions, pos.data(), chunk * 4, hipMemcpyHostToDevice, np.s_comp));
-        TIMELY_HIP_CHECK(hipMemcpyAsync(np.d_slots, sl.data(), chunk * 4, hipMemcpyHostToDevice, np.s_comp));
-        TIMELY_HIP_CHECK(hipMemcpyAsync(np.d_req_idx, ri.data(), chunk * 4, hipMemcpyHostToDevice, np.s_comp));
+        TIMELY_HIP_CHECK(hipMemcpyAsync(np.d_positions, h_pos.data(), chunk * 4, hipMemcpyHostToDevice, np.s_comp));
+        TIMELY_HIP_CHECK(hipMemcpyAsync(np.d_slots, h_sl.data(), chunk * 4, hipMemcpyHostToDevice, np.s_comp));
+        TIMELY_HIP_CHECK(hipMemcpyAsync(np.d_req_idx, h_ri.data(), chunk * 4, hipMemcpyHostToDevice, np.s_comp));
 
         hipLaunchKernelGGL(timely_embed_lookup_bf16, dim3(chunk), dim3(BLOCK_THREADS), 0, np.s_comp,
             np.w_embed, np.d_tok_ids, nullptr, np.d_req_idx, nullptr, np.act_hidden, chunk, CFG_D);
@@ -1500,9 +1532,9 @@ void timely_1p1d_prefill_and_transfer_g(
             np.run_res_norm(chunk, np.act_hidden, np.act_down_out, nw, np.act_norm);
         }}
         if (is_last_chunk) {{
-            int32_t sr = chunk - 1, sq = 0;
-            TIMELY_HIP_CHECK(hipMemcpyAsync(np.d_samp_rows, &sr, 4, hipMemcpyHostToDevice, np.s_comp));
-            TIMELY_HIP_CHECK(hipMemcpyAsync(np.d_samp_reqs, &sq, 4, hipMemcpyHostToDevice, np.s_comp));
+            h_sr_val = chunk - 1; h_sq_val = 0;
+            TIMELY_HIP_CHECK(hipMemcpyAsync(np.d_samp_rows, &h_sr_val, 4, hipMemcpyHostToDevice, np.s_comp));
+            TIMELY_HIP_CHECK(hipMemcpyAsync(np.d_samp_reqs, &h_sq_val, 4, hipMemcpyHostToDevice, np.s_comp));
             hipLaunchKernelGGL(timely_gather_rows_bf16, dim3(1), dim3(BLOCK_THREADS), 0, np.s_comp,
                 np.act_norm, np.d_samp_rows, np.act_sample_h, 1, CFG_D);
             np.gemm(1, CFG_V, CFG_D, np.act_sample_h, np.w_lm_head, np.act_logits);
@@ -1641,6 +1673,66 @@ void timely_1p1d_concurrent_interference(
 ) {{
     timely_1p1d_concurrent_interference_batched(h, prefill_len, dec_ctx_len, 1,
         out_iso_p50, out_iso_p95, out_conc_p50, out_conc_p95, out_conc_steps);
+}}
+
+/* R-14 Matched-Traffic Fig. 12: Identical 48 decode steps (B=dec_B, ctx=dec_ctx) + 2 x prefill_len arrivals
+ * triggered at step 4 and step 28, directly matching timely_tp2_bench_mixed_colocated! */
+void timely_1p1d_bench_mixed_matched(
+    Timely1P1DHandle* h, int dec_B, int dec_ctx, int prefill_len, int stream_g1,
+    double* out_iso_p50, double* out_iso_mean, double* out_iso_p95, double* out_iso_max,
+    double* out_mix_p50, double* out_mix_mean, double* out_mix_p95, double* out_mix_max,
+    double* out_avg_pre_ms, double* out_avg_wait_ms
+) {{
+    for (int w = 0; w < 4; ++w) h->node_d.run_decode_batch(dec_B, dec_ctx);
+    std::vector<double> iso_ms, mix_ms;
+    for (int s = 0; s < 24; ++s) {{
+        double t0 = now_us();
+        h->node_d.run_decode_batch(dec_B, dec_ctx + (s % 32));
+        iso_ms.push_back((now_us() - t0) / 1000.0);
+    }}
+    std::vector<int32_t> p(prefill_len, 888);
+    // Warmup prefill path once before timing
+    double wp_ms = 0.0, ww_ms = 0.0; int32_t wft = 0;
+    timely_1p1d_prefill_and_transfer(h, p.data(), prefill_len, stream_g1, &wp_ms, &ww_ms, &wft);
+
+    std::atomic<int> dec_step_atomic{{0}};
+    double pre_sum = 0.0, wait_sum = 0.0;
+    std::thread pre_thr([&]() {{
+        int triggers[2] = {{4, 28}};
+        for (int k = 0; k < 2; ++k) {{
+            while (dec_step_atomic.load(std::memory_order_acquire) < triggers[k]) {{
+                std::this_thread::yield();
+            }}
+            double pre_c = 0.0, wait_c = 0.0; int32_t ft_c = 0;
+            timely_1p1d_prefill_and_transfer(h, p.data(), prefill_len, stream_g1, &pre_c, &wait_c, &ft_c);
+            pre_sum += pre_c;
+            wait_sum += wait_c;
+        }}
+    }});
+    for (int step = 0; step < 48; ++step) {{
+        dec_step_atomic.store(step, std::memory_order_release);
+        double t0 = now_us();
+        h->node_d.run_decode_batch(dec_B, dec_ctx + (step % 32));
+        mix_ms.push_back((now_us() - t0) / 1000.0);
+    }}
+    dec_step_atomic.store(48, std::memory_order_release);
+    pre_thr.join();
+
+    double iso_sum = 0.0, mix_sum = 0.0;
+    for (double x : iso_ms) iso_sum += x;
+    for (double x : mix_ms) mix_sum += x;
+    std::sort(iso_ms.begin(), iso_ms.end());
+    std::sort(mix_ms.begin(), mix_ms.end());
+    *out_iso_p50 = iso_ms[iso_ms.size() / 2];
+    *out_iso_mean = iso_ms.empty() ? 0.0 : (iso_sum / iso_ms.size());
+    *out_iso_p95 = iso_ms[std::min(iso_ms.size() - 1, (size_t)(iso_ms.size() * 0.95))];
+    *out_iso_max = iso_ms.back();
+    *out_mix_p50 = mix_ms[mix_ms.size() / 2];
+    *out_mix_mean = mix_ms.empty() ? 0.0 : (mix_sum / mix_ms.size());
+    *out_mix_p95 = mix_ms[std::min(mix_ms.size() - 1, (size_t)(mix_ms.size() * 0.95))];
+    *out_mix_max = mix_ms.back();
+    *out_avg_pre_ms = pre_sum / 2.0;
+    *out_avg_wait_ms = wait_sum / 2.0;
 }}
 
 }} // extern "C"

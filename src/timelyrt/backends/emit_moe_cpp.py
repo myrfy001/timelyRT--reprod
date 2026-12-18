@@ -87,12 +87,26 @@ static constexpr int CFG_DH = {Dh};
 static constexpr int CFG_E = {E};
 static constexpr int CFG_LOCAL_E = CFG_E / 2;
 static constexpr int CFG_TOPK = {K};
-static constexpr int CFG_W_SLABS = 12; // 12 distinct slabs (~2.25 GiB/rank > L2 cache)
+static constexpr int CFG_W_SLABS = 12; // 12 distinct expert slabs (~6.75 GiB/rank > L2 cache)
 static constexpr int CFG_TOTAL_CUS = 120;
 static constexpr int CFG_CHUNK_SIZE = {int(host_ir.schedule_config.get("chunk_size", 512))};
 static constexpr int CFG_USE_GELU = {use_gelu_int};
 
 #define NCCL_CHK(c) do {{ ncclResult_t r=(c); if(r!=ncclSuccess){{fprintf(stderr,"RCCL err %d\\n",(int)r);exit(1);}} }} while(0)
+
+static __global__ void timely_moe_extract_q_bf16(
+    const hip_bfloat16* __restrict__ qkv,
+    hip_bfloat16* __restrict__ q_out,
+    int M, int q_dim, int qkv_dim
+) {{
+    int row = blockIdx.x;
+    if (row >= M) return;
+    const hip_bfloat16* src = qkv + (size_t)row * qkv_dim;
+    hip_bfloat16* dst = q_out + (size_t)row * q_dim;
+    for (int i = threadIdx.x; i < q_dim; i += blockDim.x) {{
+        dst[i] = src[i];
+    }}
+}}
 
 struct EP2SubPlan {{
     int tok_off = 0;
@@ -133,7 +147,8 @@ struct MoERank {{
     hip_bfloat16 *w_dn_slabs[CFG_W_SLABS] = {{nullptr}};
 
     int max_toks = 1024;
-    hip_bfloat16 *act_h = nullptr, *act_qkv = nullptr, *act_o = nullptr;
+    uint64_t weight_bytes_per_rank = 0;
+    hip_bfloat16 *act_h = nullptr, *act_qkv = nullptr, *act_q = nullptr, *act_o = nullptr;
     hip_bfloat16 *router_logits = nullptr, *router_logits_gemm = nullptr, *comb_out = nullptr;
 
     // Disjoint per-microbatch buffers [0] and [1] for race-free NB=2 staggering!
@@ -208,12 +223,18 @@ struct MoERank {{
             TIMELY_HIP_CHECK(hipMemcpy(w_gu_slabs[s], h_gu.data(), gu_elems * 2, hipMemcpyHostToDevice));
             TIMELY_HIP_CHECK(hipMemcpy(w_dn_slabs[s], h_dn.data(), dn_elems * 2, hipMemcpyHostToDevice));
         }}
+        weight_bytes_per_rank =
+            ((uint64_t)CFG_E * CFG_D
+             + (uint64_t)(CFG_HQ + 2 * CFG_HK) * CFG_DH * CFG_D
+             + (uint64_t)CFG_D * CFG_HQ * CFG_DH
+             + (uint64_t)CFG_W_SLABS * (gu_elems + dn_elems)) * 2ULL;
 
         size_t T = (size_t)max_toks;
         size_t P = T * CFG_TOPK;       // max pairs per rank (send/local)
         size_t P2 = 2 * P;             // max combined pairs received by 1 rank (local + remote)
         TIMELY_HIP_CHECK(hipMalloc(&act_h, T * CFG_D * 2));
         TIMELY_HIP_CHECK(hipMalloc(&act_qkv, T * (CFG_HQ + 2 * CFG_HK) * CFG_DH * 2));
+        TIMELY_HIP_CHECK(hipMalloc(&act_q, T * CFG_HQ * CFG_DH * 2));
         TIMELY_HIP_CHECK(hipMalloc(&act_o, T * CFG_D * 2));
         TIMELY_HIP_CHECK(hipMalloc(&router_logits, T * CFG_E * 2));
         TIMELY_HIP_CHECK(hipMalloc(&router_logits_gemm, T * CFG_E * 2));
@@ -313,12 +334,17 @@ struct MoERank {{
 
     void attn_and_permute_mb(int mb, const EP2SubPlan& sp) {{
         size_t o_off = (size_t)sp.tok_off * CFG_D;
-        size_t q_off = (size_t)sp.tok_off * (CFG_HQ + 2 * CFG_HK) * CFG_DH;
+        size_t qkv_off = (size_t)sp.tok_off * (CFG_HQ + 2 * CFG_HK) * CFG_DH;
+        size_t q_off = (size_t)sp.tok_off * CFG_HQ * CFG_DH;
         size_t r_off = (size_t)sp.tok_off * CFG_E;
         blas_lt.gemm_bf16_nt(s_comp, blas, sp.M_mb, (CFG_HQ + 2 * CFG_HK) * CFG_DH, CFG_D,
-                             act_h + o_off, w_qkv, act_qkv + q_off);
+                             act_h + o_off, w_qkv, act_qkv + qkv_off);
+        // R-14 Fix: Extract contiguous Q slice [M_mb, CFG_HQ*CFG_DH] from strided act_qkv [M_mb, (Hq+2*Hk)*Dh]
+        // so w_o reads exact row-aligned Q for both NB=1 and staggered NB=2!
+        hipLaunchKernelGGL(timely_moe_extract_q_bf16, dim3(sp.M_mb), dim3(BLOCK_THREADS), 0, s_comp,
+            act_qkv + qkv_off, act_q + q_off, sp.M_mb, CFG_HQ * CFG_DH, (CFG_HQ + 2 * CFG_HK) * CFG_DH);
         blas_lt.gemm_bf16_nt(s_comp, blas, sp.M_mb, CFG_D, CFG_HQ * CFG_DH,
-                             act_qkv + q_off, w_o, act_o + o_off);
+                             act_q + q_off, w_o, act_o + o_off);
         blas_lt.gemm_bf16_nt(s_comp, blas, sp.M_mb, CFG_E, CFG_D,
                              act_o + o_off, w_router, router_logits_gemm + r_off);
         if (sp.n_local > 0) {{
@@ -561,6 +587,10 @@ TimelyMoEHandle* timely_moe_create(int dev0, int dev1, int comm_cus) {{
 }}
 
 void timely_moe_destroy(TimelyMoEHandle* h) {{ delete h; }}
+
+double timely_moe_weights_gib_per_rank(TimelyMoEHandle* h) {{
+    return h ? ((double)h->ranks[0].weight_bytes_per_rank / (1024.0 * 1024.0 * 1024.0)) : 0.0;
+}}
 
 void timely_moe_repartition_cus(TimelyMoEHandle* h, int comm_cus) {{
     if (!h) return;
