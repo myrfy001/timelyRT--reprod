@@ -911,7 +911,7 @@ def build_latex_document(
 \begin{{center}}
 {{\sffamily\bfseries\Large 显式时间编译的大模型推理引擎在非 NVIDIA 加速器上的独立复现与深度实证：\\[2pt]以海光 DCU \texttt{{K500SM\_AI}} 为例}}\par\vspace{{6pt}}
 {{\sffamily\small 对照原论文 \emph{{TimelyRT: Compiling LLM Serving Engines with Explicit Time}} (\texttt{{arXiv:2612.14413v1}}) 的全栈复现、未公开工程揭示与无粉饰对照实证}}\par\vspace{{4pt}}
-{{\sffamily\scriptsize\color{{slatec}} 复现仓库：\texttt{{/mnt/share/timelyRT-reprod}} \;$\cdot$\; \texttt{{main}} (50 迭代 / 13 轮对抗审计 + 形式化验证 / Route-B v2) \;$\cdot$\; \texttt{{63/63}} 单测 + \texttt{{--verify-docs}}}}
+{{\sffamily\scriptsize\color{{slatec}} 复现仓库：\texttt{{/mnt/share/timelyRT-reprod}} \;$\cdot$\; \texttt{{main}} (51 迭代 / 14 轮对抗审计 + 形式化验证 / Route-B v2) \;$\cdot$\; \texttt{{64/64}} 单测 + \texttt{{--verify-docs}}}}
 \end{{center}}
 \vspace{{4pt}}
 
@@ -938,9 +938,9 @@ def build_latex_document(
   \item \textbf{{大量决定正确性与性能的工程细节未公开}}：原论文 12 页正文对诸多关键实现一笔带过——例如如何拆分编译单元实现真实增量重编、如何避免 Head-First KV 布局在跨卡 P2P 时截断非 16 整倍尾页、如何在多段 Prefill 下坚守“每步 1 次 H2D”、如何防止紧显存重入引发抢占震荡风暴、如何零堆分配匹配 BPE 合并 UTF-8 停止串、以及如何防止评估方法学上的“无意作弊”。
 \end{{enumerate}}
 
-为此，我们在海光 DCU \texttt{{K500SM\_AI}} 上从零独立构建了 TimelyRT 复现仓库（\texttt{{/mnt/share/timelyRT-reprod}}），历经 \textbf{{50 次模块化 Git 迭代}}与 \textbf{{13 轮保守/对抗式第一性原理审计}}（含全量 \texttt{{R-1..R-14}}/\texttt{{BUG-8}} 运行时修复、\texttt{{C-1..C-7}} 编译器形式化闭环与 \texttt{{III-1..III-6}} 评测方法学升级），贡献如下：
+为此，我们在海光 DCU \texttt{{K500SM\_AI}} 上从零独立构建了 TimelyRT 复现仓库（\texttt{{/mnt/share/timelyRT-reprod}}），历经 \textbf{{51 次模块化 Git 迭代}}与 \textbf{{14 轮保守/对抗式第一性原理审计}}（含全量 \texttt{{R-1..R-14}}/\texttt{{BUG-8}} 运行时修复、\texttt{{C-1..C-7}} 编译器形式化闭环与 \texttt{{III-1..III-6}} 评测方法学升级），贡献如下：
 \begin{{itemize}}\setlength{{\itemsep}}{{1.5pt}}\setlength{{\parsep}}{{0pt}}
-  \item \textbf{{完整非 NVIDIA 编译器与模型无关形式化验证闭环}}：独立实现纯 AST 前端、加固版 $O(L)$ 符号时间/Presburger 检查器、真 SSA 驱动的 L2 联合优化器、编译期 EUF 符号项图翻译验证器（覆盖 7 类非 Qwen 拓扑与对抗变异）、仿射/\texttt{{Placement}} 类型检查器、多态宿主有界协议模型检验器与全 \texttt{{.text}} 传递闭包 ELF 静态/无 \texttt{{torch}} 零分配门禁（\textbf{{63/63}} 自动化测试在真机 100\% 通过）。
+  \item \textbf{{完整非 NVIDIA 编译器与模型无关形式化验证闭环}}：独立实现纯 AST 前端、加固版 $O(L)$ 符号时间/Presburger 检查器、真 SSA 驱动的 L2 联合优化器、编译期 EUF 符号项图翻译验证器（覆盖 7 类非 Qwen 拓扑与对抗变异及 \texttt{{CFG\_*}} 维度一致性）、仿射/\texttt{{Placement}} 类型检查器、多态宿主有界协议模型检验器与全 \texttt{{.text}} 传递闭包 ELF 静态/无 \texttt{{torch}} 零分配门禁（\textbf{{64/64}} 自动化测试在真机 100\% 通过）。
   \item \textbf{{Route-B v2 独立 \texttt{{gfx928}} 内核与主控协同}}：在不调用任何 \texttt{{libtorch}}/\texttt{{vllm\_hcu}} 闭源算子的前提下，通过 112.3 TFLOP/s 16 KB 单缓冲 Prefill、120 CU 饱和 Packed-B 瘦矩阵与融合 \texttt{{GateUp+SiLU}}、1 KB 突发 Head-First GQA Decode、无墓碑后向移位 \texttt{{FlatPrefixCache}}、KV 水位门控与 16 档分桶预捕获图，实现\textbf{{单卡 24/24 指标全面反超 \texttt{{vllm\_hcu}} 与 \texttt{{SGLang}}}}。
   \item \textbf{{无粉饰全对照实证与 8 项新发现}}：逐表逐图核验原论文 Tables 1--4 与 Figs. 8--14，在\textbf{{同机同卡}}上完成三引擎 Online Poisson 对拍与 7,154 词元全序列对齐评估，坦诚披露所有平台下限、机制反转（MoE 128 专家 \texttt{{NB=2}}）、解析模型残余误差与真实捕获的工程缺陷。
 \end{{itemize}}
@@ -993,7 +993,7 @@ def build_latex_document(
 
 \section{{三层编译器基座与形式化语义检查}}
 
-如图~\ref{{fig:arch}} 所示，我们在 \texttt{{src/}} 下独立实现了严格遵循原论文 §3--§6 架构的三层编译管道，并针对常规单测难以触及的隐蔽语义漂移与运行时竞态，进一步构建了\textbf{{模型无关（Model-Agnostic）的四支柱形式化验证闭环}}（\textbf{{63/63}} 自动化测试在 \texttt{{node11-cf}} 100\% 通过）。
+如图~\ref{{fig:arch}} 所示，我们在 \texttt{{src/}} 下独立实现了严格遵循原论文 §3--§6 架构的三层编译管道，并针对常规单测难以触及的隐蔽语义漂移与运行时竞态，进一步构建了\textbf{{模型无关（Model-Agnostic）的四支柱形式化验证闭环}}（\textbf{{64/64}} 自动化测试在 \texttt{{node11-cf}} 100\% 通过）。
 
 \begin{{codebox}}{{Listing 1: Timely L1 规约、符号时间代数与 4 类良构性检查不变量}}
 \begin{{verbatim}}
@@ -1309,7 +1309,7 @@ $B{{=}}1$ / $B{{=}}4$ 解码 TPOT & \textbf{{{h_pa['native_64layer_decode_tpot_m
 \FloatBarrier
 \section{{超越原论文的 8 项第一性原理新发现与审计复盘}}
 
-相比单纯“复现出好看的数字”，50 轮迭代与 13 轮对抗式第一性原理审计带来的核心科学价值，在于揭示了以下 \textbf{{8 项原论文未公开的系统现实}}，并完整记录了被主动捕获与根除的真实缺陷与假胜利（表~\ref{{tab:audit}}）。
+相比单纯“复现出好看的数字”，51 轮迭代与 14 轮对抗式第一性原理审计带来的核心科学价值，在于揭示了以下 \textbf{{8 项原论文未公开的系统现实}}，并完整记录了被主动捕获与根除的真实缺陷与假胜利（表~\ref{{tab:audit}}）。
 
 \begin{{findingbox}}{{发现 1：纯无 \texttt{{torch}} 进程揭示 DTK 26.04 \texttt{{libamdhip64.so}} 驱动分配穿透}}
 在移除 \texttt{{torch}} 的独立 \texttt{{python3 -I}} 进程（\texttt{{III-1}}）中执行未屏蔽全局 \texttt{{operator new}} 拦截并结合 ELF 静态调用图验证后，我们精确测得：TimelyRT 自身编译的 C++20 主机（\texttt{{timelyrt\_host\_sched\_allocs}}）与 Route-B 单卡内核（\texttt{{vendor\_blas\_step\_heap\_allocs}}）均\textbf{{严格为 0}}；但海光 DTK 26.04 闭源驱动 \texttt{{libamdhip64.so}} 自身即便在 \texttt{{hipGraphLaunch}} 路径下，每步仍执行 \textbf{{$\sim$260--275 次内部 \texttt{{operator new}}}}（13 个稳态步累计 0.6B 3,583 次 / 8B 4,449 次；Fig. 13c 49K--89K 次；Poisson 58K--190K 次），而此前同进程加载 \texttt{{libtorch}} 时其全局 \texttt{{operator new}} 抢占完全掩盖了这一驱动事实。
@@ -1388,7 +1388,7 @@ MoE \texttt{{EP=2}} \& Fig. 14b & A100 \texttt{{NB=2}} 1.11$\times$；4 部署 9
 
 \FloatBarrier
 \section{{结论 (Conclusion)}}
-本文在海光 DCU \texttt{{K500SM\_AI}} 上从零独立复现了 TimelyRT 编译器框架，历经 50 轮迭代与 13 轮第一性原理严格审计，并构建了面向任意模型拓扑与多态状态池的通用形式化验证闭环（63/63 测试全通）。实证表明，显式逻辑时间与逐轴状态编译范式在非 NVIDIA 异构生态下不仅完全成立，更能凭借零 \texttt{{libtorch}}/零闭源框架依赖的 Route-B v2 独立 \texttt{{gfx928}} 内核与主机协同，在全部 \textbf{{24/24}} 个单卡核心指标上全面追平并反超海光原厂 \texttt{{vllm\_hcu}} 与 \texttt{{SGLang}}，并在同机同卡 Online Poisson、19.7 GiB 紧显存过载、对称双卡分离与前沿三态混合架构上全面印证乃至拓展了原论文成果。同时，本文客观披露的纯无 \texttt{{torch}} 驱动分配边界、EUF 翻译验证实战发现、\texttt{{gfx928}} 微架构规律、完整 128 专家 MoE 机制反转与无初值偏置代价模型误差，为非 NVIDIA 异构大模型推理编译研究建立了公开、严谨、可机检的一手基线。
+本文在海光 DCU \texttt{{K500SM\_AI}} 上从零独立复现了 TimelyRT 编译器框架，历经 51 轮迭代与 14 轮第一性原理严格审计，并构建了面向任意模型拓扑与多态状态池的通用形式化验证闭环（64/64 测试全通）。实证表明，显式逻辑时间与逐轴状态编译范式在非 NVIDIA 异构生态下不仅完全成立，更能凭借零 \texttt{{libtorch}}/零闭源框架依赖的 Route-B v2 独立 \texttt{{gfx928}} 内核与主机协同，在全部 \textbf{{24/24}} 个单卡核心指标上全面追平并反超海光原厂 \texttt{{vllm\_hcu}} 与 \texttt{{SGLang}}，并在同机同卡 Online Poisson、19.7 GiB 紧显存过载、对称双卡分离与前沿三态混合架构上全面印证乃至拓展了原论文成果。同时，本文客观披露的纯无 \texttt{{torch}} 驱动分配边界、EUF 翻译验证实战发现、\texttt{{gfx928}} 微架构规律、完整 128 专家 MoE 机制反转与无初值偏置代价模型误差，为非 NVIDIA 异构大模型推理编译研究建立了公开、严谨、可机检的一手基线。
 
 \begin{{thebibliography}}{{9}}\footnotesize\setlength{{\itemsep}}{{1.5pt}}
 \bibitem{{timelyrt}} Z. Bian, X. Yang, Z. Li, R. Ma, T. Ma, Z. Zhou, Y. Zhuo. \emph{{TimelyRT: Compiling LLM Serving Engines with Explicit Time}}. arXiv:2612.14413v1, Dec 2026.

@@ -278,7 +278,43 @@ impl RustSingleTableHost {{
         true
     }}
 
-    fn submit(&mut self, prompt: &[i32], max_new: usize) -> usize {{
+    fn rollback_slot(&mut self, r: usize) {{
+        for bi in 0..self.req_num_blocks[r] {{
+            let blk = self.block_tables[r * self.max_blocks_per_req + bi];
+            if blk >= 0 {{
+                let bu = blk as usize;
+                if self.pin_count[bu] > 0 {{
+                    self.pin_count[bu] -= 1;
+                }}
+                if self.pin_count[bu] == 0 && self.block_cache_key[bu].is_none() {{
+                    self.free_blocks.push(blk);
+                }}
+            }}
+        }}
+        self.req_num_blocks[r] = 0;
+        self.req_status[r] = 0;
+        self.req_has_gpu_tok[r] = 0;
+        self.req_outputs[r].clear();
+    }}
+
+    fn submit(&mut self, prompt: &[i32], max_new: usize) -> Result<usize, &'static str> {{
+        // R-2: Strict boundary pre-checks BEFORE mutating any host state (ZERO panic!)
+        if prompt.is_empty() {{
+            return Err("empty prompt");
+        }}
+        let max_seq_cap = self.max_blocks_per_req * CFG_BLOCK_SIZE;
+        let total_seq = match prompt.len().checked_add(max_new) {{
+            Some(v) => v,
+            None => return Err("sequence length overflow"),
+        }};
+        if total_seq > max_seq_cap {{
+            return Err("prompt_len + max_new exceeds max_seq_len");
+        }}
+        let need_blocks = (total_seq + CFG_BLOCK_SIZE - 1) / CFG_BLOCK_SIZE;
+        if need_blocks > self.num_kv_blocks {{
+            return Err("single request exceeds total KV pool capacity");
+        }}
+
         for r in 0..self.max_reqs {{
             if self.req_status[r] == 0 {{
                 self.req_status[r] = 1;
@@ -312,17 +348,53 @@ impl RustSingleTableHost {{
                         break;
                     }}
                 }}
-                return r;
+                return Ok(r);
             }}
         }}
-        panic!("RustSingleTableHost request table full");
+        Err("request table full")
     }}
 
-    fn run_batch(&mut self, prompts: &[Vec<i32>], max_new: usize) -> (Vec<Vec<i32>>, f64, f64, f64) {{
+    fn run_batch(&mut self, prompts: &[Vec<i32>], max_new: usize) -> Result<(Vec<Vec<i32>>, f64, f64, f64), &'static str> {{
         let t0 = Instant::now();
+        // R-7: Atomic batch pre-validation + full rollback on any mid-batch submit failure
+        let free_slots = self.req_status.iter().filter(|&&s| s == 0).count();
+        if prompts.len() > free_slots {{
+            return Err("insufficient free request slots");
+        }}
+        let max_seq_cap = self.max_blocks_per_req * CFG_BLOCK_SIZE;
+        for p in prompts {{
+            if p.is_empty() {{
+                return Err("empty prompt in batch");
+            }}
+            let total_seq = match p.len().checked_add(max_new) {{
+                Some(v) => v,
+                None => return Err("sequence length overflow"),
+            }};
+            if total_seq > max_seq_cap {{
+                return Err("prompt_len + max_new exceeds max_seq_len");
+            }}
+            let need_blocks = (total_seq + CFG_BLOCK_SIZE - 1) / CFG_BLOCK_SIZE;
+            if need_blocks > self.num_kv_blocks {{
+                return Err("single request exceeds total KV pool capacity");
+            }}
+        }}
         let mut slots = Vec::with_capacity(prompts.len());
         for p in prompts {{
-            slots.push(self.submit(p, max_new));
+            match self.submit(p, max_new) {{
+                Ok(r) => slots.push(r),
+                Err(e) => {{
+                    for &sr in &slots {{
+                        self.rollback_slot(sr);
+                    }}
+                    return Err(e);
+                }}
+            }}
+        }}
+        if max_new == 0 {{
+            for &r in &slots {{
+                self.rollback_slot(r);
+            }}
+            return Ok((vec![Vec::new(); prompts.len()], 0.0, 0.0, 0.0));
         }}
 
         let mut sum_prep_us = 0.0f64;
@@ -518,26 +590,14 @@ impl RustSingleTableHost {{
         }}
 
         // Release request slots (R-10: NEVER push cached blocks back to free_blocks!)
+        let out_seqs: Vec<Vec<i32>> = slots.iter().map(|&r| self.req_outputs[r].clone()).collect();
         for &r in &slots {{
-            for bi in 0..self.req_num_blocks[r] {{
-                let blk = self.block_tables[r * self.max_blocks_per_req + bi];
-                if blk >= 0 {{
-                    let bu = blk as usize;
-                    self.pin_count[bu] -= 1;
-                    if self.pin_count[bu] == 0 && self.block_cache_key[bu].is_none() {{
-                        self.free_blocks.push(blk);
-                    }}
-                }}
-            }}
-            self.req_num_blocks[r] = 0;
-            self.req_status[r] = 0;
-            self.req_has_gpu_tok[r] = 0;
+            self.rollback_slot(r);
         }}
         let total_ms = t0.elapsed().as_secs_f64() * 1e3;
-        let out_seqs = slots.iter().map(|&r| self.req_outputs[r].clone()).collect();
         let avg_prep = if prep_cnt > 0 {{ sum_prep_us / prep_cnt as f64 }} else {{ 0.0 }};
         let avg_bub = if bub_cnt > 0 {{ sum_bub_us / bub_cnt as f64 }} else {{ 0.0 }};
-        (out_seqs, total_ms, avg_prep, avg_bub)
+        Ok((out_seqs, total_ms, avg_prep, avg_bub))
     }}
 }}
 
@@ -573,19 +633,62 @@ fn main() {{
         prompts_parsed.push(vec![9707, 11, 358, 1079, 264]);
     }}
     let max_kv_cap: usize = if args.len() >= 7 {{ args[6].parse().unwrap_or(0) }} else {{ 0 }};
-    let aba_mode: bool = args.len() >= 8 && args[7] == "aba";
+    let mode_arg: &str = if args.len() >= 8 {{ args[7].as_str() }} else {{ "" }};
+    let aba_mode: bool = mode_arg == "aba";
 
     let max_reqs = std::cmp::max(batch_size, {max_reqs_default});
     let (mut host, ms) = RustSingleTableHost::new(model_dir, max_reqs, 4096, {chunk_default}, lead, max_kv_cap);
 
+    if mode_arg == "r2_r7_test" {{
+        let pa = prompts_parsed[0].clone();
+        // Seed prefix cache via one valid run first so half-batch rollback exercises pin_count restoration
+        let seed_ok = host.run_batch(&[pa.clone()], max_new).is_ok();
+        let empty_rejected = host.submit(&[], max_new).is_err();
+        let overlong = vec![1i32; host.max_blocks_per_req * CFG_BLOCK_SIZE + 1];
+        let overlong_rejected = host.submit(&overlong, max_new).is_err();
+        let half_batch_rejected = host.run_batch(&[pa.clone(), Vec::new()], max_new).is_err();
+        let active_after_half = host.req_status.iter().filter(|&&s| s != 0).count();
+        let pinned_after_half = host.pin_count.iter().filter(|&&p| p != 0).count();
+        let overflow_prompts: Vec<Vec<i32>> = (0..(host.max_reqs + 1)).map(|_| pa.clone()).collect();
+        let overflow_rejected = host.run_batch(&overflow_prompts, max_new).is_err();
+        let active_after_overflow = host.req_status.iter().filter(|&&s| s != 0).count();
+        let pinned_after_overflow = host.pin_count.iter().filter(|&&p| p != 0).count();
+        // Direct mid-submit rollback check: fill all slots except 0, then verify submit returns Err (no panic!)
+        let mut direct_slots = Vec::new();
+        for _ in 0..host.max_reqs {{
+            if let Ok(r) = host.submit(&pa, max_new) {{ direct_slots.push(r); }}
+        }}
+        let full_submit_rejected = host.submit(&pa, max_new).is_err();
+        for &r in &direct_slots {{ host.rollback_slot(r); }}
+        let inv_after_rollback = host.verify_block_invariants();
+        let recovery_ok = host.run_batch(&[pa], max_new).map(|(seqs, _, _, _)| seqs.len() == 1 && seqs[0].len() == max_new).unwrap_or(false);
+        let inv_final = host.verify_block_invariants();
+        println!(
+            "{{{{\\"target\\":\\"rust_r2_r7\\",\\"seed_ok\\":{{}},\\"empty_rejected\\":{{}},\\"overlong_rejected\\":{{}},\\"half_batch_rejected\\":{{}},\\"active_after_half\\":{{}},\\"pinned_after_half\\":{{}},\\"overflow_rejected\\":{{}},\\"active_after_overflow\\":{{}},\\"pinned_after_overflow\\":{{}},\\"full_submit_rejected\\":{{}},\\"inv_after_rollback\\":{{}},\\"recovery_ok\\":{{}},\\"block_invariants_ok\\":{{}}}}}}",
+            seed_ok, empty_rejected, overlong_rejected, half_batch_rejected, active_after_half, pinned_after_half,
+            overflow_rejected, active_after_overflow, pinned_after_overflow, full_submit_rejected,
+            inv_after_rollback, recovery_ok, inv_final
+        );
+        return;
+    }}
+
     if aba_mode && prompts_parsed.len() >= 2 {{
         let pa = prompts_parsed[0].clone();
         let pb = prompts_parsed[1].clone();
-        let (sa1, _, _, _) = host.run_batch(&[pa.clone()], max_new);
+        let (sa1, _, _, _) = match host.run_batch(&[pa.clone()], max_new) {{
+            Ok(v) => v,
+            Err(e) => {{ eprintln!("run_batch failed: {{}}", e); std::process::exit(2); }}
+        }};
         let hits_after_a1 = host.cache_hits;
-        let (sb, _, _, _) = host.run_batch(&[pb], max_new);
+        let (sb, _, _, _) = match host.run_batch(&[pb], max_new) {{
+            Ok(v) => v,
+            Err(e) => {{ eprintln!("run_batch failed: {{}}", e); std::process::exit(2); }}
+        }};
         let evicts_after_b = host.cache_evictions;
-        let (sa2, _, _, _) = host.run_batch(&[pa], max_new);
+        let (sa2, _, _, _) = match host.run_batch(&[pa], max_new) {{
+            Ok(v) => v,
+            Err(e) => {{ eprintln!("run_batch failed: {{}}", e); std::process::exit(2); }}
+        }};
         let hits_after_a2 = host.cache_hits;
         let inv_ok = host.verify_block_invariants();
         println!(
@@ -600,10 +703,16 @@ fn main() {{
 
     // Warmup 1 short run with distinct dummy tokens
     let dummy: Vec<i32> = (0..prompts_parsed[0].len()).map(|i| 100 + (i as i32 % 50)).collect();
-    let _ = host.run_batch(&vec![dummy; batch_size], 6);
+    if let Err(e) = host.run_batch(&vec![dummy; batch_size], 6) {{
+        eprintln!("warmup run_batch failed: {{}}", e);
+        std::process::exit(2);
+    }}
 
     let prompts: Vec<Vec<i32>> = (0..batch_size).map(|i| prompts_parsed[i % prompts_parsed.len()].clone()).collect();
-    let (seqs, total_ms, prep_us, bub_us) = host.run_batch(&prompts, max_new);
+    let (seqs, total_ms, prep_us, bub_us) = match host.run_batch(&prompts, max_new) {{
+        Ok(v) => v,
+        Err(e) => {{ eprintln!("run_batch failed: {{}}", e); std::process::exit(2); }}
+    }};
     let tput = (batch_size * max_new) as f64 / (total_ms / 1000.0);
     let all_seqs_json: String = seqs.iter().map(|s| {{
         format!("[{{}}]", s.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","))

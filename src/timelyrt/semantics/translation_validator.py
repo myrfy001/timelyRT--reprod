@@ -802,6 +802,49 @@ def validate_translation(
     aff_errs, placement = check_affine_and_placement(l2, host_ir, emitted_cpp)
     errors.extend(aff_errs)
 
+    # 1b. FV-Round 7: Model-Agnostic Emitted Dimension Lowering Check (`CFG_*` vs `l1.constants`)
+    if emitted_cpp and l1.constants:
+        cpp_clean = re.sub(r"/\*.*?\*/", "", emitted_cpp, flags=re.S)
+        cpp_clean = re.sub(r"//[^\n]*", "", cpp_clean)
+        dim_map = (
+            ("L", ("CFG_L", "HCFG_L")),
+            ("D", ("CFG_D", "HCFG_D")),
+            ("I", ("CFG_I", "HCFG_I")),
+            ("V", ("CFG_V", "HCFG_V")),
+            ("Hq", ("CFG_HQ", "HCFG_HQ")),
+            ("Hk", ("CFG_HK", "HCFG_HK")),
+            ("Dh", ("CFG_DH", "HCFG_DH")),
+        )
+        for l1_key, cpp_names in dim_map:
+            if l1_key not in l1.constants:
+                continue
+            raw_v = l1.constants[l1_key]
+            if not isinstance(raw_v, int) or isinstance(raw_v, bool):
+                continue
+            expected_val = int(raw_v)
+            found_val: Optional[int] = None
+            found_name: Optional[str] = None
+            for cname in cpp_names:
+                m_dim = re.search(
+                    rf"\b(?:static\s+)?constexpr\s+(?:int|int32_t|int64_t|size_t)\s+{cname}\s*=\s*(-?\d+)\s*;",
+                    cpp_clean,
+                )
+                if m_dim:
+                    found_val = int(m_dim.group(1))
+                    found_name = cname
+                    break
+            if found_val is None:
+                if host_ir.deployment_mode == "single_dense":
+                    errors.append(
+                        f"[DimensionLoweringError] L1 constant `{l1_key}={expected_val}` has no emitted "
+                        f"`{cpp_names[0]}` declaration in C++ host code"
+                    )
+            elif found_val != expected_val:
+                errors.append(
+                    f"[DimensionLoweringError] Emitted `{found_name} = {found_val}` != "
+                    f"L1 AST constant `{l1_key} = {expected_val}`"
+                )
+
     # 2. EUF Symbolic Term-Graph Equivalence (for single-DCU dense / arbitrary @timely.func C++20 lowering)
     l1_sig: Optional[LayerEUFSignature] = None
     em_sig: Optional[LayerEUFSignature] = None

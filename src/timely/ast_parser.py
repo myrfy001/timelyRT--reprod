@@ -223,13 +223,12 @@ class TimelyASTParser:
         return None
 
     def _parse_top_assign(self, node: ast.Assign) -> None:
-        if len(node.targets) != 1 or not isinstance(node.targets[0], ast.Name):
-            return
-        target_name = node.targets[0].id
         val = node.value
-        if isinstance(val, ast.Call):
+        # Single-target `State(...)` declaration
+        if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name) and isinstance(val, ast.Call):
             fn = _strip_timely_prefix(_dotted_name(val.func))
             if fn == "State":
+                target_name = node.targets[0].id
                 shape_raw = self._eval_const(val.args[0])
                 shape = tuple(shape_raw) if isinstance(shape_raw, (tuple, list)) else (shape_raw,)
                 fmt_node = val.args[1]
@@ -253,7 +252,31 @@ class TimelyASTParser:
                 )
                 self.module.states[target_name] = spec
                 return
-        self.module.constants[target_name] = self._eval_const(val)
+
+        const_val = self._eval_const(val)
+        for tgt in node.targets:
+            if isinstance(tgt, ast.Name):
+                self.module.constants[tgt.id] = const_val
+            elif isinstance(tgt, (ast.Tuple, ast.List)):
+                if not isinstance(const_val, (tuple, list)):
+                    raise TimelyParseError(
+                        f"Top-level unpack assignment '{ast.unparse(node)}' requires a tuple/list RHS, got {type(const_val).__name__}"
+                    )
+                if len(const_val) != len(tgt.elts):
+                    raise TimelyParseError(
+                        f"Top-level unpack assignment '{ast.unparse(node)}' length mismatch: "
+                        f"{len(tgt.elts)} targets vs {len(const_val)} values"
+                    )
+                for elt, v in zip(tgt.elts, const_val):
+                    if not isinstance(elt, ast.Name):
+                        raise TimelyParseError(
+                            f"Unsupported nested/non-name unpack target '{ast.unparse(elt)}' in '{ast.unparse(node)}'"
+                        )
+                    self.module.constants[elt.id] = v
+            else:
+                raise TimelyParseError(
+                    f"Unsupported top-level assignment target '{ast.unparse(tgt)}' in '{ast.unparse(node)}'"
+                )
 
     # --- Decorated function dispatch ---
 

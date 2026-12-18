@@ -242,7 +242,16 @@ class TimelyPythonHostEngine:
         return pairs, m
 
     def generate_batch(self, prompts: List[List[int]], max_new_tokens: int) -> BatchResult:
+        if max_new_tokens < 0:
+            raise ValueError(f"max_new_tokens must be >= 0, got {{max_new_tokens}}")
         n = len(prompts)
+        if n > self._max_reqs:
+            raise ValueError(f"Batch size {{n}} exceeds max_reqs={{self._max_reqs}}")
+        for idx, p in enumerate(prompts):
+            if not p:
+                raise ValueError(f"Prompt[{{idx}}] must be non-empty")
+        if n == 0 or max_new_tokens == 0:
+            return BatchResult(tokens=[[] for _ in range(n)], ttft_ms=0.0, tpot_ms=0.0, total_ms=0.0, avg_cpu_prep_us=0.0, avg_gpu_bubble_us=0.0)
         flat: List[int] = []
         offs: List[int] = [0]
         for p in prompts:
@@ -358,12 +367,28 @@ class TimelyPythonNativeHostEngine:
         self._out_compact = (ctypes.c_int32 * max_reqs)()
 
     def generate_batch(self, prompts: List[List[int]], max_new_tokens: int) -> BatchResult:
+        # R-2 / R-7: Atomic whole-batch pre-validation BEFORE mutating ANY req_status / free_blocks!
+        if max_new_tokens < 0:
+            raise ValueError(f"max_new_tokens must be >= 0, got {{max_new_tokens}}")
+        free_slots = [i for i in range(self.max_reqs) if self.req_status[i] == 0]
+        if len(prompts) > len(free_slots):
+            raise ValueError(f"Batch size {{len(prompts)}} exceeds available free slots ({{len(free_slots)}})")
+        max_seq_cap = self.max_blocks_per_req * self.BLOCK_SIZE
+        for idx, p in enumerate(prompts):
+            if not p or len(p) + max_new_tokens > max_seq_cap:
+                raise ValueError(f"Invalid prompt[{{idx}}] length {{len(p)}} + max_new={{max_new_tokens}} (cap={{max_seq_cap}})")
+            need_blks = (len(p) + max_new_tokens + self.BLOCK_SIZE - 1) // self.BLOCK_SIZE
+            if need_blks > self.num_kv_blocks:
+                raise ValueError(f"Prompt[{{idx}}] requires {{need_blks}} KV blocks > pool {{self.num_kv_blocks}}")
+        if not prompts or max_new_tokens == 0:
+            return BatchResult(
+                tokens=[[] for _ in prompts], ttft_ms=0.0, tpot_ms=0.0, total_ms=0.0,
+                avg_cpu_prep_us=0.0, avg_gpu_bubble_us=0.0,
+            )
+
         t0 = time.perf_counter()
         slots: List[int] = []
-        for p in prompts:
-            if not p or len(p) + max_new_tokens > self.max_blocks_per_req * self.BLOCK_SIZE:
-                raise ValueError(f"Invalid prompt length {{len(p)}} + max_new={{max_new_tokens}}")
-            r = next(i for i in range(self.max_reqs) if self.req_status[i] == 0)
+        for r, p in zip(free_slots, prompts):
             self.req_status[r] = 1
             self.req_prompts[r] = list(p)
             self.req_prompt_pos[r] = 0

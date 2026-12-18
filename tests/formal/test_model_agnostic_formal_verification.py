@@ -394,6 +394,21 @@ def test_model_agnostic_non_qwen_topologies_pass_euf_translation_validator():
             cpp_src = Path(res.emitted_files["host_cpp"]).read_text(encoding="utf-8")
             emitted_cpp_map[name] = (mfile, cpp_src)
 
+        # FV-Round 7: Verify ALL 7 non-Qwen topologies genuinely lowered tuple-unpacked dimensions (NOT Qwen3-8B defaults!)
+        for name, (_, cpp_src) in emitted_cpp_map.items():
+            for expected_decl in (
+                "static constexpr int CFG_L = 4;",
+                "static constexpr int CFG_D = 512;",
+                "static constexpr int CFG_I = 1024;",
+                "static constexpr int CFG_V = 4096;",
+                "static constexpr int CFG_HQ = 8;",
+                "static constexpr int CFG_HK = 4;",
+                "static constexpr int CFG_DH = 64;",
+            ):
+                assert expected_decl in cpp_src, (
+                    f"Topology '{name}' failed to lower '{expected_decl}' (fell back to default dimensions!)"
+                )
+
         # Verify mutated_residual_skip_h genuinely emitted out-of-place residual preserving `act_hidden`!
         assert "act_res_mid" in emitted_cpp_map["mutated_residual_skip_h"][1]
         assert "timely_fused_residual_rms_norm_out_bf16" in emitted_cpp_map["mutated_residual_skip_h"][1]
@@ -432,6 +447,22 @@ def test_model_agnostic_non_qwen_topologies_pass_euf_translation_validator():
         bad_cpp_2 = cpp_swp.replace("act_q, v_layer, k_layer", "act_q, k_layer, v_layer")
         tv2 = validate_translation(l1s, l2s, host_irs, emitted_cpp=bad_cpp_2)
         assert not tv2.ok and any("State-store term mismatch" in e for e in tv2.errors), f"Missed KV tamper: {tv2}"
+
+        # Tamper #3 (FV-Round 7): tamper CFG_L = 4 -> CFG_L = 36 -> MUST fail with [DimensionLoweringError]!
+        bad_cpp_dim = cpp_swp.replace("static constexpr int CFG_L = 4;", "static constexpr int CFG_L = 36;", 1)
+        tv3 = validate_translation(l1s, l2s, host_irs, emitted_cpp=bad_cpp_dim)
+        assert not tv3.ok and any("DimensionLoweringError" in e for e in tv3.errors), (
+            f"Missed CFG_L dimension tamper: {tv3}"
+        )
+
+        # Negative Control #4 (FV-Round 7): mismatched tuple unpack length MUST raise TimelyParseError (never silent drop!)
+        from timely.ast_parser import TimelyParseError, parse_source
+        bad_unpack_raised = False
+        try:
+            parse_source("L, D = 4, 512, 1024\n", label="bad_unpack")
+        except TimelyParseError:
+            bad_unpack_raised = True
+        assert bad_unpack_raised, "Mismatched top-level tuple unpack was silently ignored instead of raising TimelyParseError!"
 
 
 # =====================================================================
@@ -781,7 +812,9 @@ int timely_gpu_exec_step(
             assert p_mc.returncode == 0, f"mock_gpu.cpp failed: {p_mc.stderr}"
 
             rs_file = td_p / "engine_host.rs"
-            rs_file.write_text(emit_host_rust(host_ir), encoding="utf-8")
+            rs_src = emit_host_rust(host_ir)
+            assert "panic!(" not in rs_src, "FV-Round 7: Emitted Rust host must contain ZERO `panic!(` calls!"
+            rs_file.write_text(rs_src, encoding="utf-8")
             rs_bin = td_p / "rust_host_bin"
             p_rs = subprocess.run(
                 [rustc, "-O", str(rs_file), "-L", f"native={td_p}", "-l", "dylib=timely_engine",
@@ -821,6 +854,29 @@ int timely_gpu_exec_step(
             mj = json.loads(p_multi.stdout.strip().splitlines()[-1])
             assert len(mj["all_seqs"]) == 3 and all(len(s) == 4 for s in mj["all_seqs"])
             assert mj["block_invariants_ok"] is True
+
+            # FV-Round 7: Exercise Rust R-2/R-7 zero-panic bounds + half-batch atomic rollback + overflow rejection!
+            p_r2r7 = subprocess.run(
+                [str(rs_bin), "dummy_model", "1", "4", "1", f"{pa_csv};{pb_csv}", "16", "r2_r7_test"],
+                capture_output=True, text=True,
+            )
+            assert p_r2r7.returncode == 0, f"Rust r2_r7_test failed:\n{p_r2r7.stdout}\n{p_r2r7.stderr}"
+            r2j = json.loads(p_r2r7.stdout.strip().splitlines()[-1])
+            assert (
+                r2j["seed_ok"] is True
+                and r2j["empty_rejected"] is True
+                and r2j["overlong_rejected"] is True
+                and r2j["half_batch_rejected"] is True
+                and r2j["active_after_half"] == 0
+                and r2j["pinned_after_half"] == 0
+                and r2j["overflow_rejected"] is True
+                and r2j["active_after_overflow"] == 0
+                and r2j["pinned_after_overflow"] == 0
+                and r2j["full_submit_rejected"] is True
+                and r2j["inv_after_rollback"] is True
+                and r2j["recovery_ok"] is True
+                and r2j["block_invariants_ok"] is True
+            ), f"Rust R-2/R-7 atomic boundary/rollback check failed: {r2j}"
 
 
 # =============================================================================
@@ -964,4 +1020,176 @@ extern "C" int* timely_engine_step(int v) { return indirect_new_helper(v); }
         assert any("_Znwm" in e and "->" in e for e in r_bad_n.alloc_calls_in_hot_path), (
             f"Expected transitive _Znwm chain in report: {r_bad_n}"
         )
+
+
+def test_python_native_host_r2_r7_atomic_batch_validation():
+    """FV-Round 7: Verify BOTH `TimelyPythonNativeHostEngine` and `TimelyPythonHostEngine`
+    atomically pre-validate whole batches (`max_new_tokens >= 0`, non-empty, length cap,
+    KV pool cap, and free slots >= batch_size) with ZERO slot/block leak on failure!
+    Runs against a real compiled `g++` mock `.so` when `g++` is available, and falls back
+    to an in-process mock FFI library otherwise (never skips!)."""
+    import importlib.util
+    import sys as _sys
+    from timelyrt.backends.emit_host_python import emit_host_python
+
+    l1 = parse_files([
+        ROOT / "src/specs/models/qwen3_06b.py",
+        ROOT / "src/specs/flows/continuous_batch.py",
+        ROOT / "src/specs/hardware/k500sm_1x.py",
+    ], module_name="py_r2r7_formal")
+    _, host_ir, _, _ = run_optimization_pipeline(l1, check_module(l1))
+
+    gxx = shutil.which("g++")
+    with tempfile.TemporaryDirectory(prefix="timely_py_r2r7_") as td:
+        td_p = Path(td)
+        py_path = td_p / "engine_host.py"
+        py_path.write_text(emit_host_python(host_ir), encoding="utf-8")
+        spec = importlib.util.spec_from_file_location("timely_emitted_py_host_r2r7", py_path)
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        _sys.modules[spec.name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        finally:
+            _sys.modules.pop(spec.name, None)
+
+        orig_cdll = mod.ctypes.CDLL
+        if gxx:
+            mock_cpp = td_p / "mock_py_gpu.cpp"
+            mock_cpp.write_text(r"""
+#include <cstdint>
+#include <cstring>
+struct TimelyMemStats {
+    uint64_t total_hbm_bytes, weights_bytes, working_mem_bytes, kv_pool_bytes;
+    int32_t kv_capacity_tokens, num_kv_blocks;
+    uint64_t phys_weights_bytes, phys_working_mem_bytes, phys_kv_pool_bytes;
+    int32_t total_preemptions, total_prefix_evictions;
+};
+extern "C" {
+void* timely_engine_create(const char*, int, int, int, int, int, int, double) { return new int(1); }
+void timely_engine_destroy(void* h) { delete (int*)h; }
+int timely_engine_get_mem_stats(void*, TimelyMemStats* st) {
+    std::memset(st, 0, sizeof(*st));
+    st->num_kv_blocks = 32;
+    st->kv_capacity_tokens = 32 * 16;
+    return 0;
+}
+void timely_engine_clear_prefix_cache(void*) {}
+void timely_engine_set_stop_seq(void*, int32_t, const int32_t*, int32_t) {}
+void timely_engine_set_stop_utf8(void*, int32_t, int32_t, const uint8_t*, const int32_t*, const uint8_t*, int32_t) {}
+uint64_t timely_engine_get_step_alloc_count(void*) { return 0; }
+void timely_engine_get_alloc_breakdown(void*, uint64_t* a, uint64_t* b, uint64_t* c, uint64_t* d, uint64_t* e, uint64_t* f) {
+    if (a) *a = 0; if (b) *b = 0; if (c) *c = 0; if (d) *d = 0; if (e) *e = 0; if (f) *f = 0;
+}
+int32_t timely_engine_submit(void*, const int32_t*, int32_t, int32_t) { return 0; }
+int32_t timely_engine_step(void*, int32_t*, int32_t*, int32_t, void*) { return 0; }
+int timely_engine_generate_batch(void*, const int32_t*, const int32_t*, int n, int max_new, int32_t* out,
+                                 double* ttft, double* tpot, double* tot, double* prep, double* bub) {
+    for (int i = 0; i < n * max_new; ++i) out[i] = 42 + (i % 10);
+    if (ttft) *ttft = 1.0; if (tpot) *tpot = 0.5; if (tot) *tot = 2.0; if (prep) *prep = 5.0; if (bub) *bub = 1.0;
+    return 0;
+}
+int timely_gpu_exec_step(void*, int, int, const int32_t*, const int32_t*, const int32_t*, const int32_t*,
+                         const uint8_t*, int, const int32_t*, const int32_t*, int num_samples, int,
+                         const int32_t*, int, int32_t* out_compact, int prev_num_samples, int drain_only,
+                         double* step_us, double* bub_us) {
+    if (step_us) *step_us = 10.0; if (bub_us) *bub_us = 1.0;
+    int cnt = drain_only ? prev_num_samples : num_samples;
+    for (int i = 0; i < cnt; ++i) out_compact[i] = 77 + i;
+    return cnt;
+}
+}
+""", encoding="utf-8")
+            mock_so = td_p / "libmock_py_gpu.so"
+            p_mc = subprocess.run([gxx, "-O2", "-shared", "-fPIC", str(mock_cpp), "-o", str(mock_so)], capture_output=True, text=True)
+            assert p_mc.returncode == 0, p_mc.stderr
+            lib_arg = mock_so
+        else:
+            class _Fn:
+                def __init__(self, impl):
+                    self._impl = impl
+                    self.argtypes = None
+                    self.restype = None
+                def __call__(self, *a):
+                    return self._impl(*a)
+
+            class _FakeLib:
+                def __init__(self, _path):
+                    self.timely_engine_create = _Fn(lambda *a: 1)
+                    self.timely_engine_destroy = _Fn(lambda *a: None)
+                    def _ms(_h, st_ptr):
+                        st = st_ptr._obj
+                        st.num_kv_blocks = 32
+                        st.kv_capacity_tokens = 32 * 16
+                        return 0
+                    self.timely_engine_get_mem_stats = _Fn(_ms)
+                    self.timely_engine_clear_prefix_cache = _Fn(lambda *a: None)
+                    self.timely_engine_set_stop_seq = _Fn(lambda *a: None)
+                    self.timely_engine_set_stop_utf8 = _Fn(lambda *a: None)
+                    self.timely_engine_get_step_alloc_count = _Fn(lambda *a: 0)
+                    self.timely_engine_get_alloc_breakdown = _Fn(lambda *a: None)
+                    self.timely_engine_submit = _Fn(lambda *a: 0)
+                    self.timely_engine_step = _Fn(lambda *a: 0)
+                    def _gb(_h, _fl, _of, n, mn, out, ttft, tpot, tot, prep, bub):
+                        for i in range(n * mn):
+                            out[i] = 42 + (i % 10)
+                        ttft._obj.value = 1.0; tpot._obj.value = 0.5; tot._obj.value = 2.0
+                        prep._obj.value = 5.0; bub._obj.value = 1.0
+                        return 0
+                    self.timely_engine_generate_batch = _Fn(_gb)
+                    def _gstep(_h, _s, _ps, _ti, _po, _sl, _ri, _up, _nt, _sr, _sq, ns, _ad, _bt, _dt, out, pns, drain, sus, bus):
+                        sus._obj.value = 10.0; bus._obj.value = 1.0
+                        cnt = pns if drain else ns
+                        for i in range(cnt):
+                            out[i] = 77 + i
+                        return cnt
+                    self.timely_gpu_exec_step = _Fn(_gstep)
+
+            mod.ctypes.CDLL = _FakeLib
+            lib_arg = "in_process_mock.so"
+
+        try:
+            # 1. TimelyPythonNativeHostEngine atomic pre-validation & zero slot leak
+            eng = mod.TimelyPythonNativeHostEngine(lib_arg, "dummy_model", max_reqs=2, max_seq_len=128, chunk_size=64, lead_steps=0)
+            init_free = list(eng.free_blocks)
+            for bad_prompts, bad_max_new in [
+                ([[1, 2, 3]], -1),                     # negative max_new
+                ([[1, 2, 3], []], 4),                  # half-batch empty 2nd prompt
+                ([[1, 2, 3], [1] * 126], 4),           # half-batch overlong 2nd prompt (> 128)
+                ([[1, 2], [3, 4], [5, 6]], 4),         # exceeds max_reqs=2 (must raise ValueError, NOT StopIteration!)
+            ]:
+                raised = False
+                try:
+                    eng.generate_batch(bad_prompts, bad_max_new)
+                except ValueError:
+                    raised = True
+                assert raised, f"Expected ValueError for prompts={bad_prompts}, max_new={bad_max_new}"
+                assert eng.req_status == [0, 0], f"Slot leaked after rejected batch! req_status={eng.req_status}"
+                assert eng.free_blocks == init_free, "KV blocks mutated after rejected batch!"
+
+            # Valid batch right after rejected batches succeeds cleanly!
+            res = eng.generate_batch([[1, 2, 3], [4, 5, 6]], 3)
+            assert len(res.tokens) == 2 and all(len(s) == 3 for s in res.tokens)
+            assert eng.req_status == [0, 0] and sorted(eng.free_blocks) == sorted(init_free)
+            eng.close()
+
+            # 2. TimelyPythonHostEngine wrapper atomic pre-validation
+            weng = mod.TimelyPythonHostEngine(lib_arg, "dummy_model", max_reqs=2, max_seq_len=128, chunk_size=64, lead_steps=0)
+            for bad_prompts, bad_max_new in [
+                ([[1, 2, 3]], -1),
+                ([[1, 2, 3], []], 4),
+                ([[1, 2], [3, 4], [5, 6]], 4),
+            ]:
+                raised = False
+                try:
+                    weng.generate_batch(bad_prompts, bad_max_new)
+                except ValueError:
+                    raised = True
+                assert raised, f"Wrapper failed to reject prompts={bad_prompts}, max_new={bad_max_new}"
+            wres = weng.generate_batch([[1, 2, 3]], 3)
+            assert len(wres.tokens) == 1 and len(wres.tokens[0]) == 3
+            weng.close()
+        finally:
+            mod.ctypes.CDLL = orig_cdll
+
 
