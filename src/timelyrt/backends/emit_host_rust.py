@@ -564,7 +564,7 @@ fn main() {{
         }} else {{
             args[5].clone()
         }};
-        for part in raw_arg.split(';').filter(|s| !s.trim().is_empty()) {{
+        for part in raw_arg.split(|c| c == ';' || c == '\\n').filter(|s| !s.trim().is_empty()) {{
             let seq: Vec<i32> = part.split(',').filter_map(|s| s.trim().parse::<i32>().ok()).collect();
             if !seq.is_empty() {{ prompts_parsed.push(seq); }}
         }}

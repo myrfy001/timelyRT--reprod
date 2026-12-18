@@ -265,38 +265,52 @@ def verify_model(name: str, model_spec: Path, model_dir: str, max_new: int = 32)
     rust_bin = res.built_artifacts["rust_bin"]
     csv_ids = ",".join(str(x) for x in prompt_ids)
     r_proc = subprocess.run(
-        [rust_bin, model_dir, "0", csv_ids, str(max_new), "1", "1", "0", "all_seqs"],
+        [rust_bin, model_dir, "1", str(max_new), "1", csv_ids],
         capture_output=True, text=True, check=True,
     )
     rust_out = json.loads(r_proc.stdout.strip().splitlines()[-1])
     assert rust_out["target"] == "rust_native_host"
     assert rust_out["first_seq"] == ref_toks, f"Independent Rust Host B=1 mismatch on {name}!"
-    assert rust_out.get("invariants_ok", True), f"Rust B=1 block invariants violated: {rust_out}"
+    assert rust_out.get("block_invariants_ok", True), f"Rust B=1 block invariants violated: {rust_out}"
 
     b32_file = out_dir / "b32_distinct_prompts.txt"
     b32_file.write_text("\n".join(",".join(str(x) for x in p) for p in prompts_b32), encoding="utf-8")
     r_proc_b32 = subprocess.run(
-        [rust_bin, model_dir, "0", f"@{b32_file}", str(max_new), "1", "32", "0", "all_seqs"],
+        [rust_bin, model_dir, "32", str(max_new), "1", f"@{b32_file}"],
         capture_output=True, text=True, check=True,
     )
     rust_b32 = json.loads(r_proc_b32.stdout.strip().splitlines()[-1])
     assert rust_b32["target"] == "rust_native_host"
     assert rust_b32["all_seqs"] == r_lead1_b32.tokens, f"Independent Rust Host B=32 ALL-32 distinct mismatch on {name}!"
-    assert rust_b32.get("invariants_ok", True), f"Rust B=32 block invariants violated: {rust_b32}"
+    assert rust_b32.get("block_invariants_ok", True), f"Rust B=32 block invariants violated: {rust_b32}"
 
-    # Rust A->B->A prefix cache reuse & tight-pool eviction (R-10, R-11, III-2)
-    aba_prompt_ids = (prompt_ids * 2)[:24]
-    aba_csv = ",".join(str(x) for x in aba_prompt_ids)
+    # Rust A->B->A prefix cache reuse (cap=12) & tight-pool LRU eviction (cap=4) (R-10, R-11, III-2)
+    aba_a_csv = ",".join(str(x) for x in prompts_b32[0])
+    aba_b_csv = ",".join(str(x) for x in prompts_b32[1])
     r_proc_aba = subprocess.run(
-        [rust_bin, model_dir, "0", aba_csv, "8", "1", "1", "12", "aba"],
+        [rust_bin, model_dir, "1", "8", "1", f"{aba_a_csv};{aba_b_csv}", "12", "aba"],
         capture_output=True, text=True, check=True,
     )
     rust_aba = json.loads(r_proc_aba.stdout.strip().splitlines()[-1])
-    assert rust_aba["aba_exact_match"] is True and rust_aba["prefix_hits"] >= 1 and rust_aba["invariants_ok"] is True, (
-        f"Rust A->B->A cache reuse & tight-pool eviction failed: {rust_aba}"
+    assert rust_aba["a1_eq_a2"] is True and rust_aba["hits_after_a2"] >= 1 and rust_aba["block_invariants_ok"] is True, (
+        f"Rust A->B->A cache reuse failed: {rust_aba}"
     )
-    print(f"[Independent Rust Host]   B=1 & 32/32 distinct EXACT | A->B->A hit={rust_aba['prefix_hits']}, "
-          f"evict={rust_aba['prefix_evictions']} | B=1 prep={rust_out['cpu_prep_us']:.1f}us, "
+    r_proc_aba_ev = subprocess.run(
+        [rust_bin, model_dir, "1", "8", "1", f"{aba_a_csv};{aba_b_csv}", "3", "aba"],
+        capture_output=True, text=True, check=True,
+    )
+    rust_aba_ev = json.loads(r_proc_aba_ev.stdout.strip().splitlines()[-1])
+    assert rust_aba_ev["a1_eq_a2"] is True and rust_aba_ev["total_evictions"] >= 1 and rust_aba_ev["block_invariants_ok"] is True, (
+        f"Rust tight-pool LRU eviction failed: {rust_aba_ev}"
+    )
+    rust_aba["tight_pool_eviction_check"] = {
+        "max_kv_cap": 3,
+        "total_evictions": rust_aba_ev["total_evictions"],
+        "a1_eq_a2": rust_aba_ev["a1_eq_a2"],
+        "block_invariants_ok": rust_aba_ev["block_invariants_ok"],
+    }
+    print(f"[Independent Rust Host]   B=1 & 32/32 distinct EXACT | A->B->A hit={rust_aba['hits_after_a2']}, "
+          f"tight_evict={rust_aba_ev['total_evictions']} | B=1 prep={rust_out['cpu_prep_us']:.1f}us, "
           f"bub={rust_out['gpu_bubble_us']:.1f}us | B=32 prep={rust_b32['cpu_prep_us']:.1f}us, "
           f"bub={rust_b32['gpu_bubble_us']:.1f}us, tput={rust_b32['throughput_tok_s']:.1f}tok/s")
 

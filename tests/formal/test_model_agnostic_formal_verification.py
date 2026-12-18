@@ -570,19 +570,23 @@ int main() {{
         oracle[k] = b;
     }}
 
-    // 500 cycles of 100% turnover: verify 0 tombstones (state in {{0,1}}), 100% oracle match, 0 allocs!
+    // 500 cycles of 100% turnover: verify 0 tombstones (state in {{0,1}}), 100% oracle match, 0 allocs in FlatPrefixCache!
     g_allocs = 0;
-    g_in_steady = true;
     for (int step = 0; step < 500; ++step) {{
         pins[step % N] = 1;
+        g_in_steady = true;
         int32_t ev = fc.evict_lru_unpinned(pins.data());
+        g_in_steady = false;
         assert(ev >= 0 && pins[ev] == 0);
-        // Remove evicted block from oracle
+        // Remove evicted block from oracle (outside g_in_steady since std::unordered_map allocates)
         for (auto it = oracle.begin(); it != oracle.end(); ++it) {{
             if (it->second == ev) {{ oracle.erase(it); break; }}
         }}
         uint64_t nk = 10000ULL + step * 7ULL + 3ULL;
-        assert(fc.insert(0ULL, nk, ev));
+        g_in_steady = true;
+        bool ins_ok = fc.insert(0ULL, nk, ev);
+        g_in_steady = false;
+        assert(ins_ok);
         oracle[nk] = ev;
         pins[step % N] = 0;
 
@@ -593,13 +597,17 @@ int main() {{
             if (fc.table[i].state == 1) ++cnt;
         }}
         assert(cnt == (int)oracle.size());
+        g_in_steady = true;
         for (const auto& kv : oracle) {{
             assert(fc.find_and_touch(0ULL, kv.first) == kv.second);
         }}
+        g_in_steady = false;
     }}
     // Also test clear_unpinned() with partial pin -> remaining pinned key still reachable!
     pins[5] = 1;
+    g_in_steady = true;
     fc.clear_unpinned(pins.data(), free_stack.data(), free_top);
+    g_in_steady = false;
     int rem = 0;
     for (int i = 0; i < fc.cap; ++i) {{
         assert(fc.table[i].state == 0 || fc.table[i].state == 1);
@@ -607,9 +615,10 @@ int main() {{
     }}
     assert(rem == 1 && free_top == N - 1);
     pins[5] = 0;
+    g_in_steady = true;
     fc.clear_unpinned(pins.data(), free_stack.data(), free_top);
-    assert(free_top == N);
     g_in_steady = false;
+    assert(free_top == N);
 
     assert(g_allocs == 0);
     fc.destroy();
@@ -632,6 +641,7 @@ int main() {{
         if rustc:
             mock_cpp = td_p / "mock_gpu.cpp"
             mock_cpp.write_text(r"""
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -646,51 +656,60 @@ struct TimelyMemStats {
 struct MockEng {
     int num_kv_blocks = 128;
     std::vector<int32_t> pending_toks[2];
-    std::vector<int32_t> pending_reqs[2];
     int32_t last_req_tok[64] = {0};
 };
 
 extern "C" {
-void* timely_engine_create(const char*, int, int, int, int, int, int) { return new MockEng(); }
+void* timely_engine_create(const char*, int, int, int, int, int, int, double) { return new MockEng(); }
 void timely_engine_destroy(void* h) { delete (MockEng*)h; }
-void timely_engine_mem_stats(void* h, TimelyMemStats* st) {
+int timely_engine_get_mem_stats(void* h, TimelyMemStats* st) {
     auto* e = (MockEng*)h;
     std::memset(st, 0, sizeof(*st));
     st->num_kv_blocks = e->num_kv_blocks;
     st->kv_capacity_tokens = e->num_kv_blocks * 16;
+    return 0;
 }
 int timely_gpu_exec_step(
-    void* h, int slot, int lead, int num_tokens, int num_samples, int /*num_dec*/,
-    const int32_t* tok_ids, const int32_t* /*pos*/, const int32_t* /*slots*/,
-    const int32_t* req_idx, const uint8_t* use_prev,
-    const int32_t* sample_rows, const int32_t* sample_reqs,
-    const int32_t* /*bt*/, int /*bt_dirty*/,
-    int32_t* out_toks, int32_t* out_reqs,
-    double* gpu_us, double* bub_us
+    void* h, int slot, int prev_slot,
+    const int32_t* tok_ids, const int32_t* /*positions*/, const int32_t* /*slot_mapping*/,
+    const int32_t* /*token_req_idx*/, const uint8_t* token_use_prev, int /*num_tokens*/,
+    const int32_t* sample_rows, const int32_t* sample_reqs, int num_samples, int /*all_decode*/,
+    const int32_t* /*block_tables*/, int /*block_tables_dirty*/,
+    int32_t* out_sampled_compact, int prev_num_samples, int drain_only,
+    double* out_gpu_step_us, double* out_gpu_bubble_us
 ) {
     auto* e = (MockEng*)h;
-    int prev = (lead == 1) ? (1 - slot) : slot;
-    // Compute deterministic tokens for current step
-    std::vector<int32_t> cur_out(num_samples), cur_req(num_samples);
+    if (out_gpu_step_us) *out_gpu_step_us = 10.0;
+    if (out_gpu_bubble_us) *out_gpu_bubble_us = 1.0;
+    if (drain_only) {
+        if (prev_slot >= 0 && prev_num_samples > 0) {
+            int n = std::min(prev_num_samples, (int)e->pending_toks[prev_slot].size());
+            for (int i = 0; i < n; ++i) out_sampled_compact[i] = e->pending_toks[prev_slot][i];
+            e->pending_toks[prev_slot].clear();
+            return n;
+        }
+        return 0;
+    }
+    std::vector<int32_t> cur_out(num_samples);
     for (int i = 0; i < num_samples; ++i) {
         int row = sample_rows[i];
         int r = sample_reqs[i];
-        int32_t in_t = (use_prev[row] != 0) ? e->last_req_tok[r] : tok_ids[row];
+        int32_t in_t = (token_use_prev[row] != 0) ? e->last_req_tok[r] : tok_ids[row];
         int32_t nxt = 100 + ((in_t * 31 + r * 7 + 13) % 97);
         e->last_req_tok[r] = nxt;
         cur_out[i] = nxt;
-        cur_req[i] = r;
     }
-    *gpu_us = 10.0;
-    *bub_us = 1.0;
-    if (lead == 0) {
-        for (int i = 0; i < num_samples; ++i) { out_toks[i] = cur_out[i]; out_reqs[i] = cur_req[i]; }
+    if (prev_slot < 0) {
+        for (int i = 0; i < num_samples; ++i) out_sampled_compact[i] = cur_out[i];
         return num_samples;
     }
-    int n_ret = (int)e->pending_toks[prev].size();
-    for (int i = 0; i < n_ret; ++i) { out_toks[i] = e->pending_toks[prev][i]; out_reqs[i] = e->pending_reqs[prev][i]; }
+    int n_ret = 0;
+    if (prev_num_samples > 0) {
+        n_ret = std::min(prev_num_samples, (int)e->pending_toks[prev_slot].size());
+        for (int i = 0; i < n_ret; ++i) out_sampled_compact[i] = e->pending_toks[prev_slot][i];
+        e->pending_toks[prev_slot].clear();
+    }
     e->pending_toks[slot] = cur_out;
-    e->pending_reqs[slot] = cur_req;
     return n_ret;
 }
 }
@@ -709,22 +728,34 @@ int timely_gpu_exec_step(
             )
             assert p_rs.returncode == 0, f"rustc compile failed:\n{p_rs.stderr}"
 
-            # Exercise Rust host in `aba` tight-pool eviction mode (max_kv_cap=6 blocks!) & multi-prompt `all_seqs`
-            p_aba = subprocess.run(
-                [str(rs_bin), "dummy_model", "0", "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18", "4", "1", "1", "6", "aba"],
+            # Exercise Rust host in `aba` mode: (1) A->B->A cache reuse (cap=8), (2) tight-pool LRU eviction (cap=3), (3) multi-prompt `all_seqs`
+            pa_csv = ",".join(str(i) for i in range(1, 37))
+            pb_csv = ",".join(str(100 + i) for i in range(1, 37))
+            p_aba_hit = subprocess.run(
+                [str(rs_bin), "dummy_model", "1", "4", "1", f"{pa_csv};{pb_csv}", "8", "aba"],
                 capture_output=True, text=True,
             )
-            assert p_aba.returncode == 0, f"Rust aba test failed:\n{p_aba.stdout}\n{p_aba.stderr}"
-            aba_j = json.loads(p_aba.stdout.strip().splitlines()[-1])
-            assert aba_j["aba_exact_match"] is True, f"Rust A->B->A cache reuse mismatch: {aba_j}"
-            assert aba_j["prefix_hits"] >= 1, f"Rust A->B->A did not hit prefix cache: {aba_j}"
-            assert aba_j["invariants_ok"] is True, f"Rust block state-machine invariant broken: {aba_j}"
+            assert p_aba_hit.returncode == 0, f"Rust aba hit test failed:\n{p_aba_hit.stdout}\n{p_aba_hit.stderr}"
+            aba_j = json.loads(p_aba_hit.stdout.strip().splitlines()[-1])
+            assert aba_j["a1_eq_a2"] is True and len(aba_j["a1_seq"]) == 4, f"Rust A->B->A cache reuse mismatch: {aba_j}"
+            assert aba_j["hits_after_a2"] >= 2, f"Rust A->B->A did not hit prefix cache: {aba_j}"
+            assert aba_j["block_invariants_ok"] is True, f"Rust block state-machine invariant broken: {aba_j}"
+
+            p_aba_evict = subprocess.run(
+                [str(rs_bin), "dummy_model", "1", "4", "1", f"{pa_csv};{pb_csv}", "3", "aba"],
+                capture_output=True, text=True,
+            )
+            assert p_aba_evict.returncode == 0, f"Rust aba eviction test failed:\n{p_aba_evict.stdout}\n{p_aba_evict.stderr}"
+            ev_j = json.loads(p_aba_evict.stdout.strip().splitlines()[-1])
+            assert ev_j["a1_eq_a2"] is True and len(ev_j["a1_seq"]) == 4 and ev_j["total_evictions"] >= 1 and ev_j["block_invariants_ok"] is True, (
+                f"Rust tight-pool LRU eviction failed: {ev_j}"
+            )
 
             p_multi = subprocess.run(
-                [str(rs_bin), "dummy_model", "0", "1,2,3,4,5;10,11,12,13,14;1,2,3,4,99", "4", "1", "3", "64", "all_seqs"],
+                [str(rs_bin), "dummy_model", "3", "4", "1", "1,2,3,4,5;10,11,12,13,14;1,2,3,4,99", "64"],
                 capture_output=True, text=True,
             )
             assert p_multi.returncode == 0, f"Rust multi-prompt failed:\n{p_multi.stdout}\n{p_multi.stderr}"
             mj = json.loads(p_multi.stdout.strip().splitlines()[-1])
             assert len(mj["all_seqs"]) == 3 and all(len(s) == 4 for s in mj["all_seqs"])
-            assert mj["invariants_ok"] is True
+            assert mj["block_invariants_ok"] is True
