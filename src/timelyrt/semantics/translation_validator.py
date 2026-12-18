@@ -25,10 +25,12 @@ MLA, Encoder-Decoder, Hybrid SSM+Attn, MoE, or synthetic topologies):
 
 from __future__ import annotations
 
+import ast
+import builtins
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from timelyrt.ir.l1_domain import L1Func, L1Module
 from timelyrt.ir.l2_unified import L2Module
@@ -890,6 +892,240 @@ def check_affine_and_placement(
 
 
 # ---------------------------------------------------------------------------
+# 4b. Static Python / Triton AST Syntax & Global Symbol-Binding Validator
+# ---------------------------------------------------------------------------
+
+def _check_python_ast_symbol_bindings(src: str, target_name: str) -> List[str]:
+    """Verify emitted Python/Triton source parses cleanly and has zero unbound global names.
+
+    Walks all lexical scopes (module, classes, functions/async functions, lambdas,
+    comprehensions/generators) following Python's LEGB binding rules so any reference
+    to an unemitted kernel/helper (e.g., GeLU Triton launcher calling undefined
+    `timely_fused_silu_mul_triton`) is rejected at compile time with `[CrossTargetSymbolError]`.
+    """
+    try:
+        tree = ast.parse(src, filename=f"emitted_{target_name}.py")
+    except SyntaxError as exc:
+        return [f"[CrossTargetSymbolError] SyntaxError in emitted {target_name}: {exc}"]
+
+    errs: List[str] = []
+    seen_errs: Set[Tuple[str, str]] = set()
+    builtin_names: Set[str] = set(dir(builtins)) | {
+        "__name__", "__file__", "__doc__", "__package__", "__spec__",
+        "__annotations__", "__builtins__", "__loader__", "__cached__",
+    }
+
+    def _collect_target_names(node: ast.AST, out: Set[str]) -> None:
+        if isinstance(node, ast.Name):
+            out.add(node.id)
+        elif isinstance(node, ast.Starred):
+            _collect_target_names(node.value, out)
+        elif isinstance(node, (ast.Tuple, ast.List)):
+            for elt in node.elts:
+                _collect_target_names(elt, out)
+
+    def _collect_walrus_in_expr(expr: Optional[ast.AST], out: Set[str]) -> None:
+        if expr is None or isinstance(expr, (ast.Lambda, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            return
+        if isinstance(expr, ast.NamedExpr) and isinstance(expr.target, ast.Name):
+            out.add(expr.target.id)
+        for child in ast.iter_child_nodes(expr):
+            _collect_walrus_in_expr(child, out)
+
+    def _collect_bindings(stmts: Sequence[ast.stmt]) -> Set[str]:
+        bound: Set[str] = set()
+        for st in stmts:
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                bound.add(st.name)
+            elif isinstance(st, ast.Import):
+                for alias in st.names:
+                    bound.add(alias.asname or alias.name.split(".")[0])
+            elif isinstance(st, ast.ImportFrom):
+                for alias in st.names:
+                    if alias.name != "*":
+                        bound.add(alias.asname or alias.name)
+            elif isinstance(st, ast.Assign):
+                for t in st.targets:
+                    _collect_target_names(t, bound)
+                _collect_walrus_in_expr(st.value, bound)
+            elif isinstance(st, ast.AnnAssign):
+                _collect_target_names(st.target, bound)
+                _collect_walrus_in_expr(st.value, bound)
+            elif isinstance(st, ast.AugAssign):
+                _collect_target_names(st.target, bound)
+                _collect_walrus_in_expr(st.value, bound)
+            elif isinstance(st, (ast.For, ast.AsyncFor)):
+                _collect_target_names(st.target, bound)
+                _collect_walrus_in_expr(st.iter, bound)
+                bound |= _collect_bindings(st.body)
+                bound |= _collect_bindings(st.orelse)
+            elif isinstance(st, (ast.With, ast.AsyncWith)):
+                for item in st.items:
+                    _collect_walrus_in_expr(item.context_expr, bound)
+                    if item.optional_vars is not None:
+                        _collect_target_names(item.optional_vars, bound)
+                bound |= _collect_bindings(st.body)
+            elif isinstance(st, ast.If):
+                _collect_walrus_in_expr(st.test, bound)
+                bound |= _collect_bindings(st.body)
+                bound |= _collect_bindings(st.orelse)
+            elif isinstance(st, ast.While):
+                _collect_walrus_in_expr(st.test, bound)
+                bound |= _collect_bindings(st.body)
+                bound |= _collect_bindings(st.orelse)
+            elif isinstance(st, ast.Try):
+                bound |= _collect_bindings(st.body)
+                for h in st.handlers:
+                    if h.name:
+                        bound.add(h.name)
+                    bound |= _collect_bindings(h.body)
+                bound |= _collect_bindings(st.orelse)
+                bound |= _collect_bindings(st.finalbody)
+            elif isinstance(st, ast.Expr):
+                _collect_walrus_in_expr(st.value, bound)
+            elif isinstance(st, ast.Return):
+                _collect_walrus_in_expr(st.value, bound)
+        return bound
+
+    def _arg_names(args: ast.arguments) -> Set[str]:
+        names: Set[str] = set()
+        for a in list(args.posonlyargs) + list(args.args) + list(args.kwonlyargs):
+            names.add(a.arg)
+        if args.vararg:
+            names.add(args.vararg.arg)
+        if args.kwarg:
+            names.add(args.kwarg.arg)
+        return names
+
+    def _report_unbound(name: str, scope_label: str, lineno: int) -> None:
+        key = (scope_label, name)
+        if key not in seen_errs:
+            seen_errs.add(key)
+            errs.append(
+                f"[CrossTargetSymbolError] Unbound global symbol `{name}` referenced in "
+                f"emitted {target_name} ({scope_label}:L{lineno})"
+            )
+
+    def _check_expr(expr: Optional[ast.AST], visible: Set[str], scope_label: str) -> None:
+        if expr is None:
+            return
+        if isinstance(expr, ast.Name):
+            if isinstance(expr.ctx, ast.Load) and expr.id not in visible:
+                _report_unbound(expr.id, scope_label, getattr(expr, "lineno", 0))
+            return
+        if isinstance(expr, ast.Lambda):
+            for d in list(expr.args.defaults) + [d for d in expr.args.kw_defaults if d is not None]:
+                _check_expr(d, visible, scope_label)
+            _check_expr(expr.body, visible | _arg_names(expr.args), f"{scope_label}.<lambda>")
+            return
+        if isinstance(expr, (ast.ListComp, ast.SetComp, ast.GeneratorExp)):
+            comp_vis = set(visible)
+            for gen in expr.generators:
+                _check_expr(gen.iter, comp_vis, scope_label)
+                _collect_target_names(gen.target, comp_vis)
+                for cond in gen.ifs:
+                    _check_expr(cond, comp_vis, scope_label)
+            _check_expr(expr.elt, comp_vis, scope_label)
+            return
+        if isinstance(expr, ast.DictComp):
+            comp_vis = set(visible)
+            for gen in expr.generators:
+                _check_expr(gen.iter, comp_vis, scope_label)
+                _collect_target_names(gen.target, comp_vis)
+                for cond in gen.ifs:
+                    _check_expr(cond, comp_vis, scope_label)
+            _check_expr(expr.key, comp_vis, scope_label)
+            _check_expr(expr.value, comp_vis, scope_label)
+            return
+        if isinstance(expr, ast.NamedExpr):
+            _check_expr(expr.value, visible, scope_label)
+            return
+        for child in ast.iter_child_nodes(expr):
+            _check_expr(child, visible, scope_label)
+
+    def _check_stmts(
+        stmts: Sequence[ast.stmt],
+        visible: Set[str],
+        lexical_enclosing: Set[str],
+        scope_label: str,
+    ) -> None:
+        for st in stmts:
+            if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for dec in st.decorator_list:
+                    _check_expr(dec, visible, scope_label)
+                for d in list(st.args.defaults) + [d for d in st.args.kw_defaults if d is not None]:
+                    _check_expr(d, visible, scope_label)
+                for a in list(st.args.posonlyargs) + list(st.args.args) + list(st.args.kwonlyargs):
+                    _check_expr(a.annotation, visible, scope_label)
+                if st.args.vararg:
+                    _check_expr(st.args.vararg.annotation, visible, scope_label)
+                if st.args.kwarg:
+                    _check_expr(st.args.kwarg.annotation, visible, scope_label)
+                _check_expr(st.returns, visible, scope_label)
+                fn_vis = lexical_enclosing | _arg_names(st.args) | _collect_bindings(st.body)
+                _check_stmts(st.body, fn_vis, fn_vis, f"{scope_label}.{st.name}")
+            elif isinstance(st, ast.ClassDef):
+                for dec in st.decorator_list:
+                    _check_expr(dec, visible, scope_label)
+                for base in st.bases:
+                    _check_expr(base, visible, scope_label)
+                for kw in st.keywords:
+                    _check_expr(kw.value, visible, scope_label)
+                cls_vis = visible | _collect_bindings(st.body)
+                # Methods inside a class do NOT inherit class-body bindings lexically
+                _check_stmts(st.body, cls_vis, lexical_enclosing, f"{scope_label}.{st.name}")
+            elif isinstance(st, (ast.Import, ast.ImportFrom, ast.Global, ast.Nonlocal, ast.Pass, ast.Break, ast.Continue)):
+                continue
+            elif isinstance(st, ast.Assign):
+                for t in st.targets:
+                    if not isinstance(t, ast.Name):
+                        _check_expr(t, visible, scope_label)
+                _check_expr(st.value, visible, scope_label)
+            elif isinstance(st, ast.AnnAssign):
+                if not isinstance(st.target, ast.Name):
+                    _check_expr(st.target, visible, scope_label)
+                _check_expr(st.annotation, visible, scope_label)
+                _check_expr(st.value, visible, scope_label)
+            elif isinstance(st, ast.AugAssign):
+                _check_expr(st.target, visible, scope_label)
+                _check_expr(st.value, visible, scope_label)
+            elif isinstance(st, (ast.For, ast.AsyncFor)):
+                _check_expr(st.iter, visible, scope_label)
+                if not isinstance(st.target, ast.Name):
+                    _check_expr(st.target, visible, scope_label)
+                _check_stmts(st.body, visible, lexical_enclosing, scope_label)
+                _check_stmts(st.orelse, visible, lexical_enclosing, scope_label)
+            elif isinstance(st, (ast.With, ast.AsyncWith)):
+                for item in st.items:
+                    _check_expr(item.context_expr, visible, scope_label)
+                    if item.optional_vars is not None and not isinstance(item.optional_vars, ast.Name):
+                        _check_expr(item.optional_vars, visible, scope_label)
+                _check_stmts(st.body, visible, lexical_enclosing, scope_label)
+            elif isinstance(st, ast.If):
+                _check_expr(st.test, visible, scope_label)
+                _check_stmts(st.body, visible, lexical_enclosing, scope_label)
+                _check_stmts(st.orelse, visible, lexical_enclosing, scope_label)
+            elif isinstance(st, ast.While):
+                _check_expr(st.test, visible, scope_label)
+                _check_stmts(st.body, visible, lexical_enclosing, scope_label)
+                _check_stmts(st.orelse, visible, lexical_enclosing, scope_label)
+            elif isinstance(st, ast.Try):
+                _check_stmts(st.body, visible, lexical_enclosing, scope_label)
+                for h in st.handlers:
+                    _check_expr(h.type, visible, scope_label)
+                    _check_stmts(h.body, visible, lexical_enclosing, scope_label)
+                _check_stmts(st.orelse, visible, lexical_enclosing, scope_label)
+                _check_stmts(st.finalbody, visible, lexical_enclosing, scope_label)
+            else:
+                for child in ast.iter_child_nodes(st):
+                    _check_expr(child, visible, scope_label)
+
+    mod_vis = builtin_names | _collect_bindings(tree.body)
+    _check_stmts(tree.body, mod_vis, mod_vis, "<module>")
+    return errs
+
+
+# ---------------------------------------------------------------------------
 # 5. Unified Entry Point (Wired into compile_specs & Formal Test Suite)
 # ---------------------------------------------------------------------------
 
@@ -948,6 +1184,7 @@ def validate_translation(
                 ("LINEAR_KEY_DIM", ("HCFG_DK_LIN",)),
                 ("LINEAR_VAL_DIM", ("HCFG_DV_LIN",)),
                 ("CONV_WINDOW", ("HCFG_CONV_K",)),
+                ("ROTARY_DIM", ("HCFG_ROT_DIM",)),
             ])
 
         for l1_key, cpp_names in dim_map:
@@ -987,6 +1224,29 @@ def validate_translation(
                                         f"AST `moe_ffn(..., {attr_k}={exp_a})`"
                                     )
 
+        # FV-Round 11: Unconditional Hybrid C++ RoPE bounds (`0 < HCFG_ROT_DIM <= HCFG_DH` and even)
+        # + optional ROPE_THETA float lowering check
+        if host_ir.model_arch == "qwen35_hybrid":
+            h_rot, _ = _find_constexpr_int(cpp_clean, ("HCFG_ROT_DIM",))
+            h_dh, _ = _find_constexpr_int(cpp_clean, ("HCFG_DH",))
+            if h_rot is not None and h_dh is not None:
+                if h_rot <= 0 or h_rot > h_dh or (h_rot % 2 != 0):
+                    errors.append(
+                        f"[AffineStrideError] Hybrid C++ `HCFG_ROT_DIM={h_rot}` violates RoPE bounds "
+                        f"for `HCFG_DH={h_dh}` (requires even value in (0, HCFG_DH])"
+                    )
+            if "ROPE_THETA" in l1.constants and isinstance(l1.constants["ROPE_THETA"], (int, float)) and not isinstance(l1.constants["ROPE_THETA"], bool):
+                m_th = re.search(
+                    r"\b(?:static\s+)?constexpr\s+(?:float|double)\s+HCFG_ROPE_THETA\s*=\s*([0-9eE.+\-]+)[fF]?\s*;",
+                    cpp_clean,
+                )
+                exp_th = float(l1.constants["ROPE_THETA"])
+                if not m_th or abs(float(m_th.group(1)) - exp_th) > max(1e-3, abs(exp_th) * 1e-6):
+                    errors.append(
+                        f"[DimensionLoweringError] Emitted Hybrid C++ `HCFG_ROPE_THETA` "
+                        f"({m_th.group(1) if m_th else None}) != L1 `ROPE_THETA={exp_th}`"
+                    )
+
     if emitted_hip and host_ir.model_arch == "qwen35_hybrid":
         hip_clean = re.sub(r"/\*.*?\*/", "", emitted_hip, flags=re.S)
         hip_clean = re.sub(r"//[^\n]*", "", hip_clean)
@@ -1000,6 +1260,7 @@ def validate_translation(
             ("LINEAR_KEY_DIM", ("HKRN_DK_LIN",)),
             ("LINEAR_VAL_DIM", ("HKRN_DV_LIN",)),
             ("CONV_WINDOW", ("HKRN_CONV_K",)),
+            ("ROTARY_DIM", ("HKRN_ROT_DIM",)),
         )
         for l1_key, hip_names in hip_dim_map:
             if l1_key not in l1.constants:
@@ -1018,6 +1279,28 @@ def validate_translation(
                 errors.append(
                     f"[DimensionLoweringError] Emitted Hybrid HIP `{found_name} = {found_val}` != "
                     f"L1 AST constant `{l1_key} = {expected_val}`"
+                )
+
+        # FV-Round 11: Unconditional Hybrid HIP RoPE bounds (`0 < HKRN_ROT_DIM <= HKRN_DH` and even)
+        # prevents 2x OOB LDS/global access in `timely_hybrid_full_qk_rope_kv_bf16` when Dh < 64 or ROTARY_DIM > Dh!
+        k_rot, _ = _find_constexpr_int(hip_clean, ("HKRN_ROT_DIM",))
+        k_dh, _ = _find_constexpr_int(hip_clean, ("HKRN_DH",))
+        if k_rot is not None and k_dh is not None:
+            if k_rot <= 0 or k_rot > k_dh or (k_rot % 2 != 0):
+                errors.append(
+                    f"[AffineStrideError] Hybrid HIP `HKRN_ROT_DIM={k_rot}` violates RoPE bounds "
+                    f"for `HKRN_DH={k_dh}` (requires even value in (0, HKRN_DH])"
+                )
+        if "ROPE_THETA" in l1.constants and isinstance(l1.constants["ROPE_THETA"], (int, float)) and not isinstance(l1.constants["ROPE_THETA"], bool):
+            m_kth = re.search(
+                r"\b(?:static\s+)?constexpr\s+(?:float|double)\s+HKRN_ROPE_THETA\s*=\s*([0-9eE.+\-]+)[fF]?\s*;",
+                hip_clean,
+            )
+            exp_th = float(l1.constants["ROPE_THETA"])
+            if not m_kth or abs(float(m_kth.group(1)) - exp_th) > max(1e-3, abs(exp_th) * 1e-6):
+                errors.append(
+                    f"[DimensionLoweringError] Emitted Hybrid HIP `HKRN_ROPE_THETA` "
+                    f"({m_kth.group(1) if m_kth else None}) != L1 `ROPE_THETA={exp_th}`"
                 )
 
         # FV-Round 10: Static kernel-body check forbidding hardcoded Qwen3.5-27B magic numbers in Hybrid HIP kernels!
@@ -1072,7 +1355,7 @@ def validate_translation(
                     f"  S_emitted= { {k: v.pretty() for k, v in em_sig.state_writes.items()} }"
                 )
 
-    # 3. Cross-target SSA op-graph integrity check for Python, Rust, and Triton targets
+    # 3. Cross-target SSA op-graph integrity + Python/Triton AST syntax & unbound-global symbol check
     expected_ops = [
         {"op": op["op_name"], "inputs": op.get("inputs", []), "outputs": op.get("outputs", [])}
         for lb in host_ir.layer_blocks
@@ -1090,6 +1373,8 @@ def validate_translation(
                 errors.append(
                     f"[CrossTargetSSAError] Emitted {tname} SSA op graph diverged from L3 Host IR"
                 )
+        if tname in ("python", "triton"):
+            errors.extend(_check_python_ast_symbol_bindings(src, tname))
 
     return TranslationValidationReport(
         ok=(len(errors) == 0),

@@ -93,8 +93,8 @@ def emit_hybrid_kernels_hip(host_ir: L3HostIR) -> str:
     Hq = int(mc.get("Hq", 24))
     Hk = int(mc.get("Hk", 4))
     Dh = int(mc.get("Dh", 256))
-    rotary_dim = 64
-    rope_theta = 10000000.0
+    rotary_dim = int(mc.get("ROTARY_DIM", min(64, Dh)))
+    rope_theta = float(mc.get("ROPE_THETA", 10000000.0))
     hk_lin = int(mc.get("LINEAR_NUM_K_HEADS", mc.get("Hk_lin", 16)))
     hv_lin = int(mc.get("LINEAR_NUM_V_HEADS", mc.get("Hv_lin", 48)))
     dk_lin = int(mc.get("LINEAR_KEY_DIM", mc.get("Dk_lin", 128)))
@@ -112,6 +112,8 @@ static constexpr int HKRN_HQ = {Hq};
 static constexpr int HKRN_HK = {Hk};
 static constexpr int HKRN_DH = {Dh};
 static constexpr int HKRN_ROT_DIM = {rotary_dim};
+static_assert(HKRN_ROT_DIM > 0 && HKRN_ROT_DIM <= HKRN_DH && (HKRN_ROT_DIM % 2 == 0),
+              "HKRN_ROT_DIM must be even and in (0, HKRN_DH]");
 static constexpr float HKRN_ROPE_THETA = {rope_theta}f;
 static constexpr int HKRN_HK_LIN = {hk_lin};
 static constexpr int HKRN_HV_LIN = {hv_lin};
@@ -589,8 +591,8 @@ def emit_hybrid_engine_cpp(host_ir: L3HostIR) -> str:
     Hq = int(mc.get("Hq", 24))
     Hk = int(mc.get("Hk", 4))
     Dh = int(mc.get("Dh", 256))
-    rotary_dim = 64  # partial_rotary_factor = 0.25 of 256
-    rope_theta = 10000000.0
+    rotary_dim = int(mc.get("ROTARY_DIM", min(64, Dh)))
+    rope_theta = float(mc.get("ROPE_THETA", 10000000.0))
     hk_lin = int(mc.get("LINEAR_NUM_K_HEADS", mc.get("Hk_lin", 16)))
     hv_lin = int(mc.get("LINEAR_NUM_V_HEADS", mc.get("Hv_lin", 48)))
     dk_lin = int(mc.get("LINEAR_KEY_DIM", mc.get("Dk_lin", 128)))
@@ -776,6 +778,8 @@ static constexpr int HCFG_HQ = {Hq};
 static constexpr int HCFG_HK = {Hk};
 static constexpr int HCFG_DH = {Dh};
 static constexpr int HCFG_ROT_DIM = {rotary_dim};
+static_assert(HCFG_ROT_DIM > 0 && HCFG_ROT_DIM <= HCFG_DH && (HCFG_ROT_DIM % 2 == 0),
+              "HCFG_ROT_DIM must be even and in (0, HCFG_DH]");
 static constexpr float HCFG_ROPE_THETA = {rope_theta}f;
 static constexpr int HCFG_HK_LIN = {hk_lin};
 static constexpr int HCFG_HV_LIN = {hv_lin};

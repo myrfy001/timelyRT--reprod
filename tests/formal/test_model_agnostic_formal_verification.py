@@ -1405,4 +1405,167 @@ def tp_overlap(X, w, K, V, *, NB=2, II=1):
         assert not res_bad_tp8.ok and any("PlacementTypeError" in e for e in res_bad_tp8.errors), f"TP=8 > 4 devices passed: {res_bad_tp8.errors}"
 
 
+def test_fv11_cross_target_ast_symbol_binding_and_hybrid_rope_bounds() -> None:
+    """FV-Round 11:
+    1. GeLU models emit matching Triton `launch_fused_gelu_mul` (zero unbound `timely_fused_silu_mul_triton`),
+       and `validate_translation` enforces full Python AST syntax & unbound-global symbol checks
+       (`[CrossTargetSymbolError]`) across emitted Python & Triton targets.
+    2. Hybrid C++/HIP lower `ROTARY_DIM` (default `min(64, Dh)`) and `ROPE_THETA`, emit
+       `static_assert(ROT_DIM > 0 && ROT_DIM <= DH && ROT_DIM % 2 == 0)`, and `validate_translation`
+       unconditionally rejects `ROT_DIM > Dh` or odd `ROT_DIM` (`[AffineStrideError]`) and
+       `ROTARY_DIM`/`ROPE_THETA` mismatches (`[DimensionLoweringError]`).
+    """
+    from timelyrt.semantics.translation_validator import validate_translation
+
+    gemma_gelu_spec = """
+import timely
+from timely import Tile, dense, paged, singleton
+
+MODEL_NAME = "Gemma4Norm-23L"
+L, D, I, V, Hq, Hk, Dh = 23, 1024, 2560, 32768, 8, 4, 128
+R, S = 32, 2048
+K = timely.State((L, R, S, Hk, Dh), (dense, singleton, paged(16), dense, dense))
+V_cache = timely.State((L, R, S, Hk, Dh), (dense, singleton, paged(16), dense, dense))
+
+@timely.func
+def gemma4norm_layer(h: Tile["N,D"], w, K, V_cache, *, l, r, pos):
+    h_n = timely.rms_norm(h, w.in_norm)
+    q, k, v = timely.proj_rope(h_n, w, pos)
+    timely.store(K[l, r, pos:pos+N], k)
+    timely.store(V_cache[l, r, pos:pos+N], v)
+    a = timely.attn(q, timely.load(K[l, r, :pos+N]), timely.load(V_cache[l, r, :pos+N]))
+    a_n = timely.rms_norm(timely.linear(a, w.o_proj), w.post_attn_norm)
+    h_mid = timely.residual_add(h, a_n)
+    ffn_in = timely.rms_norm(h_mid, w.pre_ffn_norm)
+    g = timely.linear(ffn_in, w.gate_proj)
+    u = timely.linear(ffn_in, w.up_proj)
+    ffn_out = timely.rms_norm(timely.linear(timely.gelu_mul(g, u), w.down_proj), w.post_ffn_norm)
+    return timely.residual_add(h_mid, ffn_out)
+"""
+
+    small_head_hybrid_spec = """
+import timely
+from timely import Tile, dense, paged, ring, singleton, singleton_snap
+
+MODEL_ARCH = "qwen35_hybrid"
+MODEL_NAME = "SmallHeadHybrid-8L"
+L, FULL_ATTN_INTERVAL = 8, 4
+D, I, V, Hq, Hk, Dh = 512, 1536, 16384, 8, 2, 32
+ROTARY_DIM, ROPE_THETA = 16, 500000.0
+LINEAR_NUM_K_HEADS, LINEAR_NUM_V_HEADS, LINEAR_KEY_DIM, LINEAR_VAL_DIM = 4, 8, 32, 32
+CONV_DIM, CONV_WINDOW = 512, 3
+R, S = 16, 1024
+
+K = timely.State((2, R, S, Hk, Dh), (dense, singleton, paged(16), dense, dense), layer_subset="full_attention")
+V_cache = timely.State((2, R, S, Hk, Dh), (dense, singleton, paged(16), dense, dense), layer_subset="full_attention")
+RecState = timely.State((6, R, 8, 32, 32), (dense, singleton_snap(4), dense, dense, dense), layer_subset="linear_attention")
+ConvState = timely.State((6, R, 3, CONV_DIM), (dense, singleton_snap(4), ring(3), dense), layer_subset="linear_attention")
+
+@timely.func
+def sh_full_layer(h: Tile["N,D"], w, K, V_cache, *, l, r, pos):
+    q, k, v = timely.proj_rope(timely.rms_norm(h, w.in_norm), w, pos)
+    timely.store(K[l, r, pos:pos+N], k)
+    timely.store(V_cache[l, r, pos:pos+N], v)
+    return timely.ffn(h, timely.attn(q, timely.load(K[l, r, :pos+N]), timely.load(V_cache[l, r, :pos+N])), w)
+
+@timely.func
+def sh_linear_layer(h: Tile["N,D"], w, RecState, ConvState, *, l, r, pos):
+    h_n = timely.rms_norm(h, w.in_norm)
+    out = timely.gated_delta_net(h_n, h_n, h_n, timely.load(RecState[l, r]), timely.load(ConvState[l, r]))
+    return timely.ffn(h, out, w)
+"""
+
+    cb_flow = Path("src/specs/flows/continuous_batch.py")
+    hw_1x = Path("src/specs/hardware/k500sm_1x.py")
+
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        gemma_f = td_p / "gemma4norm_23l.py"
+        gemma_f.write_text(gemma_gelu_spec, encoding="utf-8")
+
+        # 1. GeLU Triton + Python positive check
+        res_g = compile_specs(
+            [gemma_f, cb_flow, hw_1x],
+            td_p / "out_gemma",
+            module_name="gemma4norm_23l",
+            targets=("cpp", "python", "triton"),
+            validate_ir=True,
+        )
+        assert res_g.ok, f"Gemma4Norm-23L GeLU compile failed: {res_g.errors}"
+        tri_src = Path(res_g.emitted_files["kernel_triton"]).read_text(encoding="utf-8")
+        py_src = Path(res_g.emitted_files["host_python"]).read_text(encoding="utf-8")
+        cpp_src = Path(res_g.emitted_files["host_cpp"]).read_text(encoding="utf-8")
+        assert "def timely_fused_gelu_mul_triton(" in tri_src
+        assert "def launch_fused_gelu_mul(" in tri_src
+        assert "launch_fused_act_mul = launch_fused_gelu_mul" in tri_src
+        assert "timely_fused_silu_mul_triton" not in tri_src
+        assert "tl.extra.cuda" not in tri_src
+
+        # Negative controls for Python/Triton AST symbol-binding & syntax gate
+        l1_g = parse_files([gemma_f, cb_flow, hw_1x], module_name="neg_gemma")
+        l2_g, hir_g, _, _ = run_optimization_pipeline(l1_g, check_module(l1_g))
+        tv_tri_unbound = validate_translation(
+            l1_g, l2_g, hir_g, emitted_cpp=cpp_src,
+            emitted_triton=tri_src.replace("timely_fused_gelu_mul_triton[grid]", "timely_fused_silu_mul_triton[grid]", 1),
+        )
+        assert not tv_tri_unbound.ok and any("CrossTargetSymbolError" in e for e in tv_tri_unbound.errors), tv_tri_unbound
+        tv_py_unbound = validate_translation(
+            l1_g, l2_g, hir_g, emitted_cpp=cpp_src,
+            emitted_py=py_src + "\ndef _bad_probe():\n    return nonexistent_kernel_sym_xyz()\n",
+        )
+        assert not tv_py_unbound.ok and any("CrossTargetSymbolError" in e for e in tv_py_unbound.errors), tv_py_unbound
+        tv_tri_syn = validate_translation(
+            l1_g, l2_g, hir_g, emitted_cpp=cpp_src,
+            emitted_triton=tri_src + "\ndef broken(:\n    pass\n",
+        )
+        assert not tv_tri_syn.ok and any("CrossTargetSymbolError" in e for e in tv_tri_syn.errors), tv_tri_syn
+
+        # 2. SmallHeadHybrid-8L (Dh=32, explicit ROTARY_DIM=16, ROPE_THETA=500000.0)
+        sh_f = td_p / "small_head_hybrid.py"
+        sh_f.write_text(small_head_hybrid_spec, encoding="utf-8")
+        res_sh = compile_specs([sh_f, cb_flow, hw_1x], td_p / "out_sh", module_name="small_head_hybrid", validate_ir=True)
+        assert res_sh.ok, f"SmallHeadHybrid-8L failed: {res_sh.errors}"
+        sh_cpp = Path(res_sh.emitted_files["host_cpp"]).read_text(encoding="utf-8")
+        sh_hip = Path(res_sh.emitted_files["kernel_hip"]).read_text(encoding="utf-8")
+        assert "HCFG_DH = 32;" in sh_cpp and "HCFG_ROT_DIM = 16;" in sh_cpp and "HCFG_ROPE_THETA = 500000.0f;" in sh_cpp
+        assert "HKRN_DH = 32;" in sh_hip and "HKRN_ROT_DIM = 16;" in sh_hip and "HKRN_ROPE_THETA = 500000.0f;" in sh_hip
+        assert "static_assert(HKRN_ROT_DIM > 0 && HKRN_ROT_DIM <= HKRN_DH && (HKRN_ROT_DIM % 2 == 0)" in sh_hip
+        assert "static_assert(HCFG_ROT_DIM > 0 && HCFG_ROT_DIM <= HCFG_DH && (HCFG_ROT_DIM % 2 == 0)" in sh_cpp
+
+        # Default clamping when ROTARY_DIM omitted on Dh=32 -> must clamp to min(64, 32) = 32 (NOT 64!)
+        sh_def_f = td_p / "small_head_default_rot.py"
+        sh_def_f.write_text(small_head_hybrid_spec.replace("ROTARY_DIM, ROPE_THETA = 16, 500000.0\n", ""), encoding="utf-8")
+        res_sh_def = compile_specs([sh_def_f, cb_flow, hw_1x], td_p / "out_sh_def", module_name="sh_def", validate_ir=True)
+        assert res_sh_def.ok, f"SmallHeadHybrid default RoPE clamp failed: {res_sh_def.errors}"
+        assert "HKRN_ROT_DIM = 32;" in Path(res_sh_def.emitted_files["kernel_hip"]).read_text(encoding="utf-8")
+        assert "HCFG_ROT_DIM = 32;" in Path(res_sh_def.emitted_files["host_cpp"]).read_text(encoding="utf-8")
+
+        # Negative controls: user spec ROTARY_DIM > Dh (64 > 32) and odd ROTARY_DIM (15) MUST fail compile_specs!
+        sh_oob_f = td_p / "small_head_oob.py"
+        sh_oob_f.write_text(small_head_hybrid_spec.replace("ROTARY_DIM, ROPE_THETA = 16, 500000.0", "ROTARY_DIM, ROPE_THETA = 64, 500000.0"), encoding="utf-8")
+        res_oob = compile_specs([sh_oob_f, cb_flow, hw_1x], td_p / "out_sh_oob", module_name="sh_oob", validate_ir=True)
+        assert not res_oob.ok and any("AffineStrideError" in e for e in res_oob.errors), f"ROTARY_DIM=64 > Dh=32 passed: {res_oob.errors}"
+
+        sh_odd_f = td_p / "small_head_odd.py"
+        sh_odd_f.write_text(small_head_hybrid_spec.replace("ROTARY_DIM, ROPE_THETA = 16, 500000.0", "ROTARY_DIM, ROPE_THETA = 15, 500000.0"), encoding="utf-8")
+        res_odd = compile_specs([sh_odd_f, cb_flow, hw_1x], td_p / "out_sh_odd", module_name="sh_odd", validate_ir=True)
+        assert not res_odd.ok and any("AffineStrideError" in e for e in res_odd.errors), f"Odd ROTARY_DIM=15 passed: {res_odd.errors}"
+
+        # Tamper emitted HKRN_ROT_DIM & HCFG_ROPE_THETA directly
+        l1_sh = parse_files([sh_f, cb_flow, hw_1x], module_name="neg_sh")
+        l2_sh, hir_sh, _, _ = run_optimization_pipeline(l1_sh, check_module(l1_sh))
+        tv_sh_rot = validate_translation(
+            l1_sh, l2_sh, hir_sh, emitted_cpp=sh_cpp,
+            emitted_hip=sh_hip.replace("HKRN_ROT_DIM = 16;", "HKRN_ROT_DIM = 64;", 1),
+        )
+        assert not tv_sh_rot.ok and any("DimensionLoweringError" in e for e in tv_sh_rot.errors) and any("AffineStrideError" in e for e in tv_sh_rot.errors), tv_sh_rot
+        tv_sh_th = validate_translation(
+            l1_sh, l2_sh, hir_sh,
+            emitted_cpp=sh_cpp.replace("HCFG_ROPE_THETA = 500000.0f;", "HCFG_ROPE_THETA = 10000000.0f;", 1),
+            emitted_hip=sh_hip,
+        )
+        assert not tv_sh_th.ok and any("DimensionLoweringError" in e for e in tv_sh_th.errors), tv_sh_th
+
+
+
 

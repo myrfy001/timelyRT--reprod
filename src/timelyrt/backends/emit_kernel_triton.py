@@ -90,7 +90,9 @@ def timely_fused_gelu_mul_triton(
     base = row * (2 * I)
     g = tl.load(GATE_UP_PTR + base + cols, mask=mask, other=0.0).to(tl.float32)
     u = tl.load(GATE_UP_PTR + base + I + cols, mask=mask, other=0.0).to(tl.float32)
-    gelu = 0.5 * g * (1.0 + tl.extra.cuda.libdevice.tanh(0.7978845608 * (g + 0.044715 * g * g * g)))
+    z = 0.7978845608 * (g + 0.044715 * g * g * g)
+    tanh_z = 2.0 * tl.sigmoid(tl.maximum(tl.minimum(2.0 * z, 20.0), -20.0)) - 1.0
+    gelu = 0.5 * g * (1.0 + tanh_z)
     tl.store(OUT_PTR + row * I + cols, (gelu * u).to(tl.bfloat16), mask=mask)
 ''')
     else:
@@ -111,6 +113,31 @@ def timely_fused_silu_mul_triton(
     tl.store(OUT_PTR + row * I + cols, (silu * u).to(tl.bfloat16), mask=mask)
 ''')
 
+    if "gelu_mul" in ops:
+        act_launcher = '''
+def launch_fused_gelu_mul(gate_up: torch.Tensor, out: torch.Tensor):
+    num_tokens, two_i = gate_up.shape
+    inter = two_i // 2
+    block_i = 256
+    grid = (num_tokens, triton.cdiv(inter, block_i))
+    timely_fused_gelu_mul_triton[grid](gate_up, out, I=inter, BLOCK_I=block_i, num_warps=4)
+
+
+launch_fused_act_mul = launch_fused_gelu_mul
+'''
+    else:
+        act_launcher = '''
+def launch_fused_silu_mul(gate_up: torch.Tensor, out: torch.Tensor):
+    num_tokens, two_i = gate_up.shape
+    inter = two_i // 2
+    block_i = 256
+    grid = (num_tokens, triton.cdiv(inter, block_i))
+    timely_fused_silu_mul_triton[grid](gate_up, out, I=inter, BLOCK_I=block_i, num_warps=4)
+
+
+launch_fused_act_mul = launch_fused_silu_mul
+'''
+
     parts.append('''
 def launch_rms_norm(x: torch.Tensor, w: torch.Tensor, out: torch.Tensor, eps: float = 1e-6):
     num_tokens, hidden = x.shape
@@ -126,13 +153,5 @@ def launch_fused_residual_rms_norm(res: torch.Tensor, delta: torch.Tensor, w: to
     timely_fused_residual_rms_norm_triton[(num_tokens,)](
         res, delta, w, out, res.stride(0), N=hidden, EPS=eps, BLOCK_N=block_n, num_warps=4
     )
-
-
-def launch_fused_silu_mul(gate_up: torch.Tensor, out: torch.Tensor):
-    num_tokens, two_i = gate_up.shape
-    inter = two_i // 2
-    block_i = 256
-    grid = (num_tokens, triton.cdiv(inter, block_i))
-    timely_fused_silu_mul_triton[grid](gate_up, out, I=inter, BLOCK_I=block_i, num_warps=4)
-''')
+''' + act_launcher)
     return "\n".join(parts)
