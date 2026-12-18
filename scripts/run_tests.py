@@ -42,16 +42,17 @@ def _install_pytest_shim() -> None:
 
 
 def main(paths: list[str]) -> int:
+    target_paths = paths or ["tests/unit", "tests/checker", "tests/codegen", "tests/formal"]
     try:
         import pytest  # type: ignore
 
-        return int(pytest.main(["-v", *paths]))
+        return int(pytest.main(["-v", *target_paths]))
     except ImportError:
         pass
 
     _install_pytest_shim()
     files: list[Path] = []
-    for p in paths or ["tests/unit", "tests/checker", "tests/codegen"]:
+    for p in target_paths:
         path = ROOT / p
         if path.is_file():
             files.append(path)

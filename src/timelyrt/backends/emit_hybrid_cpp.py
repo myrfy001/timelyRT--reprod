@@ -95,11 +95,11 @@ def emit_hybrid_kernels_hip(host_ir: L3HostIR) -> str:
     Dh = int(mc.get("Dh", 256))
     rotary_dim = 64
     rope_theta = 10000000.0
-    hk_lin = int(mc.get("Hk_lin", 16))
-    hv_lin = int(mc.get("Hv_lin", 48))
-    dk_lin = int(mc.get("Dk_lin", 128))
-    dv_lin = int(mc.get("Dv_lin", 128))
-    conv_k = int(mc.get("conv_k", 4))
+    hk_lin = int(mc.get("LINEAR_NUM_K_HEADS", mc.get("Hk_lin", 16)))
+    hv_lin = int(mc.get("LINEAR_NUM_V_HEADS", mc.get("Hv_lin", 48)))
+    dk_lin = int(mc.get("LINEAR_KEY_DIM", mc.get("Dk_lin", 128)))
+    dv_lin = int(mc.get("LINEAR_VAL_DIM", mc.get("Dv_lin", 128)))
+    conv_k = int(mc.get("CONV_WINDOW", mc.get("conv_k", 4)))
     rms_eps = float(mc.get("RMS_EPS", 1e-6))
     has_qk_norm_int = 1 if spec["has_qk_norm"] else 0
 
@@ -560,11 +560,11 @@ def emit_hybrid_engine_cpp(host_ir: L3HostIR) -> str:
     Dh = int(mc.get("Dh", 256))
     rotary_dim = 64  # partial_rotary_factor = 0.25 of 256
     rope_theta = 10000000.0
-    hk_lin = int(mc.get("Hk_lin", 16))
-    hv_lin = int(mc.get("Hv_lin", 48))
-    dk_lin = int(mc.get("Dk_lin", 128))
-    dv_lin = int(mc.get("Dv_lin", 128))
-    conv_k = int(mc.get("conv_k", 4))
+    hk_lin = int(mc.get("LINEAR_NUM_K_HEADS", mc.get("Hk_lin", 16)))
+    hv_lin = int(mc.get("LINEAR_NUM_V_HEADS", mc.get("Hv_lin", 48)))
+    dk_lin = int(mc.get("LINEAR_KEY_DIM", mc.get("Dk_lin", 128)))
+    dv_lin = int(mc.get("LINEAR_VAL_DIM", mc.get("Dv_lin", 128)))
+    conv_k = int(mc.get("CONV_WINDOW", mc.get("conv_k", 4)))
     rms_eps = float(mc.get("RMS_EPS", 1e-6))
 
     is_full_init = ", ".join("true" if x else "false" for x in spec["is_full_arr"])

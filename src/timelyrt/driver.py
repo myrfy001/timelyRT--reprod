@@ -390,6 +390,7 @@ def compile_specs(
             l2,
             host_ir,
             emitted_cpp=cpp_src,
+            emitted_hip=hip_src,
             emitted_py=py_src,
             emitted_rs=rs_src,
             emitted_triton=tri_src,

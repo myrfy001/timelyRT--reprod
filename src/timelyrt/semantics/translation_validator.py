@@ -723,31 +723,125 @@ def check_affine_and_placement(
         mc,
     )
 
-    # 1. Placement vs MemoryPlan weight consistency check (catches C-5 1P1D weight halving!)
-    if l2 is not None and l2.memory_plan is not None and host_ir.model_arch == "qwen3_dense":
-        L = int(mc.get("L", 36))
-        D = int(mc.get("D", 4096))
-        I = int(mc.get("I", 12288))
-        V = int(mc.get("V", 151936))
-        Hq = int(mc.get("Hq", 32))
-        Hk = int(mc.get("Hk", 8))
-        Dh = int(mc.get("Dh", 128))
-        tp = placement.tp_degree
-        tied = bool(mc.get("TIED_EMBEDDINGS", False))
-        expected_w = (
-            L * (D * (Hq + 2 * Hk) * Dh // tp + (Hq * Dh // tp) * D + 3 * D * (I // tp)) * 2
-            + (1 if tied else 2) * V * D * 2
+    # 1. Placement degree bounds, divisibility, & MemoryPlan weight consistency across ALL model_arch!
+    L = int(mc.get("L", 36))
+    D = int(mc.get("D", 4096))
+    I = int(mc.get("I_E", mc.get("I", 12288)) if host_ir.model_arch == "qwen3_moe" else mc.get("I", 12288))
+    V = int(mc.get("V", 151936))
+    Hq = int(mc.get("Hq", 32))
+    Hk = int(mc.get("Hk", 8))
+    Dh = int(mc.get("Dh", 128))
+    tp = placement.tp_degree
+    ep = placement.ep_degree
+    E_moe = int(mc.get("NUM_EXPERTS", mc.get("E", 128)))
+    for lb in host_ir.layer_blocks:
+        for op in lb.get("ops", []):
+            if op.get("op_name") in ("moe_ffn", "moe_permute", "moe_unpermute"):
+                if "num_experts" in op.get("attrs", {}):
+                    E_moe = int(op["attrs"]["num_experts"])
+                    break
+
+    if tp * ep > max(1, hw_ndev):
+        errors.append(
+            f"[PlacementTypeError] Sharding product tp*ep = {tp}*{ep} = {tp * ep} exceeds hardware num_devices={hw_ndev}"
         )
+    if tp > 1:
+        if Hq % tp != 0:
+            errors.append(f"[PlacementTypeError] Hq={Hq} is not divisible by tp_degree={tp}")
+        if Hk % tp != 0:
+            errors.append(f"[PlacementTypeError] Hk={Hk} is not divisible by tp_degree={tp}")
+        if I % tp != 0:
+            errors.append(f"[PlacementTypeError] I={I} is not divisible by tp_degree={tp}")
+    if (ep > 1 or host_ir.model_arch == "qwen3_moe") and (E_moe % ep != 0):
+        errors.append(f"[PlacementTypeError] NUM_EXPERTS={E_moe} is not divisible by ep_degree={ep}")
+
+    if l2 is not None and l2.memory_plan is not None:
+        dtype_bytes = 2
+        if host_ir.model_arch == "qwen3_moe":
+            I_plan = int(mc.get("I", I))
+            attn_w = L * (D * (Hq + 2 * Hk) * Dh // tp + (Hq * Dh // tp) * D) * dtype_bytes
+            moe_w = L * (int(mc.get("NUM_EXPERTS", E_moe)) // ep) * (3 * D * I_plan) * dtype_bytes
+            embed_w = 2 * V * D * dtype_bytes
+            expected_w = attn_w + moe_w + embed_w
+        elif host_ir.model_arch == "qwen35_hybrid":
+            L_full = sum(len(lb.layer_indices) for lb in l2.layer_blocks if lb.layer_type == "full_attention")
+            L_lin = sum(len(lb.layer_indices) for lb in l2.layer_blocks if lb.layer_type == "linear_attention")
+            hk_lin = int(mc.get("LINEAR_NUM_K_HEADS", mc.get("Hk_lin", 16)))
+            hv_lin = int(mc.get("LINEAR_NUM_V_HEADS", mc.get("Hv_lin", 48)))
+            dk_lin = int(mc.get("LINEAR_KEY_DIM", mc.get("Dk_lin", 128)))
+            dv_lin = int(mc.get("LINEAR_VAL_DIM", mc.get("Dv_lin", 128)))
+            conv_w = int(mc.get("CONV_WINDOW", mc.get("conv_k", 4)))
+            qkv_lin_dim = int(mc.get("CONV_DIM", 2 * hk_lin * dk_lin + hv_lin * dv_lin))
+            full_layer_params = D * (2 * Hq + 2 * Hk) * Dh + (Hq * Dh) * D + 3 * D * I
+            lin_in_dim = qkv_lin_dim + hv_lin * dv_lin + 2 * hv_lin
+            lin_layer_params = lin_in_dim * D + qkv_lin_dim * conv_w + D * (hv_lin * dv_lin) + 3 * D * I
+            expected_w = (L_full * full_layer_params + L_lin * lin_layer_params) * dtype_bytes // tp + 2 * V * D * dtype_bytes
+        else:
+            tied = bool(mc.get("TIED_EMBEDDINGS", False))
+            expected_w = (
+                L * (D * (Hq + 2 * Hk) * Dh // tp + (Hq * Dh // tp) * D + 3 * D * (I // tp)) * dtype_bytes
+                + (1 if tied else 2) * V * D * dtype_bytes
+            )
         planned_w = l2.memory_plan.weights_bytes
         if planned_w != expected_w:
             errors.append(
-                f"[PlacementTypeError] Mode '{host_ir.deployment_mode}' ({placement.dense_weight_placement}, "
-                f"tp={tp}) expects weights_bytes={expected_w}, but L2MemoryPlan computed {planned_w}"
+                f"[PlacementTypeError] Arch '{host_ir.model_arch}' mode '{host_ir.deployment_mode}' "
+                f"(tp={tp}, ep={ep}) expects weights_bytes={expected_w}, but L2MemoryPlan computed {planned_w}"
             )
 
     if emitted_cpp:
         code = re.sub(r"/\*.*?\*/", "", emitted_cpp, flags=re.S)
         code = re.sub(r"//[^\n]*", "", code)
+
+        # 1b. Static check of emitted CFG_TP / CFG_EP / CFG_LOCAL_E against Placement(Shard)
+        m_tp = re.search(r"\b(?:static\s+)?constexpr\s+(?:int|int32_t|int64_t|size_t)\s+CFG_TP\s*=\s*(-?\d+)\s*;", code)
+        if m_tp is not None:
+            em_tp = int(m_tp.group(1))
+            if em_tp != tp:
+                errors.append(
+                    f"[PlacementTypeError] Emitted `CFG_TP = {em_tp}` != derived placement `tp_degree = {tp}`"
+                )
+        elif tp > 1:
+            errors.append(
+                f"[PlacementTypeError] Multi-DCU placement requires `tp_degree = {tp}`, but `CFG_TP` is missing in emitted C++"
+            )
+
+        m_ep = re.search(r"\b(?:static\s+)?constexpr\s+(?:int|int32_t|int64_t|size_t)\s+CFG_EP\s*=\s*(-?\d+)\s*;", code)
+        if m_ep is not None:
+            em_ep = int(m_ep.group(1))
+            if em_ep != ep:
+                errors.append(
+                    f"[PlacementTypeError] Emitted `CFG_EP = {em_ep}` != derived placement `ep_degree = {ep}`"
+                )
+        elif ep > 1 or host_ir.model_arch == "qwen3_moe":
+            errors.append(
+                f"[PlacementTypeError] MoE/EP placement requires `ep_degree = {ep}`, but `CFG_EP` is missing in emitted C++"
+            )
+
+        m_loc_e = re.search(
+            r"\b(?:static\s+)?constexpr\s+(?:int|int32_t|int64_t|size_t)\s+CFG_LOCAL_E\s*=\s*([^;]+);",
+            code,
+        )
+        if m_loc_e is not None:
+            expr = m_loc_e.group(1).strip()
+            expected_loc_e = E_moe // max(1, ep)
+            m_e_decl = re.search(r"\b(?:static\s+)?constexpr\s+(?:int|int32_t|int64_t|size_t)\s+CFG_E\s*=\s*(-?\d+)\s*;", code)
+            em_e_val = int(m_e_decl.group(1)) if m_e_decl else E_moe
+            em_ep_val = int(m_ep.group(1)) if m_ep else ep
+            eval_loc_e: Optional[int] = None
+            if re.fullmatch(r"-?\d+", expr):
+                eval_loc_e = int(expr)
+            elif re.fullmatch(r"CFG_E\s*/\s*CFG_EP", expr):
+                eval_loc_e = em_e_val // max(1, em_ep_val)
+            else:
+                m_div = re.fullmatch(r"CFG_E\s*/\s*(\d+)", expr)
+                if m_div:
+                    eval_loc_e = em_e_val // max(1, int(m_div.group(1)))
+            if eval_loc_e is None or eval_loc_e != expected_loc_e:
+                errors.append(
+                    f"[PlacementTypeError] Emitted `CFG_LOCAL_E = {expr}` (evaluates to {eval_loc_e}) != "
+                    f"expected `E // ep = {E_moe} // {ep} = {expected_loc_e}`"
+                )
 
         # 2. Affine GEMM stride check (catches R-14: feeding strided act_qkv directly to w_o with K=Hq*Dh!)
         if re.search(
@@ -789,6 +883,7 @@ def validate_translation(
     host_ir: L3HostIR,
     *,
     emitted_cpp: str = "",
+    emitted_hip: str = "",
     emitted_py: str = "",
     emitted_rs: str = "",
     emitted_triton: str = "",
@@ -802,19 +897,43 @@ def validate_translation(
     aff_errs, placement = check_affine_and_placement(l2, host_ir, emitted_cpp)
     errors.extend(aff_errs)
 
-    # 1b. FV-Round 7: Model-Agnostic Emitted Dimension Lowering Check (`CFG_*` vs `l1.constants`)
-    if emitted_cpp and l1.constants:
+    # 1b. FV-Round 7 & FV-Round 9: Model-Agnostic Emitted Dimension Lowering Check (`CFG_*` / `HCFG_*` / `HKRN_*`)
+    def _find_constexpr_int(src_clean: str, names: Sequence[str]) -> Tuple[Optional[int], Optional[str]]:
+        for cname in names:
+            m_dim = re.search(
+                rf"\b(?:static\s+)?constexpr\s+(?:int|int32_t|int64_t|size_t)\s+{cname}\s*=\s*(-?\d+)\s*;",
+                src_clean,
+            )
+            if m_dim:
+                return int(m_dim.group(1)), cname
+        return None, None
+
+    if emitted_cpp:
         cpp_clean = re.sub(r"/\*.*?\*/", "", emitted_cpp, flags=re.S)
         cpp_clean = re.sub(r"//[^\n]*", "", cpp_clean)
-        dim_map = (
+        dim_map = [
             ("L", ("CFG_L", "HCFG_L")),
             ("D", ("CFG_D", "HCFG_D")),
-            ("I", ("CFG_I", "HCFG_I")),
+            ("I_E" if (host_ir.model_arch == "qwen3_moe" and "I_E" in l1.constants) else "I", ("CFG_I", "HCFG_I")),
             ("V", ("CFG_V", "HCFG_V")),
             ("Hq", ("CFG_HQ", "HCFG_HQ")),
             ("Hk", ("CFG_HK", "HCFG_HK")),
             ("Dh", ("CFG_DH", "HCFG_DH")),
-        )
+        ]
+        if host_ir.model_arch == "qwen3_moe":
+            dim_map.extend([
+                ("NUM_EXPERTS", ("CFG_E",)),
+                ("TOP_K", ("CFG_TOPK",)),
+            ])
+        elif host_ir.model_arch == "qwen35_hybrid":
+            dim_map.extend([
+                ("LINEAR_NUM_K_HEADS", ("HCFG_HK_LIN",)),
+                ("LINEAR_NUM_V_HEADS", ("HCFG_HV_LIN",)),
+                ("LINEAR_KEY_DIM", ("HCFG_DK_LIN",)),
+                ("LINEAR_VAL_DIM", ("HCFG_DV_LIN",)),
+                ("CONV_WINDOW", ("HCFG_CONV_K",)),
+            ])
+
         for l1_key, cpp_names in dim_map:
             if l1_key not in l1.constants:
                 continue
@@ -822,19 +941,11 @@ def validate_translation(
             if not isinstance(raw_v, int) or isinstance(raw_v, bool):
                 continue
             expected_val = int(raw_v)
-            found_val: Optional[int] = None
-            found_name: Optional[str] = None
-            for cname in cpp_names:
-                m_dim = re.search(
-                    rf"\b(?:static\s+)?constexpr\s+(?:int|int32_t|int64_t|size_t)\s+{cname}\s*=\s*(-?\d+)\s*;",
-                    cpp_clean,
-                )
-                if m_dim:
-                    found_val = int(m_dim.group(1))
-                    found_name = cname
-                    break
+            found_val, found_name = _find_constexpr_int(cpp_clean, cpp_names)
             if found_val is None:
-                if host_ir.deployment_mode == "single_dense":
+                if host_ir.deployment_mode == "single_dense" or host_ir.model_arch in ("qwen3_moe", "qwen35_hybrid"):
+                    if l1_key == "V" and host_ir.model_arch == "qwen3_moe":
+                        continue  # MoE EP backend omits vocab head CFG_V
                     errors.append(
                         f"[DimensionLoweringError] L1 constant `{l1_key}={expected_val}` has no emitted "
                         f"`{cpp_names[0]}` declaration in C++ host code"
@@ -842,6 +953,54 @@ def validate_translation(
             elif found_val != expected_val:
                 errors.append(
                     f"[DimensionLoweringError] Emitted `{found_name} = {found_val}` != "
+                    f"L1 AST constant `{l1_key} = {expected_val}`"
+                )
+
+        # MoE AST `moe_ffn` op attributes (`num_experts`, `top_k`) vs emitted `CFG_E` / `CFG_TOPK`
+        if host_ir.model_arch == "qwen3_moe":
+            for fn in l1.funcs.values():
+                for op in fn.ops:
+                    if op.op_name == "moe_ffn":
+                        for attr_k, cpp_nm in (("num_experts", "CFG_E"), ("top_k", "CFG_TOPK")):
+                            if attr_k in op.attrs and isinstance(op.attrs[attr_k], int):
+                                exp_a = int(op.attrs[attr_k])
+                                fv, _ = _find_constexpr_int(cpp_clean, (cpp_nm,))
+                                if fv is None or fv != exp_a:
+                                    errors.append(
+                                        f"[DimensionLoweringError] Emitted `{cpp_nm} = {fv}` != "
+                                        f"AST `moe_ffn(..., {attr_k}={exp_a})`"
+                                    )
+
+    if emitted_hip and host_ir.model_arch == "qwen35_hybrid":
+        hip_clean = re.sub(r"/\*.*?\*/", "", emitted_hip, flags=re.S)
+        hip_clean = re.sub(r"//[^\n]*", "", hip_clean)
+        hip_dim_map = (
+            ("D", ("HKRN_D",)),
+            ("Hq", ("HKRN_HQ",)),
+            ("Hk", ("HKRN_HK",)),
+            ("Dh", ("HKRN_DH",)),
+            ("LINEAR_NUM_K_HEADS", ("HKRN_HK_LIN",)),
+            ("LINEAR_NUM_V_HEADS", ("HKRN_HV_LIN",)),
+            ("LINEAR_KEY_DIM", ("HKRN_DK_LIN",)),
+            ("LINEAR_VAL_DIM", ("HKRN_DV_LIN",)),
+            ("CONV_WINDOW", ("HKRN_CONV_K",)),
+        )
+        for l1_key, hip_names in hip_dim_map:
+            if l1_key not in l1.constants:
+                continue
+            raw_v = l1.constants[l1_key]
+            if not isinstance(raw_v, int) or isinstance(raw_v, bool):
+                continue
+            expected_val = int(raw_v)
+            found_val, found_name = _find_constexpr_int(hip_clean, hip_names)
+            if found_val is None:
+                errors.append(
+                    f"[DimensionLoweringError] L1 constant `{l1_key}={expected_val}` has no emitted "
+                    f"`{hip_names[0]}` declaration in Hybrid HIP kernel code"
+                )
+            elif found_val != expected_val:
+                errors.append(
+                    f"[DimensionLoweringError] Emitted Hybrid HIP `{found_name} = {found_val}` != "
                     f"L1 AST constant `{l1_key} = {expected_val}`"
                 )
 

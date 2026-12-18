@@ -40,8 +40,8 @@ All performance claims below are verified by a structured JSON-to-doc consistenc
 ## Quick Verification Commands
 
 ```bash
-# 1. Run full unit + static checker (32 concurrency bugs) + codegen + model-agnostic formal verification suite (64 tests)
-python3 scripts/run_tests.py tests/unit tests/checker tests/codegen tests/formal
+# 1. Run full unit + static checker (32 concurrency bugs) + codegen + model-agnostic formal verification suite (65 tests, default entry!)
+python3 scripts/run_tests.py
 
 # 2. Regenerate scorecard & run hardened structured JSON-to-doc + speedup-ratio + zero-`~` + file-path gate
 python3 benchmarks/run_reproduction.py --verify-docs

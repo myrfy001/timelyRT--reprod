@@ -1193,3 +1193,192 @@ int timely_gpu_exec_step(void*, int, int, const int32_t*, const int32_t*, const 
             mod.ctypes.CDLL = orig_cdll
 
 
+# =============================================================================
+# 8. FV-Round 9: Model-Agnostic MoE / Hybrid Dimension & 4-GPU Placement Lowering
+# =============================================================================
+
+
+def test_fv9_model_agnostic_moe_hybrid_and_4gpu_placement_lowering():
+    """FV-Round 9: Verify model-agnostic lowering & translation validation across:
+    1. Arbitrary non-Qwen MoE (`CustomMoE-12L`, `NUM_EXPERTS=32, TOP_K=4`) on 2x & 4x DCU (`EP=2/4`),
+       plus negative controls for `CFG_E`, `CFG_TOPK`, `CFG_EP`, `CFG_LOCAL_E`, and non-divisible `E % EP`.
+    2. Arbitrary non-Qwen Three-State Hybrid (`CustomHybrid-16L`, `LINEAR_NUM_K_HEADS=8`,
+       `LINEAR_NUM_V_HEADS=16`, `LINEAR_KEY_DIM=64`, `LINEAR_VAL_DIM=64`, `CONV_WINDOW=3`),
+       verifying BOTH C++ (`HCFG_*`) and HIP kernel (`HKRN_*`) dimensions + negative tamper checks.
+    3. 4-GPU `TP=4` (`Prime-31L` + generic TP flow + `k500sm_4x_pcie.py`) emitting `CFG_TP = 4;`
+       and `ranks[CFG_TP]`, plus negative tamper checks for `CFG_TP=4->2`, `Hk % TP != 0`, and `TP > num_devices`.
+    """
+    custom_moe_spec = """
+import timely
+from timely import Tile, bucketed, dense, paged, singleton
+MODEL_ARCH = "qwen3_moe"
+L, D, I, V, Hq, Hk, Dh = 12, 1024, 512, 32768, 16, 4, 64
+NUM_EXPERTS, TOP_K = 32, 4
+R, S = 32, 4096
+K = timely.State((L, R, S, Hk, Dh), (dense, singleton, paged(16), dense, dense), dtype="bf16")
+V_cache = timely.State((L, R, S, Hk, Dh), (dense, singleton, paged(16), dense, dense), dtype="bf16")
+E_buf = timely.State((NUM_EXPERTS, R, D), (bucketed(128), dense, dense), dtype="bf16")
+
+@timely.func
+def custom_moe_layer(h: Tile["N,D"], w, K, V_cache, *, l, r, pos):
+    h_n = timely.rms_norm(h, w.in_norm)
+    q, k, v = timely.proj_rope(h_n, w, pos)
+    timely.store(K[l, r, pos:pos+N], k)
+    timely.store(V_cache[l, r, pos:pos+N], v)
+    a = timely.attn(q, timely.load(K[l, r, :pos+N]), timely.load(V_cache[l, r, :pos+N]))
+    h_mid = timely.residual_add(h, timely.linear(a, w.o_proj))
+    return timely.residual_add(h_mid, timely.moe_ffn(timely.rms_norm(h_mid, w.post_norm), w, top_k=4, num_experts=32))
+"""
+
+    custom_hybrid_spec = """
+import timely
+from timely import Tile, dense, paged, ring, singleton, singleton_snap
+MODEL_ARCH = "qwen35_hybrid"
+L, FULL_ATTN_INTERVAL = 16, 4
+D, I, V, Hq, Hk, Dh = 2048, 4096, 32768, 16, 4, 128
+LINEAR_NUM_K_HEADS, LINEAR_NUM_V_HEADS, LINEAR_KEY_DIM, LINEAR_VAL_DIM = 8, 16, 64, 64
+CONV_DIM, CONV_WINDOW = 2048, 3
+LINEAR_ACTIVE_SLOTS, LINEAR_SNAP_SLOTS = 8, 4
+R, S = 32, 4096
+K = timely.State((4, R, S, Hk, Dh), (dense, singleton, paged(16), dense, dense), layer_subset="full_attention")
+V_cache = timely.State((4, R, S, Hk, Dh), (dense, singleton, paged(16), dense, dense), layer_subset="full_attention")
+RecState = timely.State((12, R, 16, 64, 64), (dense, singleton_snap(12), dense, dense, dense), layer_subset="linear_attention")
+ConvState = timely.State((12, R, 3, CONV_DIM), (dense, singleton_snap(12), ring(3), dense), layer_subset="linear_attention")
+
+@timely.func
+def custom_full_layer(h: Tile["N,D"], w, K, V_cache, *, l, r, pos):
+    q, k, v = timely.proj_rope(timely.rms_norm(h, w.in_norm), w, pos)
+    timely.store(K[l, r, pos:pos+N], k)
+    timely.store(V_cache[l, r, pos:pos+N], v)
+    return timely.ffn(h, timely.attn(q, timely.load(K[l, r, :pos+N]), timely.load(V_cache[l, r, :pos+N])), w)
+
+@timely.func
+def custom_lin_layer(h: Tile["N,D"], w, RecState, ConvState, *, l, r, pos):
+    h_n = timely.rms_norm(h, w.in_norm)
+    out = timely.gated_delta_net(h_n, h_n, h_n, timely.load(RecState[l, r]), timely.load(ConvState[l, r]))
+    return timely.ffn(h, out, w)
+"""
+
+    prime_31l_spec = """
+import timely
+from timely import Tile, dense, paged, singleton
+MODEL_ARCH = "qwen3_dense"
+L, D, I, V, Hq, Hk, Dh = 31, 2048, 8192, 32768, 16, 4, 128
+R, S = 32, 4096
+K = timely.State((L, R, S, Hk, Dh), (dense, singleton, paged(16), dense, dense), dtype="bf16")
+V_cache = timely.State((L, R, S, Hk, Dh), (dense, singleton, paged(16), dense, dense), dtype="bf16")
+
+@timely.func
+def prime_layer(h: Tile["N,D"], w, K, V_cache, *, l, r, pos):
+    h_n = timely.rms_norm(h, w.in_norm)
+    q, k, v = timely.proj_rope(h_n, w, pos)
+    timely.store(K[l, r, pos:pos+N], k)
+    timely.store(V_cache[l, r, pos:pos+N], v)
+    a = timely.attn(q, timely.load(K[l, r, :pos+N]), timely.load(V_cache[l, r, :pos+N]))
+    return timely.ffn(h, a, w)
+"""
+
+    generic_tp_flow = """
+import timely
+from timely import timeof
+CHUNK_SIZE = 512
+
+@timely.flow(chunk_align="tile_m", eviction="lifo", lead=1, max_concurrency=64, prefix_caching=True)
+def serve_tp_generic(req, state):
+    toks = timely.req_prompt(req)
+    for t in range(req.max_tok):
+        y = timely.submit(model, toks, state, chunk=True).at(t)
+        toks = timely.sample(y, wait=False)
+        timely.emit(req, toks).at(timeof(toks))
+
+@timely.schedule
+def tp_overlap(X, w, K, V, *, NB=2, II=1):
+    D = timely.domain(NB, at=lambda b: timely.T + b * II)
+    for b in D:
+        a = timely.all_reduce(attn(timely.load(X[b]).at(D[b]), w, K, V), group="tp")
+        timely.store(X[b], timely.all_reduce(ffn(a, w), group="tp"))
+"""
+
+    with tempfile.TemporaryDirectory(prefix="timely_fv9_") as td:
+        td_p = Path(td)
+        moe_f = td_p / "custom_moe.py"
+        moe_f.write_text(custom_moe_spec, encoding="utf-8")
+        hyb_f = td_p / "custom_hybrid.py"
+        hyb_f.write_text(custom_hybrid_spec, encoding="utf-8")
+        p31_f = td_p / "prime_31l.py"
+        p31_f.write_text(prime_31l_spec, encoding="utf-8")
+        tp_flow_f = td_p / "generic_tp_flow.py"
+        tp_flow_f.write_text(generic_tp_flow, encoding="utf-8")
+
+        hw_4x = ROOT / "src/specs/hardware/k500sm_4x_pcie.py"
+        hw_1x = ROOT / "src/specs/hardware/k500sm_1x.py"
+        cb_flow = ROOT / "src/specs/flows/continuous_batch.py"
+
+        # 1. CustomMoE-12L on 4x DCU (EP=4, NUM_EXPERTS=32, TOP_K=4)
+        res_moe = compile_specs([moe_f, cb_flow, hw_4x], td_p / "out_moe4", module_name="custom_moe_ep4", validate_ir=True)
+        assert res_moe.ok, f"CustomMoE-12L EP=4 failed: {res_moe.errors}"
+        moe_cpp = Path(res_moe.emitted_files["host_cpp"]).read_text(encoding="utf-8")
+        for decl in ("static constexpr int CFG_L = 12;", "static constexpr int CFG_E = 32;", "static constexpr int CFG_TOPK = 4;", "static constexpr int CFG_EP = 4;", "static constexpr int CFG_LOCAL_E = CFG_E / CFG_EP;"):
+            assert decl in moe_cpp, f"Missing MoE lowered decl '{decl}'"
+
+        # Negative controls for MoE CFG_E, CFG_TOPK, CFG_EP, CFG_LOCAL_E
+        l1_m = parse_files([moe_f, cb_flow, hw_4x], module_name="neg_moe")
+        l2_m, hir_m, _, _ = run_optimization_pipeline(l1_m, check_module(l1_m))
+        tv_m_e = validate_translation(l1_m, l2_m, hir_m, emitted_cpp=moe_cpp.replace("CFG_E = 32;", "CFG_E = 128;", 1))
+        assert not tv_m_e.ok and any("DimensionLoweringError" in e for e in tv_m_e.errors), f"Missed CFG_E tamper: {tv_m_e}"
+        tv_m_k = validate_translation(l1_m, l2_m, hir_m, emitted_cpp=moe_cpp.replace("CFG_TOPK = 4;", "CFG_TOPK = 8;", 1))
+        assert not tv_m_k.ok and any("DimensionLoweringError" in e for e in tv_m_k.errors), f"Missed CFG_TOPK tamper: {tv_m_k}"
+        tv_m_ep = validate_translation(l1_m, l2_m, hir_m, emitted_cpp=moe_cpp.replace("CFG_EP = 4;", "CFG_EP = 2;", 1))
+        assert not tv_m_ep.ok and any("PlacementTypeError" in e for e in tv_m_ep.errors), f"Missed CFG_EP tamper: {tv_m_ep}"
+        tv_m_le = validate_translation(l1_m, l2_m, hir_m, emitted_cpp=moe_cpp.replace("CFG_LOCAL_E = CFG_E / CFG_EP;", "CFG_LOCAL_E = CFG_E / 2;", 1))
+        assert not tv_m_le.ok and any("PlacementTypeError" in e for e in tv_m_le.errors), f"Missed CFG_LOCAL_E tamper: {tv_m_le}"
+
+        # Non-divisible NUM_EXPERTS=30 on EP=4 must fail compile_specs with PlacementTypeError
+        bad_moe_f = td_p / "bad_moe_div.py"
+        bad_moe_f.write_text(custom_moe_spec.replace("NUM_EXPERTS, TOP_K = 32, 4", "NUM_EXPERTS, TOP_K = 30, 4").replace("num_experts=32", "num_experts=30"), encoding="utf-8")
+        res_bad_moe = compile_specs([bad_moe_f, cb_flow, hw_4x], td_p / "out_bad_moe", module_name="bad_moe_div", validate_ir=True)
+        assert not res_bad_moe.ok and any("PlacementTypeError" in e for e in res_bad_moe.errors), f"Non-divisible E=30/EP=4 passed: {res_bad_moe.errors}"
+
+        # 2. CustomHybrid-16L (LINEAR_NUM_K_HEADS=8, LINEAR_NUM_V_HEADS=16, LINEAR_KEY_DIM=64, CONV_WINDOW=3)
+        res_hyb = compile_specs([hyb_f, cb_flow, hw_1x], td_p / "out_hyb16", module_name="custom_hybrid_16l", validate_ir=True)
+        assert res_hyb.ok, f"CustomHybrid-16L failed: {res_hyb.errors}"
+        hyb_cpp = Path(res_hyb.emitted_files["host_cpp"]).read_text(encoding="utf-8")
+        hyb_hip = Path(res_hyb.emitted_files["kernel_hip"]).read_text(encoding="utf-8")
+        for decl in ("HCFG_L = 16;", "HCFG_HK_LIN = 8;", "HCFG_HV_LIN = 16;", "HCFG_DK_LIN = 64;", "HCFG_DV_LIN = 64;", "HCFG_CONV_K = 3;"):
+            assert decl in hyb_cpp, f"Missing Hybrid C++ lowered decl '{decl}'"
+        for decl in ("HKRN_HK_LIN = 8;", "HKRN_HV_LIN = 16;", "HKRN_DK_LIN = 64;", "HKRN_DV_LIN = 64;", "HKRN_CONV_K = 3;"):
+            assert decl in hyb_hip, f"Missing Hybrid HIP kernel lowered decl '{decl}'"
+
+        l1_h = parse_files([hyb_f, cb_flow, hw_1x], module_name="neg_hyb")
+        l2_h, hir_h, _, _ = run_optimization_pipeline(l1_h, check_module(l1_h))
+        tv_h_cpp = validate_translation(l1_h, l2_h, hir_h, emitted_cpp=hyb_cpp.replace("HCFG_HV_LIN = 16;", "HCFG_HV_LIN = 48;", 1), emitted_hip=hyb_hip)
+        assert not tv_h_cpp.ok and any("DimensionLoweringError" in e for e in tv_h_cpp.errors), f"Missed HCFG_HV_LIN tamper: {tv_h_cpp}"
+        tv_h_hip = validate_translation(l1_h, l2_h, hir_h, emitted_cpp=hyb_cpp, emitted_hip=hyb_hip.replace("HKRN_CONV_K = 3;", "HKRN_CONV_K = 4;", 1))
+        assert not tv_h_hip.ok and any("DimensionLoweringError" in e for e in tv_h_hip.errors), f"Missed HKRN_CONV_K tamper: {tv_h_hip}"
+
+        # 3. 4-GPU TP=4 (Prime-31L + generic TP flow + k500sm_4x_pcie.py)
+        res_tp4 = compile_specs([p31_f, tp_flow_f, hw_4x], td_p / "out_tp4", module_name="prime_31l_tp4", validate_ir=True)
+        assert res_tp4.ok, f"Prime-31L TP=4 failed: {res_tp4.errors}"
+        tp4_cpp = Path(res_tp4.emitted_files["host_cpp"]).read_text(encoding="utf-8")
+        assert "static constexpr int CFG_L = 31;" in tp4_cpp
+        assert "static constexpr int CFG_TP = 4;" in tp4_cpp
+        assert "TP2RankState ranks[CFG_TP];" in tp4_cpp
+
+        l1_t = parse_files([p31_f, tp_flow_f, hw_4x], module_name="neg_tp4")
+        l2_t, hir_t, _, _ = run_optimization_pipeline(l1_t, check_module(l1_t))
+        tv_t_tp = validate_translation(l1_t, l2_t, hir_t, emitted_cpp=tp4_cpp.replace("CFG_TP = 4;", "CFG_TP = 2;", 1))
+        assert not tv_t_tp.ok and any("PlacementTypeError" in e for e in tv_t_tp.errors), f"Missed CFG_TP tamper: {tv_t_tp}"
+
+        # Non-divisible Hk=6 on TP=4 and TP=8 > 4 devices must fail with PlacementTypeError
+        bad_hk_f = td_p / "bad_hk_tp4.py"
+        bad_hk_f.write_text(prime_31l_spec.replace("16, 4, 128", "16, 6, 128"), encoding="utf-8")
+        res_bad_hk = compile_specs([bad_hk_f, tp_flow_f, hw_4x], td_p / "out_bad_hk", module_name="bad_hk_tp4", validate_ir=True)
+        assert not res_bad_hk.ok and any("PlacementTypeError" in e for e in res_bad_hk.errors), f"Non-divisible Hk=6/TP=4 passed: {res_bad_hk.errors}"
+
+        bad_tp8_flow = td_p / "tp8_flow.py"
+        bad_tp8_flow.write_text("TP = 8\n" + generic_tp_flow, encoding="utf-8")
+        res_bad_tp8 = compile_specs([p31_f, bad_tp8_flow, hw_4x], td_p / "out_bad_tp8", module_name="bad_tp8", validate_ir=True)
+        assert not res_bad_tp8.ok and any("PlacementTypeError" in e for e in res_bad_tp8.errors), f"TP=8 > 4 devices passed: {res_bad_tp8.errors}"
+
+
+

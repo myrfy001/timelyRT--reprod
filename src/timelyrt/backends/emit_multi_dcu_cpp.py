@@ -20,6 +20,7 @@ from __future__ import annotations
 from typing import Dict
 
 from timelyrt.ir.l3_host import L3HostIR
+from timelyrt.semantics.translation_validator import derive_deployment_placement
 
 
 def _inspect_multi_ir(host_ir: L3HostIR) -> Dict[str, bool]:
@@ -66,6 +67,9 @@ def emit_tp2_engine_cpp(host_ir: L3HostIR) -> str:
     comm_cu_frac = float(sc.get("comm_cu_fraction", 0.167))
     comm_cus = max(8, min(40, int(round(120 * comm_cu_frac))))
     comp_cus = 120 - comm_cus
+    hw_ndev = int(host_ir.hardware_config.get("num_devices", 2))
+    placement = derive_deployment_placement(host_ir.deployment_mode, host_ir.model_arch, hw_ndev, mc)
+    tp_deg = max(1, int(placement.tp_degree))
 
     qk_kernel = "timely_fused_qk_norm_rope_kv_store_bf16" if ir["has_qknorm"] else "timely_fused_rope_kv_store_no_qknorm_bf16"
     act_kernel = "timely_fused_gelu_mul_bf16" if ir["has_gelu"] else "timely_fused_silu_mul_bf16"
@@ -140,10 +144,11 @@ static constexpr int CFG_V = {V};
 static constexpr int CFG_HQ = {Hq};
 static constexpr int CFG_HK = {Hk};
 static constexpr int CFG_DH = {Dh};
-static constexpr int CFG_TP = 2;
+static constexpr int CFG_TP = {tp_deg};
 static constexpr int CFG_HQ_SHARD = CFG_HQ / CFG_TP;
 static constexpr int CFG_HK_SHARD = CFG_HK / CFG_TP;
 static constexpr int CFG_I_SHARD = CFG_I / CFG_TP;
+static_assert(CFG_HQ % CFG_TP == 0 && CFG_HK % CFG_TP == 0 && CFG_I % CFG_TP == 0, "TP degree must divide Hq, Hk, I");
 static constexpr int CFG_BLOCK_SIZE = 16;
 static constexpr int CFG_CHUNK_SIZE = {int(host_ir.schedule_config.get("chunk_size", 1024))};
 static constexpr int CFG_DEFAULT_G = {int(host_ir.schedule_config.get("pd_stream_granularity", 1))};
@@ -530,12 +535,12 @@ struct TP2RankState {{
 }};
 
 struct TimelyTP2Handle {{
-    int devs[2] = {{2, 3}};
-    ncclComm_t comms[2] = {{nullptr, nullptr}};
-    TP2RankState ranks[2];
+    int devs[CFG_TP] = {{0}};
+    ncclComm_t comms[CFG_TP] = {{nullptr}};
+    TP2RankState ranks[CFG_TP];
 
     void sync_all() {{
-        for (int r = 0; r < 2; ++r) {{
+        for (int r = 0; r < CFG_TP; ++r) {{
             TIMELY_HIP_CHECK(hipSetDevice(devs[r]));
             TIMELY_HIP_CHECK(hipStreamSynchronize(ranks[r].s_full));
             TIMELY_HIP_CHECK(hipStreamSynchronize(ranks[r].s_comp_part));
@@ -546,15 +551,27 @@ struct TimelyTP2Handle {{
 
 extern "C" {{
 
-TimelyTP2Handle* timely_tp2_create(const char* model_dir, int dev0, int dev1) {{
+TimelyTP2Handle* timely_tp_create_n(const char* model_dir, const int* dev_ids, int nranks) {{
+    if (!dev_ids || nranks != CFG_TP) return nullptr;
     auto* h = new TimelyTP2Handle();
-    h->devs[0] = dev0; h->devs[1] = dev1;
-    TIMELY_NCCL_CHECK(ncclCommInitAll(h->comms, 2, h->devs));
+    for (int r = 0; r < CFG_TP; ++r) h->devs[r] = dev_ids[r];
+    TIMELY_NCCL_CHECK(ncclCommInitAll(h->comms, CFG_TP, h->devs));
     std::string md(model_dir);
-    std::thread t0([&]() {{ h->ranks[0].init(0, dev0, h->comms[0], md); }});
-    std::thread t1([&]() {{ h->ranks[1].init(1, dev1, h->comms[1], md); }});
-    t0.join(); t1.join();
+    std::vector<std::thread> ths;
+    ths.reserve(CFG_TP);
+    for (int r = 0; r < CFG_TP; ++r) {{
+        ths.emplace_back([&, r]() {{ h->ranks[r].init(r, h->devs[r], h->comms[r], md); }});
+    }}
+    for (auto& th : ths) th.join();
     return h;
+}}
+
+TimelyTP2Handle* timely_tp2_create(const char* model_dir, int dev0, int dev1) {{
+    int dev_ids[CFG_TP];
+    dev_ids[0] = dev0;
+    if (CFG_TP > 1) dev_ids[1] = dev1;
+    for (int r = 2; r < CFG_TP; ++r) dev_ids[r] = r;
+    return timely_tp_create_n(model_dir, dev_ids, CFG_TP);
 }}
 
 void timely_tp2_destroy(TimelyTP2Handle* h) {{
@@ -568,7 +585,7 @@ void timely_tp2_repartition_cus(TimelyTP2Handle* h, int comm_cus) {{
     h->sync_all();
     int cc = std::max(4, std::min(CFG_TOTAL_CUS - 8, comm_cus));
     int comp_c = CFG_TOTAL_CUS - cc;
-    for (int r = 0; r < 2; ++r) {{
+    for (int r = 0; r < CFG_TP; ++r) {{
         TIMELY_HIP_CHECK(hipSetDevice(h->devs[r]));
         if (h->ranks[r].s_comp_part) hipStreamDestroy(h->ranks[r].s_comp_part);
         if (h->ranks[r].s_comm_part) hipStreamDestroy(h->ranks[r].s_comm_part);
@@ -591,19 +608,22 @@ int timely_tp2_generate_greedy(
     for (int i = 0; i < plen; ++i) {{ pos[i] = i; sl[i] = i; }}
     std::vector<int32_t> sr = {{plen - 1}}, sq = {{0}};
     std::vector<TP2RankState::PrefillSeg> psegs = {{{{0, 0, plen, 0}}}};
-    hipStream_t st0 = use_nb2_prefill ? h->ranks[0].s_comp_part : h->ranks[0].s_full;
-    hipStream_t st1 = use_nb2_prefill ? h->ranks[1].s_comp_part : h->ranks[1].s_full;
-    h->ranks[0].upload_batch(p, pos, sl, ri, btbl, sr, sq, 0, psegs, st0);
-    h->ranks[1].upload_batch(p, pos, sl, ri, btbl, sr, sq, 0, psegs, st1);
-    std::thread p0([&]() {{
-        if (use_nb2_prefill) h->ranks[0].run_nb2(plen, true, 1, h->ranks[0].d_tok_ids, h->ranks[0].d_positions, h->ranks[0].d_slots, h->ranks[0].d_req_idx);
-        else h->ranks[0].run_nb1(plen, 1, h->ranks[0].d_tok_ids, h->ranks[0].d_positions, h->ranks[0].d_slots, h->ranks[0].d_req_idx);
-    }});
-    std::thread p1([&]() {{
-        if (use_nb2_prefill) h->ranks[1].run_nb2(plen, true, 1, h->ranks[1].d_tok_ids, h->ranks[1].d_positions, h->ranks[1].d_slots, h->ranks[1].d_req_idx);
-        else h->ranks[1].run_nb1(plen, 1, h->ranks[1].d_tok_ids, h->ranks[1].d_positions, h->ranks[1].d_slots, h->ranks[1].d_req_idx);
-    }});
-    p0.join(); p1.join(); h->sync_all();
+    for (int rk = 0; rk < CFG_TP; ++rk) {{
+        hipStream_t st = use_nb2_prefill ? h->ranks[rk].s_comp_part : h->ranks[rk].s_full;
+        h->ranks[rk].upload_batch(p, pos, sl, ri, btbl, sr, sq, 0, psegs, st);
+    }}
+    {{
+        std::vector<std::thread> ths;
+        ths.reserve(CFG_TP);
+        for (int rk = 0; rk < CFG_TP; ++rk) {{
+            ths.emplace_back([&, rk]() {{
+                if (use_nb2_prefill) h->ranks[rk].run_nb2(plen, true, 1, h->ranks[rk].d_tok_ids, h->ranks[rk].d_positions, h->ranks[rk].d_slots, h->ranks[rk].d_req_idx);
+                else h->ranks[rk].run_nb1(plen, 1, h->ranks[rk].d_tok_ids, h->ranks[rk].d_positions, h->ranks[rk].d_slots, h->ranks[rk].d_req_idx);
+            }});
+        }}
+        for (auto& th : ths) th.join();
+    }}
+    h->sync_all();
     int32_t tok = 0;
     TIMELY_HIP_CHECK(hipSetDevice(h->devs[0]));
     TIMELY_HIP_CHECK(hipMemcpy(&tok, h->ranks[0].d_sampled, 4, hipMemcpyDeviceToHost));
@@ -611,11 +631,16 @@ int timely_tp2_generate_greedy(
     std::vector<TP2RankState::PrefillSeg> empty_seg;
     for (int s = 1; s < max_new; ++s) {{
         std::vector<int32_t> dt = {{tok}}, dp = {{plen + s - 1}}, ds = {{plen + s - 1}}, dr = {{0}}, s0 = {{0}};
-        h->ranks[0].upload_batch(dt, dp, ds, dr, {{}}, s0, s0, 1, empty_seg, h->ranks[0].s_full);
-        h->ranks[1].upload_batch(dt, dp, ds, dr, {{}}, s0, s0, 1, empty_seg, h->ranks[1].s_full);
-        std::thread d0([&]() {{ h->ranks[0].run_nb1(1, 1, h->ranks[0].d_tok_ids, h->ranks[0].d_positions, h->ranks[0].d_slots, h->ranks[0].d_req_idx); }});
-        std::thread d1([&]() {{ h->ranks[1].run_nb1(1, 1, h->ranks[1].d_tok_ids, h->ranks[1].d_positions, h->ranks[1].d_slots, h->ranks[1].d_req_idx); }});
-        d0.join(); d1.join(); h->sync_all();
+        for (int rk = 0; rk < CFG_TP; ++rk) {{
+            h->ranks[rk].upload_batch(dt, dp, ds, dr, {{}}, s0, s0, 1, empty_seg, h->ranks[rk].s_full);
+        }}
+        std::vector<std::thread> ths;
+        ths.reserve(CFG_TP);
+        for (int rk = 0; rk < CFG_TP; ++rk) {{
+            ths.emplace_back([&, rk]() {{ h->ranks[rk].run_nb1(1, 1, h->ranks[rk].d_tok_ids, h->ranks[rk].d_positions, h->ranks[rk].d_slots, h->ranks[rk].d_req_idx); }});
+        }}
+        for (auto& th : ths) th.join();
+        h->sync_all();
         TIMELY_HIP_CHECK(hipSetDevice(h->devs[0]));
         TIMELY_HIP_CHECK(hipMemcpy(&tok, h->ranks[0].d_sampled, 4, hipMemcpyDeviceToHost));
         out_toks[s] = tok;
@@ -663,19 +688,20 @@ double timely_tp2_bench_step(TimelyTP2Handle* h, int M, int mode, int iters) {{
         }}
     }}
     std::vector<int32_t> sr = {{M - 1}}, sq = {{0}};
-    for (int r = 0; r < 2; ++r) h->ranks[r].upload_batch(toks, pos, sl, ri, btbl, sr, sq, n_dec, psegs, h->ranks[r].s_full);
+    for (int r = 0; r < CFG_TP; ++r) h->ranks[r].upload_batch(toks, pos, sl, ri, btbl, sr, sq, n_dec, psegs, h->ranks[r].s_full);
     h->sync_all();
 
     auto run_once = [&]() {{
-        std::thread a([&]() {{
-            if (mode == 0) h->ranks[0].run_nb1(M, 1, h->ranks[0].d_tok_ids, h->ranks[0].d_positions, h->ranks[0].d_slots, h->ranks[0].d_req_idx);
-            else h->ranks[0].run_nb2(M, mode == 2, 1, h->ranks[0].d_tok_ids, h->ranks[0].d_positions, h->ranks[0].d_slots, h->ranks[0].d_req_idx);
-        }});
-        std::thread b([&]() {{
-            if (mode == 0) h->ranks[1].run_nb1(M, 1, h->ranks[1].d_tok_ids, h->ranks[1].d_positions, h->ranks[1].d_slots, h->ranks[1].d_req_idx);
-            else h->ranks[1].run_nb2(M, mode == 2, 1, h->ranks[1].d_tok_ids, h->ranks[1].d_positions, h->ranks[1].d_slots, h->ranks[1].d_req_idx);
-        }});
-        a.join(); b.join(); h->sync_all();
+        std::vector<std::thread> ths;
+        ths.reserve(CFG_TP);
+        for (int rk = 0; rk < CFG_TP; ++rk) {{
+            ths.emplace_back([&, rk]() {{
+                if (mode == 0) h->ranks[rk].run_nb1(M, 1, h->ranks[rk].d_tok_ids, h->ranks[rk].d_positions, h->ranks[rk].d_slots, h->ranks[rk].d_req_idx);
+                else h->ranks[rk].run_nb2(M, mode == 2, 1, h->ranks[rk].d_tok_ids, h->ranks[rk].d_positions, h->ranks[rk].d_slots, h->ranks[rk].d_req_idx);
+            }});
+        }}
+        for (auto& th : ths) th.join();
+        h->sync_all();
     }};
     for (int w = 0; w < 2; ++w) run_once();
     double t0 = now_us();
@@ -688,9 +714,9 @@ int timely_tp2_run_syncfree_trace(
     TimelyTP2Handle* h, const int32_t* trace_M, int trace_len, int policy,
     double* out_step_ms, double* out_avg_switch_bubble_us
 ) {{
-    // Pre-allocate per-step input buffers on both ranks so ZERO host-GPU sync occurs during the trace!
+    // Pre-allocate per-step input buffers on all ranks so ZERO host-GPU sync occurs during the trace!
     struct StepBuf {{ int32_t *tok, *pos, *sl, *ri; int M, n_dec; std::vector<TP2RankState::PrefillSeg> psegs; }};
-    std::vector<StepBuf> bufs[2];
+    std::vector<StepBuf> bufs[CFG_TP];
     int mbpr = h->ranks[0].max_blocks_per_req;
     int n_kv = h->ranks[0].num_kv_blocks;
     int stride_blks = std::max(1, n_kv / 128);
@@ -701,7 +727,7 @@ int timely_tp2_run_syncfree_trace(
         }}
     }}
 
-    for (int r = 0; r < 2; ++r) {{
+    for (int r = 0; r < CFG_TP; ++r) {{
         TIMELY_HIP_CHECK(hipSetDevice(h->devs[r]));
         TIMELY_HIP_CHECK(hipMemcpy(h->ranks[r].d_block_tables, btbl.data(), btbl.size() * 4, hipMemcpyHostToDevice));
         bufs[r].resize(trace_len);
@@ -743,8 +769,8 @@ int timely_tp2_run_syncfree_trace(
         }}
     }}
 
-    std::vector<hipEvent_t> ev_s[2], ev_e[2];
-    for (int r = 0; r < 2; ++r) {{
+    std::vector<hipEvent_t> ev_s[CFG_TP], ev_e[CFG_TP];
+    for (int r = 0; r < CFG_TP; ++r) {{
         TIMELY_HIP_CHECK(hipSetDevice(h->devs[r]));
         ev_s[r].resize(trace_len); ev_e[r].resize(trace_len);
         for (int i = 0; i < trace_len; ++i) {{
@@ -776,9 +802,12 @@ int timely_tp2_run_syncfree_trace(
         h->ranks[r].prefill_segs.clear();
         h->ranks[r].num_dec_toks = 0;
     }};
-    std::thread tr0([&]() {{ launch_rank_trace(0); }});
-    std::thread tr1([&]() {{ launch_rank_trace(1); }});
-    tr0.join(); tr1.join();
+    {{
+        std::vector<std::thread> ths;
+        ths.reserve(CFG_TP);
+        for (int rk = 0; rk < CFG_TP; ++rk) ths.emplace_back([&, rk]() {{ launch_rank_trace(rk); }});
+        for (auto& th : ths) th.join();
+    }}
     h->sync_all();
 
     TIMELY_HIP_CHECK(hipSetDevice(h->devs[0]));
@@ -799,7 +828,7 @@ int timely_tp2_run_syncfree_trace(
     }}
     *out_avg_switch_bubble_us = (sw_cnt > 0) ? (sw_bub_sum / sw_cnt) : 0.0;
 
-    for (int r = 0; r < 2; ++r) {{
+    for (int r = 0; r < CFG_TP; ++r) {{
         TIMELY_HIP_CHECK(hipSetDevice(h->devs[r]));
         for (int i = 0; i < trace_len; ++i) {{
             hipEventDestroy(ev_s[r][i]); hipEventDestroy(ev_e[r][i]);
@@ -809,7 +838,7 @@ int timely_tp2_run_syncfree_trace(
     return trace_len;
 }}
 
-/* Audit #5.4: Fair End-to-End TP=2 Batch Generation (256-in / 128-out, identical to SGLang TP=2!) */
+/* Audit #5.4: Fair End-to-End TP Batch Generation (256-in / 128-out, identical to SGLang TP!) */
 int timely_tp2_generate_batch(
     TimelyTP2Handle* h, const int32_t* flat_prompts, const int32_t* prompt_offsets,
     int num_reqs, int max_new, int32_t* out_toks, double* out_total_ms
@@ -824,7 +853,7 @@ int timely_tp2_generate_batch(
         for (int b = 0; b < need; ++b) btbl[r * max_blks + b] = (next_blk++) % 4096;
         req_blk_cnt[r] = need;
     }}
-    for (int r = 0; r < 2; ++r) {{
+    for (int r = 0; r < CFG_TP; ++r) {{
         TIMELY_HIP_CHECK(hipSetDevice(h->devs[r]));
         TIMELY_HIP_CHECK(hipMemcpy(h->ranks[r].d_block_tables, btbl.data(), btbl.size() * 4, hipMemcpyHostToDevice));
     }}
@@ -852,19 +881,22 @@ int timely_tp2_generate_batch(
         int M = (int)toks.size();
         int ns = (int)sr.size();
         bool use_nb2 = (M >= CFG_NB_SWITCH);
-        for (int rk = 0; rk < 2; ++rk) {{
+        for (int rk = 0; rk < CFG_TP; ++rk) {{
             hipStream_t st = use_nb2 ? h->ranks[rk].s_comp_part : h->ranks[rk].s_full;
             h->ranks[rk].upload_batch(toks, pos, sl, ri, {{}}, sr, sq, 0, psegs, st);
         }}
-        std::thread a([&]() {{
-            if (use_nb2) h->ranks[0].run_nb2(M, true, ns, h->ranks[0].d_tok_ids, h->ranks[0].d_positions, h->ranks[0].d_slots, h->ranks[0].d_req_idx);
-            else h->ranks[0].run_nb1(M, ns, h->ranks[0].d_tok_ids, h->ranks[0].d_positions, h->ranks[0].d_slots, h->ranks[0].d_req_idx);
-        }});
-        std::thread b([&]() {{
-            if (use_nb2) h->ranks[1].run_nb2(M, true, ns, h->ranks[1].d_tok_ids, h->ranks[1].d_positions, h->ranks[1].d_slots, h->ranks[1].d_req_idx);
-            else h->ranks[1].run_nb1(M, ns, h->ranks[1].d_tok_ids, h->ranks[1].d_positions, h->ranks[1].d_slots, h->ranks[1].d_req_idx);
-        }});
-        a.join(); b.join(); h->sync_all();
+        {{
+            std::vector<std::thread> ths;
+            ths.reserve(CFG_TP);
+            for (int rk = 0; rk < CFG_TP; ++rk) {{
+                ths.emplace_back([&, rk]() {{
+                    if (use_nb2) h->ranks[rk].run_nb2(M, true, ns, h->ranks[rk].d_tok_ids, h->ranks[rk].d_positions, h->ranks[rk].d_slots, h->ranks[rk].d_req_idx);
+                    else h->ranks[rk].run_nb1(M, ns, h->ranks[rk].d_tok_ids, h->ranks[rk].d_positions, h->ranks[rk].d_slots, h->ranks[rk].d_req_idx);
+                }});
+            }}
+            for (auto& th : ths) th.join();
+        }}
+        h->sync_all();
         std::vector<int32_t> samp(ns);
         TIMELY_HIP_CHECK(hipSetDevice(h->devs[0]));
         TIMELY_HIP_CHECK(hipMemcpy(samp.data(), h->ranks[0].d_sampled, ns * 4, hipMemcpyDeviceToHost));
@@ -887,10 +919,14 @@ int timely_tp2_generate_batch(
             dt[r] = last_toks[r]; dp[r] = pos;
             ds[r] = pb * CFG_BLOCK_SIZE + (pos % CFG_BLOCK_SIZE); dr[r] = r;
         }}
-        for (int rk = 0; rk < 2; ++rk) h->ranks[rk].upload_batch(dt, dp, ds, dr, {{}}, sr, sq, num_reqs, empty_seg, h->ranks[rk].s_full);
-        std::thread a([&]() {{ h->ranks[0].run_nb1(num_reqs, num_reqs, h->ranks[0].d_tok_ids, h->ranks[0].d_positions, h->ranks[0].d_slots, h->ranks[0].d_req_idx); }});
-        std::thread b([&]() {{ h->ranks[1].run_nb1(num_reqs, num_reqs, h->ranks[1].d_tok_ids, h->ranks[1].d_positions, h->ranks[1].d_slots, h->ranks[1].d_req_idx); }});
-        a.join(); b.join(); h->sync_all();
+        for (int rk = 0; rk < CFG_TP; ++rk) h->ranks[rk].upload_batch(dt, dp, ds, dr, {{}}, sr, sq, num_reqs, empty_seg, h->ranks[rk].s_full);
+        std::vector<std::thread> ths;
+        ths.reserve(CFG_TP);
+        for (int rk = 0; rk < CFG_TP; ++rk) {{
+            ths.emplace_back([&, rk]() {{ h->ranks[rk].run_nb1(num_reqs, num_reqs, h->ranks[rk].d_tok_ids, h->ranks[rk].d_positions, h->ranks[rk].d_slots, h->ranks[rk].d_req_idx); }});
+        }}
+        for (auto& th : ths) th.join();
+        h->sync_all();
         TIMELY_HIP_CHECK(hipSetDevice(h->devs[0]));
         TIMELY_HIP_CHECK(hipMemcpy(last_toks.data(), h->ranks[0].d_sampled, num_reqs * 4, hipMemcpyDeviceToHost));
         for (int r = 0; r < num_reqs; ++r) out_toks[r * max_new + step] = last_toks[r];
@@ -899,7 +935,7 @@ int timely_tp2_generate_batch(
     return num_reqs * max_new;
 }}
 
-/* Round 5 Audit P1-4 (Paper Fig. 12): Colocated TP=2 Mixed Traffic (B=32 ctx=512 Decode + 8K Prefill).
+/* Round 5 Audit P1-4 (Paper Fig. 12): Colocated TP Mixed Traffic (B=32 ctx=512 Decode + 8K Prefill).
  * chunk_size == 512 -> Chunked Prefill (each step packs B=32 decode + 512 prefill = 544 toks w/ adaptive NB=2).
  * chunk_size >= prefill_len -> Unchunked Prefill (full 8K prefill runs in 1024-tok slices before next decode step).
  */
@@ -917,7 +953,7 @@ void timely_tp2_bench_mixed_colocated(
         int base = 600 + (r - 1) * 40;
         for (int b = 0; b < 40; ++b) btbl[(size_t)r * mbpr + b] = (base + b) % 4096;
     }}
-    for (int rk = 0; rk < 2; ++rk) {{
+    for (int rk = 0; rk < CFG_TP; ++rk) {{
         TIMELY_HIP_CHECK(hipSetDevice(h->devs[rk]));
         TIMELY_HIP_CHECK(hipMemcpy(h->ranks[rk].d_block_tables, btbl.data(), btbl.size() * 4, hipMemcpyHostToDevice));
     }}
@@ -930,19 +966,20 @@ void timely_tp2_bench_mixed_colocated(
         int ns = (int)sr.size();
         bool use_nb2 = (M >= CFG_NB_SWITCH);
         double t0 = now_us();
-        for (int rk = 0; rk < 2; ++rk) {{
+        for (int rk = 0; rk < CFG_TP; ++rk) {{
             hipStream_t st = use_nb2 ? h->ranks[rk].s_comp_part : h->ranks[rk].s_full;
             h->ranks[rk].upload_batch(toks, pos, sl, ri, {{}}, sr, sq, n_dec, psegs, st);
         }}
-        std::thread a([&]() {{
-            if (use_nb2) h->ranks[0].run_nb2(M, true, ns, h->ranks[0].d_tok_ids, h->ranks[0].d_positions, h->ranks[0].d_slots, h->ranks[0].d_req_idx);
-            else h->ranks[0].run_nb1(M, ns, h->ranks[0].d_tok_ids, h->ranks[0].d_positions, h->ranks[0].d_slots, h->ranks[0].d_req_idx);
-        }});
-        std::thread b([&]() {{
-            if (use_nb2) h->ranks[1].run_nb2(M, true, ns, h->ranks[1].d_tok_ids, h->ranks[1].d_positions, h->ranks[1].d_slots, h->ranks[1].d_req_idx);
-            else h->ranks[1].run_nb1(M, ns, h->ranks[1].d_tok_ids, h->ranks[1].d_positions, h->ranks[1].d_slots, h->ranks[1].d_req_idx);
-        }});
-        a.join(); b.join(); h->sync_all();
+        std::vector<std::thread> ths;
+        ths.reserve(CFG_TP);
+        for (int rk = 0; rk < CFG_TP; ++rk) {{
+            ths.emplace_back([&, rk]() {{
+                if (use_nb2) h->ranks[rk].run_nb2(M, true, ns, h->ranks[rk].d_tok_ids, h->ranks[rk].d_positions, h->ranks[rk].d_slots, h->ranks[rk].d_req_idx);
+                else h->ranks[rk].run_nb1(M, ns, h->ranks[rk].d_tok_ids, h->ranks[rk].d_positions, h->ranks[rk].d_slots, h->ranks[rk].d_req_idx);
+            }});
+        }}
+        for (auto& th : ths) th.join();
+        h->sync_all();
         return (now_us() - t0) / 1000.0;
     }};
 

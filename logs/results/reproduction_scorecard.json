@@ -132,10 +132,10 @@
     "pruned_invalid": 440,
     "valid_candidates": 28,
     "pruned_pct": 94.02,
-    "static_check_ms": 42.87,
-    "unrolled_36l_static_check_ms": 299.47,
-    "rank_ms": 0.55,
-    "search_ms": 43.45
+    "static_check_ms": 49.65,
+    "unrolled_36l_static_check_ms": 351.94,
+    "rank_ms": 0.62,
+    "search_ms": 50.32
   },
   "fig14b_multi_deploy_oracle": {
     "num_deployments": 5,
