@@ -1,7 +1,7 @@
 \begin{tikzpicture}
 \begin{axis}[
   name=ax1,
-  width=0.48\textwidth, height=4.4cm,
+  width=0.48\textwidth, height=4.3cm,
   symbolic x coords={1,4,16,32,64,128},
   xtick=data,
   ymin=0, ymax=215,
@@ -24,7 +24,7 @@
 \begin{axis}[
   name=ax2,
   at={($(ax1.outer east)+(0.45cm,0)$)}, anchor=outer west,
-  width=0.48\textwidth, height=4.4cm,
+  width=0.48\textwidth, height=4.3cm,
   ybar stacked, bar width=10pt,
   symbolic x coords={C32,C44,C56,P2.0,P4.0,P8.0},
   xtick=data,

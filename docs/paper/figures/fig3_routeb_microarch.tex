@@ -1,0 +1,23 @@
+\begin{tikzpicture}[
+  font=\sffamily\scriptsize,
+  panel/.style={draw=slatec!45, fill=slatec!3, rounded corners=3pt, inner sep=4pt},
+  bad/.style={draw=redc!70, fill=redc!6, rounded corners=2pt, align=left, inner sep=3.5pt, line width=0.55pt},
+  good/.style={draw=tealc!80, fill=tealc!7, rounded corners=2pt, align=left, inner sep=3.5pt, line width=0.6pt},
+  navybox/.style={draw=navy!75, fill=navy!6, rounded corners=2pt, align=left, inner sep=3.5pt, line width=0.6pt},
+  arr/.style={-{Stealth[length=4pt]}, semithick, color=navy!80}
+]
+% Panel A: Packed-B & 120 CU saturation
+\node[bad, text width=4.65cm, anchor=north] (p1a) at (2.4, 3.65) {\textbf{(a) 旧路径瓶颈 (Row-Major + 64 WG)}\\• $M\le 64$ 跨步 16 行 (8--24 KB) $\Rightarrow$ \texttt{hipBLASLt} 仅 244--393 GB/s\\• \texttt{BN\_TILES=4} @ $N{=}4096$: 仅 64 WG (\textbf{46.7\% CU 空转})\\• \texttt{GateUp} 落盘 $[T,2I]$ + 独立 \texttt{SiLU} 核};
+\node[good, text width=4.65cm, anchor=north] (p1b) at (2.4, 1.15) {\textbf{Route-B v2 Packed-B + 融合 \texttt{GateUp+SiLU}}\\• 加载期原地重排 \texttt{[N/16, K/32, 64, 8]} $\Rightarrow$ \textbf{1,024 B 连续突发}\\• \texttt{BN\_TILES=2} 发射 128 WG 饱和 \textbf{120 CU} + \texttt{slc} 非时间读\\• 16 列交错打包寄存器内直算 \texttt{SiLU(g)*u} (省 36 核 + 消 \texttt{act\_gate\_up})};
+\draw[arr] (p1a.south) -- (p1b.north);
+
+% Panel B: 16KB SB-LDS vs 32KB DB vs SB3 spill
+\node[navybox, text width=4.65cm, anchor=north] (p2a) at (7.65, 3.65) {\textbf{(b) \texttt{gfx928} Prefill 128$\times$128 LDS 规律}\\• \textbf{32 KB DB}: 动态 \texttt{stage} 索引抬高 VGPR\\• \textbf{强推 3 WG/CU (SB3)}: VGPR 溢出反跌\\• \textbf{16 KB 单缓冲 XOR-swizzled (2 WG/CU)}: 静态偏移 + \texttt{uint4} \texttt{C\_lds} $\Rightarrow$ \textbf{112.3 TFLOP/s}!};
+\node[good, text width=4.65cm, anchor=north] (p2b) at (7.65, 1.15) {\textbf{$M\le 16$ 瘦路径编译期隔离 (\texttt{if constexpr})}\\• 无条件开启 \texttt{vmcnt} FIFO 双缓冲曾使 $C{=}1$ 从 38.3 跌至 35.9 tok/s\\• 按 \texttt{BM\_TILES > 1} 编译期分流: $C{=}1$ 保低寄存 (38.3/38.6 tok/s), $C{\ge}32$ 全速双缓冲 (999.4 / 1,411.6 tok/s)};
+\draw[arr] (p2a.south) -- (p2b.north);
+
+% Panel C: Head-First KV + PackedStepMeta + Watermark + Bucketed Graphs
+\node[navybox, text width=4.75cm, anchor=north] (p3a) at (12.95, 3.65) {\textbf{(c) Head-First KV 与 \texttt{1P1D} 页对齐}\\• 布局 \texttt{[blk, Hk, 16, Dh]} (4 KB/头连续页)\\• $B{\le}8$ 轻量 Split-K / $B{\ge}9$ \textbf{563.4 GB/s} 1-wave 合并读\\• \texttt{1P1D} 按完整页 \texttt{ceil(S/16)} P2P 传输 (消除 $S\%16\neq 0$ 尾页截断)};
+\node[good, text width=4.75cm, anchor=north] (p3b) at (12.95, 1.15) {\textbf{单表主控协同 (0 抢占 + 0 抓图阻塞)}\\• \texttt{prefill\_segs[256$\times$4]} 并入 \texttt{PackedStepMeta} $\Rightarrow$ 严守 \textbf{1 H2D/step}\\• KV 租约水位门控: Fig. 13c $C{=}56$ 抢占 \textbf{93 $\to$ 0} (527.3 tok/s)\\• 16 档分桶预捕获图: 消除 Stop-String 排空期 \texttt{hipGraphInstantiate}};
+\draw[arr] (p3a.south) -- (p3b.north);
+\end{tikzpicture}

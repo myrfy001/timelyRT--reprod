@@ -1,12 +1,12 @@
 \begin{tikzpicture}
 \begin{axis}[
   name=ax1,
-  width=0.48\textwidth, height=4.0cm,
+  width=0.48\textwidth, height=4.1cm,
   ybar=2pt, bar width=10pt, enlarge x limits=0.25,
   symbolic x coords={KV,Cold,Warm},
   xtick=data,
   xticklabels={{KV (K)},{Cold ($\times 0.1$s)},{Warm ($\times 0.1$s)}},
-  ymin=0, ymax=64,
+  ymin=0, ymax=65,
   xlabel={Hybrid \texttt{Qwen3.5-27B} (严格 58.86 GiB 上限)},
   ylabel={KV 容量 (K) / TTFT ($\times 0.1$ s)},
   title={\textbf{(a) 64 层 Hybrid 27B 容量与 1024+64 TTFT}},
@@ -21,7 +21,7 @@
 \legend{TimelyRT 64L C++/HIP, vLLM 0.18.1 (Eager)}
 \node[font=\sffamily\tiny, color=navy, anchor=south, xshift=-4pt] at (axis cs:KV,51.2) {\textbf{50.2K (2.67$\times$)}};
 \node[font=\sffamily\tiny, color=tealc!90!black, anchor=south, xshift=11pt] at (axis cs:KV,19.8) {18.8K};
-\node[font=\sffamily\tiny, color=navy, anchor=south, xshift=-10pt] at (axis cs:Cold,39.2) {3.84s};
+\node[font=\sffamily\tiny, color=navy, anchor=south, xshift=-10pt] at (axis cs:Cold,39.2) {3.83s};
 \node[font=\sffamily\tiny, color=tealc!90!black, anchor=south, xshift=11pt] at (axis cs:Cold,40.0) {3.92s};
 \node[font=\sffamily\tiny, color=navy, anchor=south, xshift=-10pt] at (axis cs:Warm,3.8) {\textbf{0.29s}};
 \node[font=\sffamily\tiny, color=tealc!90!black, anchor=south, xshift=11pt] at (axis cs:Warm,9.4) {0.84s};
@@ -30,7 +30,7 @@
 \begin{axis}[
   name=ax2,
   at={($(ax1.outer east)+(0.45cm,0)$)}, anchor=outer west,
-  width=0.48\textwidth, height=4.0cm,
+  width=0.48\textwidth, height=4.1cm,
   ybar=2pt, bar width=8pt, enlarge x limits=0.16,
   symbolic x coords={1x8B,1x0.6B,TP=2,1P1D,MoE},
   xtick=data,

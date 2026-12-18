@@ -5,7 +5,7 @@
   xmode=log, log basis x=2,
   xtick={1,16,64,128,256,512,1024,2048},
   xticklabels={1,16,64,128,256,512,1K,2K},
-  ymin=0, ymax=114,
+  ymin=0, ymax=135,
   xlabel={矩阵行数 $M$ (BF16 GEMM $4096\times 12288$)},
   ylabel={实测算力 (TFLOP/s)},
   title={\textbf{(a) Matrix-Core GEMM 算力与 Wave 尾部折损}},
@@ -15,9 +15,11 @@
   title style={font=\sffamily\scriptsize, yshift=-3pt},
 ]
 \addplot[color=navy, mark=*, mark size=1.8pt, line width=1.1pt] coordinates { (1,0.71) (16,6.63) (32,14.14) (64,27.49) (120,48.45) (128,50.89) (130,42.52) (256,53.52) (512,79.94) (1024,97.11) (2048,94.16) };
-\node[draw=redc!60, fill=white, rounded corners=1.5pt, inner sep=1.8pt, font=\sffamily\tiny, text=redc, align=left] at (axis cs:520,22) {$M{=}128\to 130$: $50.9\to 42.5$\\(-16.4\% Wave 尾损)};
-\draw[-{Stealth[length=3.5pt]}, color=redc, thin] (axis cs:230,30) -- (axis cs:135,41.5);
-\node[font=\sffamily\tiny, color=navy, anchor=south] at (axis cs:1024,99) {\textbf{峰值 97.11}};
+\addplot[dashed, color=tealc, line width=0.9pt, domain=1:2048] {112.3};
+\node[font=\sffamily\tiny, color=tealc!90!black, anchor=south west] at (axis cs:1.5,114.5) {\textbf{Route-B v2 16KB SB-LDS 实测: 112.3 TFLOP/s}};
+\node[draw=redc!60, fill=white, rounded corners=1.5pt, inner sep=1.8pt, font=\sffamily\tiny, text=redc, align=left] at (axis cs:520,24) {$M{=}128\to 130$: $50.9\to 42.5$\\(-16.4\% Wave 尾损)};
+\draw[-{Stealth[length=3.5pt]}, color=redc, thin] (axis cs:230,32) -- (axis cs:135,41.5);
+\node[font=\sffamily\tiny, color=navy, anchor=north] at (axis cs:1024,93) {\textbf{hipBLASLt 97.11}};
 \end{axis}
 
 \begin{axis}[
@@ -27,7 +29,7 @@
   ybar, bar width=11pt,
   symbolic x coords={64K,1M,16M,64M,256M},
   xtick=data,
-  ymin=0, ymax=16.5,
+  ymin=0, ymax=16.8,
   xlabel={PCIe Gen4 x16 跨 Root P2P 传输包大小},
   ylabel={实测 P2P 带宽 (GB/s)},
   title={\textbf{(b) 跨 NUMA P2P DMA 带宽与 CU 掩码隔离}},
@@ -39,6 +41,6 @@
 ]
 \addplot[fill=tealc!75, draw=tealc] coordinates { (64K,1.1) (1M,9.08) (16M,12.4) (64M,13.35) (256M,13.46) };
 \node[draw=slatec!50, fill=white, rounded corners=2pt, font=\sffamily\tiny, align=left, inner sep=2.5pt]
-  at (axis cs:1M,13.3) {\textbf{CU 掩码隔离 (GEMM)}\\\texttt{120 CU}: 0.5592 ms\\\texttt{104 CU}: \textbf{0.5572 ms}\\\texttt{ 60 CU}: 0.9487 ms};
+  at (axis cs:1M,13.5) {\textbf{CU 掩码隔离 (GEMM)}\\\texttt{120 CU}: 0.5592 ms\\\texttt{104 CU}: \textbf{0.5572 ms}\\\texttt{ 60 CU}: 0.9487 ms};
 \end{axis}
 \end{tikzpicture}
