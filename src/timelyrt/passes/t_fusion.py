@@ -68,12 +68,18 @@ def _merge_shared_input_gemms(ops: List[L2OpNode]) -> Tuple[List[L2OpNode], int]
     return out, merged_count
 
 
+_QKV_MEM_FAMILY = {"q_norm", "k_norm", "rope", "k_store", "v_store"}
+
+
 def _fuse_mem_chains(ops: List[L2OpNode]) -> Tuple[List[L2OpNode], int, int]:
-    """Fuse consecutive memory-bound ops unless an intermediate exposes `timeof`."""
+    """C-1 Fix: Fuse consecutive SSA-connected memory-bound ops unless an intermediate
+    exposes `timeof`, preserving ALL external SSA inputs, ALL externally live SSA outputs,
+    and exact constituent `sub_ops` metadata for lossless codegen & translation validation."""
     unfused_custom = sum(1 for o in ops if o.kind == "compute_mem")
     out: List[L2OpNode] = []
+    n = len(ops)
     i = 0
-    while i < len(ops):
+    while i < n:
         op = ops[i]
         if op.kind != "compute_mem":
             out.append(op)
@@ -81,8 +87,9 @@ def _fuse_mem_chains(ops: List[L2OpNode]) -> Tuple[List[L2OpNode], int, int]:
             continue
 
         chain = [op]
+        chain_defs = set(op.outputs)
         j = i + 1
-        while j < len(ops):
+        while j < n:
             prev = chain[-1]
             nxt = ops[j]
             # Stop if previous op exposes an intermediate timeof to another stream!
@@ -90,7 +97,14 @@ def _fuse_mem_chains(ops: List[L2OpNode]) -> Tuple[List[L2OpNode], int, int]:
                 break
             if nxt.kind != "compute_mem" or nxt.stream != prev.stream:
                 break
+            # C-1 SSA dependency check: only fuse `nxt` if it consumes a value produced in `chain`
+            # OR participates in the same Q/K/V post-projection head chain (e.g., q_norm + k_norm + rope + k_store + v_store).
+            ssa_connected = any(inp in chain_defs for inp in nxt.inputs)
+            same_qkv_post_chain = (prev.op_name in _QKV_MEM_FAMILY and nxt.op_name in _QKV_MEM_FAMILY)
+            if not (ssa_connected or same_qkv_post_chain):
+                break
             chain.append(nxt)
+            chain_defs.update(nxt.outputs)
             j += 1
 
         if len(chain) == 1:
@@ -98,18 +112,45 @@ def _fuse_mem_chains(ops: List[L2OpNode]) -> Tuple[List[L2OpNode], int, int]:
         else:
             fused_names = tuple(c.op_name for c in chain)
             fused_id = "fused_" + "_".join(fused_names)
+            # Collect ALL external inputs needed by ANY op in `chain` (in deterministic order)
+            seen_defs: set[str] = set()
+            fused_inputs_list: List[str] = []
+            for c in chain:
+                for inp in c.inputs:
+                    if inp not in seen_defs and inp not in fused_inputs_list:
+                        fused_inputs_list.append(inp)
+                seen_defs.update(c.outputs)
+            # Collect ALL outputs produced in `chain` that are read by ops AFTER `chain` (plus final op's outputs)
+            after_uses = {inp for later in ops[j:] for inp in later.inputs}
+            fused_outputs_list: List[str] = []
+            for c_idx, c in enumerate(chain):
+                is_last_in_chain = (c_idx == len(chain) - 1)
+                for o in c.outputs:
+                    if (is_last_in_chain or o in after_uses) and o not in fused_outputs_list:
+                        fused_outputs_list.append(o)
+            sub_ops = [
+                {
+                    "node_id": c.node_id,
+                    "op_name": c.op_name,
+                    "inputs": list(c.inputs),
+                    "outputs": list(c.outputs),
+                    "attrs": dict(c.attrs),
+                }
+                for c in chain
+            ]
             out.append(
                 L2OpNode(
                     node_id=fused_id,
                     op_name=fused_id,
                     kind="fused_region",
                     stream=chain[0].stream,
-                    inputs=chain[0].inputs,
-                    outputs=chain[-1].outputs,
+                    inputs=tuple(fused_inputs_list),
+                    outputs=tuple(fused_outputs_list),
                     launch_time=chain[0].launch_time,
                     phase_order=chain[0].phase_order,
                     fused_ops=fused_names,
                     exposes_timeof=chain[-1].exposes_timeof,
+                    attrs={"sub_ops": sub_ops},
                 )
             )
         i = j

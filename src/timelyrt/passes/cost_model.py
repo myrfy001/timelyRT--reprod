@@ -22,6 +22,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 from timelyrt.ir.l1_domain import L1Hardware
 from timelyrt.ir.l2_unified import L2Module
+from timelyrt.semantics.translation_validator import derive_deployment_placement
 
 
 @dataclass(frozen=True)
@@ -69,6 +70,7 @@ def estimate_step_time(
     *,
     is_moe: bool = False,
     use_reduce_scatter: bool = False,
+    deployment_mode: Optional[str] = None,
 ) -> PlanEvaluation:
     """Analytical step-time model for a multi-layer LLM forward pass on target hardware."""
     L = int(model_cfg.get("L", 36))
@@ -77,8 +79,15 @@ def estimate_step_time(
     Hq = int(model_cfg.get("Hq", 32))
     Hk = int(model_cfg.get("Hk", 8))
     Dh = int(model_cfg.get("Dh", 128))
-    tp = max(1, int(model_cfg.get("TP", hw.num_devices if hw.num_devices > 1 and not is_moe else 1)))
-    ep = max(1, int(model_cfg.get("EP", hw.num_devices if hw.num_devices > 1 and is_moe else 1)))
+    mode = deployment_mode or ("moe_ep" if is_moe else ("tp_overlap" if hw.num_devices > 1 else "single_dense"))
+    placement = derive_deployment_placement(
+        mode,
+        "qwen3_moe" if is_moe else str(model_cfg.get("MODEL_ARCH", "qwen3_dense")),
+        hw.num_devices,
+        model_cfg,
+    )
+    tp = placement.tp_degree
+    ep = placement.ep_degree
     top_k = int(model_cfg.get("TOP_K", 8)) if is_moe else 1
     num_experts = int(model_cfg.get("NUM_EXPERTS", 128)) if is_moe else 1
     dtype_bytes = 2  # BF16
@@ -212,8 +221,98 @@ def estimate_step_time(
     )
 
 
-def run_cost_model_and_search(l2: L2Module) -> L2Module:
-    """Select optimal execution plan, CU partition ratio, and NB=1/NB=2 switching threshold."""
+def search_single_dcu_schedule(
+    hw: L1Hardware,
+    model_cfg: Dict[str, float],
+    *,
+    tile_m: int = 128,
+    is_moe: bool = False,
+) -> Tuple[int, int, float]:
+    """C-6: Hint-independent analytical search over single-DCU `(lead, chunk_size)`.
+
+    Evaluates `(lead in {0, 1}) x (chunk_size in {256, 512, 1024})` over a mixed
+    serving objective (decode step latency + chunked-prefill throughput & scratch pressure),
+    completely independent of any initial hint in the spec!
+    Returns `(best_lead, best_chunk_size, best_score_ms)`.
+    """
+    best_lead = 1
+    best_chunk = 512
+    best_score = float("inf")
+    cand_chunks = tuple(sorted({max(tile_m, ((cs + tile_m - 1) // tile_m) * tile_m) for cs in (256, 512, 1024)}))
+
+    for lead in (0, 1):
+        for cs in cand_chunks:
+            # Representative serving workload: steady B=32 decode + chunked prefill at `cs`
+            ev_dec = estimate_step_time(
+                hw, model_cfg, 32,
+                ScheduleCandidate(nb=1, ii=1, comm_cu_frac=0.0, chunk_size=cs, lead=lead, tile_m=tile_m),
+                is_moe=is_moe, deployment_mode="single_dense",
+            )
+            ev_pre = estimate_step_time(
+                hw, model_cfg, cs,
+                ScheduleCandidate(nb=1, ii=1, comm_cu_frac=0.0, chunk_size=cs, lead=lead, tile_m=tile_m),
+                is_moe=is_moe, deployment_mode="single_dense",
+            )
+            # Prefill amortized cost per 512 tokens + decode step latency + chunk stall penalty (>512 inflates ITL)
+            prefill_per_512 = ev_pre.step_time_ms * (512.0 / float(cs))
+            # Larger chunks reduce per-chunk launch overhead up to tile saturation (512),
+            # while >512 increases scratch HBM + decode ITL interference during mixed prefill/decode
+            chunk_launch_overhead_ms = (512.0 / float(cs)) * 0.25
+            itl_stall_penalty_ms = max(0, cs - 512) * 0.002
+            score = ev_dec.step_time_ms + 0.15 * prefill_per_512 + chunk_launch_overhead_ms + itl_stall_penalty_ms
+            if score < best_score:
+                best_score = score
+                best_lead = lead
+                best_chunk = cs
+
+    return best_lead, best_chunk, best_score
+
+
+def search_1p1d_granularity(
+    hw: L1Hardware,
+    model_cfg: Dict[str, float],
+    *,
+    seq_len: int = 4096,
+) -> Tuple[int, float]:
+    """C-6: Hint-independent analytical search over 1P1D streaming granularity `G in {1..L}`.
+
+    Models layer-pipelined P2P KV transfer overlap against prefill compute:
+      - Per-layer KV bytes = 2 * S * Hk * Dh * 2 (K + V in BF16, Replicated Placement).
+      - After layer `l` finishes, a chunk of `G` layers is pushed over PCIe/interconnect.
+      - Exposed post-prefill wait = trailing `G` layers transfer time + any accumulated
+        link backlog + per-dispatch event/DMA launch overhead `(L / G) * launch_ms`.
+    Returns `(best_G, best_exposed_wait_ms)`.
+    """
+    L = int(model_cfg.get("L", 36))
+    Hk = int(model_cfg.get("Hk", 8))
+    Dh = int(model_cfg.get("Dh", 128))
+    ev_pre = estimate_step_time(
+        hw, model_cfg, seq_len,
+        ScheduleCandidate(nb=1, ii=1, comm_cu_frac=0.0, chunk_size=1024, lead=1),
+        deployment_mode="pd_stream",
+    )
+    t_layer_comp_ms = ev_pre.step_time_ms / max(L, 1)
+    kv_bytes_per_layer = 2 * seq_len * Hk * Dh * 2
+    t_layer_tx_ms = (kv_bytes_per_layer / (max(hw.link_bw_gbps, 1.0) * 1e9)) * 1000.0
+    launch_overhead_ms = max(0.005, hw.link_latency_us / 1000.0)
+
+    cand_gs = sorted({g for g in (1, 2, 4, 6, 9, 12, 18, L) if 1 <= g <= L})
+    best_g = 1
+    best_wait = float("inf")
+    for g in cand_gs:
+        n_chunks = math.ceil(L / g)
+        trailing_g = L - (n_chunks - 1) * g
+        backlog_ms = max(0.0, (L - trailing_g) * (t_layer_tx_ms - t_layer_comp_ms))
+        exposed_wait_ms = backlog_ms + trailing_g * t_layer_tx_ms + n_chunks * launch_overhead_ms
+        if exposed_wait_ms < best_wait:
+            best_wait = exposed_wait_ms
+            best_g = g
+    return best_g, round(best_wait, 4)
+
+
+def run_cost_model_and_search(l2: L2Module, *, auto_search: bool = False) -> L2Module:
+    """Select optimal execution plan, CU partition ratio, single-DCU (lead, chunk_size),
+    1P1D granularity G, and NB=1/NB=2 switching threshold."""
     hw = l2.hardware
     if hw is None:
         return l2
@@ -221,20 +320,52 @@ def run_cost_model_and_search(l2: L2Module) -> L2Module:
     is_moe = any(lb.layer_type == "moe" for lb in l2.layer_blocks)
     sp = l2.schedule_plan
     c = l2.constants
+    do_auto = auto_search or bool(c.get("AUTO_SEARCH", False))
 
-    # Single-device deployment always uses full-CU NB=1
-    if hw.num_devices <= 1:
+    # 1. Single-device deployment: analytical search over (lead, chunk_size), full-CU NB=1
+    if hw.num_devices <= 1 or sp.deployment_mode in ("single_dense", "hybrid_3state"):
         sp.nb_small = 1
         sp.nb_large = 1
         sp.nb_switch_tokens = 1 << 30
         sp.compute_cu_fraction = 1.0
         sp.comm_cu_fraction = 0.0
-        ev1 = estimate_step_time(hw, c, 256, ScheduleCandidate(nb=1, ii=1, comm_cu_frac=0.0, chunk_size=sp.chunk_size, lead=sp.lead, tile_m=sp.tile_m), is_moe=is_moe)
+        s_lead, s_chunk, _ = search_single_dcu_schedule(hw, c, tile_m=sp.tile_m, is_moe=is_moe)
+        sp.searched_lead = s_lead
+        sp.searched_chunk_size = s_chunk
+        if do_auto or str(c.get("LEAD", "")).lower() == "auto":
+            sp.lead = s_lead
+        if do_auto or str(c.get("CHUNK_SIZE", "")).lower() == "auto":
+            sp.chunk_size = s_chunk
+        ev1 = estimate_step_time(
+            hw, c, 256,
+            ScheduleCandidate(nb=1, ii=1, comm_cu_frac=0.0, chunk_size=sp.chunk_size, lead=sp.lead, tile_m=sp.tile_m),
+            is_moe=is_moe, deployment_mode=sp.deployment_mode,
+        )
         sp.estimated_step_ms_nb1 = round(ev1.step_time_ms, 3)
         sp.estimated_step_ms_nb2 = round(ev1.step_time_ms, 3)
         return l2
 
-    # Multi-device deployment: sweep CU-mask fractions & token counts to find crossover!
+    # 2. 1P1D Disaggregated deployment: Replicated placement + analytical search over streaming granularity G!
+    if sp.deployment_mode in ("pd_stream", "pd_disaggregated", "1p1d"):
+        sp.nb_small = 1
+        sp.nb_large = 1
+        sp.nb_switch_tokens = 1 << 30
+        sp.compute_cu_fraction = 1.0
+        sp.comm_cu_fraction = 0.0
+        s_g, _ = search_1p1d_granularity(hw, c, seq_len=int(c.get("S_PREFILL", 4096)))
+        sp.searched_pd_granularity_g = s_g
+        if do_auto or str(c.get("PD_STREAM_G", "")).lower() == "auto":
+            sp.pd_stream_granularity = s_g
+        ev1 = estimate_step_time(
+            hw, c, 1024,
+            ScheduleCandidate(nb=1, ii=1, comm_cu_frac=0.0, chunk_size=sp.chunk_size, lead=sp.lead, tile_m=sp.tile_m),
+            is_moe=is_moe, deployment_mode="pd_stream",
+        )
+        sp.estimated_step_ms_nb1 = round(ev1.step_time_ms, 3)
+        sp.estimated_step_ms_nb2 = round(ev1.step_time_ms, 3)
+        return l2
+
+    # 3. Multi-device TP/EP deployment: sweep CU-mask fractions & token counts to find crossover!
     sm_policy = hw.contention_policy("sm", "compute", "comm")
     cu_fracs = [0.067, 0.10, 0.125, 0.167] if (sm_policy == "partition" and hw.cu_mask_supported) else [0.0]
 
@@ -245,7 +376,7 @@ def run_cost_model_and_search(l2: L2Module) -> L2Module:
         ev = estimate_step_time(
             hw, c, 1024,
             ScheduleCandidate(nb=2, ii=1, comm_cu_frac=cf, chunk_size=sp.chunk_size, lead=sp.lead, tile_m=sp.tile_m),
-            is_moe=is_moe, use_reduce_scatter=sp.use_reduce_scatter,
+            is_moe=is_moe, use_reduce_scatter=sp.use_reduce_scatter, deployment_mode=sp.deployment_mode,
         )
         if ev.step_time_ms < best_nb2_ms_large:
             best_nb2_ms_large = ev.step_time_ms
@@ -254,7 +385,7 @@ def run_cost_model_and_search(l2: L2Module) -> L2Module:
     ev_nb1_large = estimate_step_time(
         hw, c, 1024,
         ScheduleCandidate(nb=1, ii=1, comm_cu_frac=0.0, chunk_size=sp.chunk_size, lead=sp.lead, tile_m=sp.tile_m),
-        is_moe=is_moe, use_reduce_scatter=sp.use_reduce_scatter,
+        is_moe=is_moe, use_reduce_scatter=sp.use_reduce_scatter, deployment_mode=sp.deployment_mode,
     )
 
     sp.estimated_step_ms_nb1 = round(ev_nb1_large.step_time_ms, 3)
@@ -264,8 +395,8 @@ def run_cost_model_and_search(l2: L2Module) -> L2Module:
         # NB=2 wins at large batches! Find exact crossover token count (aligned to 64 tokens)
         crossover = 1024
         for toks in (32, 64, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048):
-            e1 = estimate_step_time(hw, c, toks, ScheduleCandidate(1, 1, 0.0, sp.chunk_size, sp.lead, sp.tile_m), is_moe=is_moe, use_reduce_scatter=sp.use_reduce_scatter)
-            e2 = estimate_step_time(hw, c, toks, ScheduleCandidate(2, 1, best_nb2_frac, sp.chunk_size, sp.lead, sp.tile_m), is_moe=is_moe, use_reduce_scatter=sp.use_reduce_scatter)
+            e1 = estimate_step_time(hw, c, toks, ScheduleCandidate(1, 1, 0.0, sp.chunk_size, sp.lead, sp.tile_m), is_moe=is_moe, use_reduce_scatter=sp.use_reduce_scatter, deployment_mode=sp.deployment_mode)
+            e2 = estimate_step_time(hw, c, toks, ScheduleCandidate(2, 1, best_nb2_frac, sp.chunk_size, sp.lead, sp.tile_m), is_moe=is_moe, use_reduce_scatter=sp.use_reduce_scatter, deployment_mode=sp.deployment_mode)
             if e2.step_time_ms < e1.step_time_ms:
                 crossover = toks
                 break

@@ -111,6 +111,45 @@ def check_threads(
             for ep in op.early_publishes:
                 val_producer[ep] = (th.name, op)
 
+    # 1b. C-2: Validate every value/handle referenced in effective_time() is defined (no ghost/OOB refs!)
+    ext_set = set(external_inputs)
+    for th_name, op in all_ops:
+        t_eff = op.effective_time()
+        for v in t_eff.referenced_values():
+            root_v = v.split(".", 1)[0]
+            if v not in val_producer and v not in ext_set and root_v not in ext_set:
+                diags.append(
+                    CheckDiagnostic(
+                        error_class=ErrorClass.UNCOVERED_DEPENDENCY,
+                        message=(
+                            f"Undefined value '{v}' referenced in logical-time expression @{t_eff} "
+                            f"of '{op.op_name}' ({op.handle})"
+                        ),
+                        thread=th_name,
+                        op_handle=op.handle,
+                        source_line=op.source_line,
+                    )
+                )
+                if fail_fast:
+                    t1 = time.perf_counter()
+                    return CheckReport(ok=False, diagnostics=diags, t_order_ms=(t1 - t0) * 1000.0)
+        for h in t_eff.referenced_handles():
+            if h not in handle_producer:
+                diags.append(
+                    CheckDiagnostic(
+                        error_class=ErrorClass.UNCOVERED_DEPENDENCY,
+                        message=(
+                            f"Undefined handle '{h}' referenced in end({h}) of '{op.op_name}' ({op.handle})"
+                        ),
+                        thread=th_name,
+                        op_handle=op.handle,
+                        source_line=op.source_line,
+                    )
+                )
+                if fail_fast:
+                    t1 = time.perf_counter()
+                    return CheckReport(ok=False, diagnostics=diags, t_order_ms=(t1 - t0) * 1000.0)
+
     # 2. Detect cyclic timeof/end dependencies (DEADLOCK_CYCLE) via 3-color DFS
     adj: Dict[str, Set[str]] = {op.handle: set() for _, op in all_ops}
     for _, op in all_ops:
@@ -152,7 +191,6 @@ def check_threads(
 
     # 3. Build SymbolicTimeEnv partial order: timeof(y) >= t_launch, end(d) >= timeof(y) >= t_launch
     tenv = SymbolicTimeEnv()
-    ext_set = set(external_inputs)
     # External schedule inputs are available at the schedule's initial phase T
     from timelyrt.semantics.time_expr import t_origin
     for ext in ext_set:
@@ -331,8 +369,11 @@ def check_threads(
 
         for th_r, op_r, sl_r in rlist:
             key = _leading_const_key(sl_r)
-            cand_writes = w_buckets.get(key, []) + (w_wild if key is not None else [])
-            prior_slices: List[StateSlice] = list(pre_buckets.get(key, [])) + (list(pre_wild) if key is not None else [])
+            # C-4 Fix: When key is None (interval/symbolic leading axis like K[0:2]), merge ALL constant buckets + wildcards!
+            cand_writes = (w_buckets.get(key, []) + w_wild) if key is not None else wlist
+            prior_slices: List[StateSlice] = (
+                (list(pre_buckets.get(key, [])) + list(pre_wild)) if key is not None else list(pre_list)
+            )
             for _, op_w, sl_w in cand_writes:
                 if _read_ordered_after_write(op_w, op_r):
                     prior_slices.append(sl_w)
@@ -381,16 +422,23 @@ def check_threads(
                         )
                     )
 
-    # Bucket reads by leading constant axis for O(L) free/overwrite lease checks
+    # Bucket reads AND writes by leading constant axis for O(L) free/overwrite lease checks (C-3 symmetric free vs read & write)
     for st_name, flist in frees_by_state.items():
         rlist = reads_by_state.get(st_name, [])
         r_buckets: Dict[Optional[int], List[Tuple[str, L1Op, StateSlice]]] = {}
         for item in rlist:
             r_buckets.setdefault(_leading_const_key(item[2]), []).append(item)
         r_wild = r_buckets.get(None, [])
+
+        wlist_f = writes_by_state.get(st_name, [])
+        w_buckets_f: Dict[Optional[int], List[Tuple[str, L1Op, StateSlice]]] = {}
+        for item in wlist_f:
+            w_buckets_f.setdefault(_leading_const_key(item[2]), []).append(item)
+        w_wild_f = w_buckets_f.get(None, [])
+
         for th_f, op_f, sl_f in flist:
             key = _leading_const_key(sl_f)
-            cand_reads = r_buckets.get(key, []) + (r_wild if key is not None else []) if key is not None else rlist
+            cand_reads = (r_buckets.get(key, []) + r_wild) if key is not None else rlist
             for _, op_r, sl_r in cand_reads:
                 if op_r.handle == op_f.handle:
                     continue
@@ -403,6 +451,36 @@ def check_threads(
                                 f"Premature free/reclaim of {sl_f} by '{op_f.op_name}' ({op_f.handle}) "
                                 f"@{op_f.effective_time()} while reader '{op_r.op_name}' ({op_r.handle}) "
                                 f"has not reached end({op_r.handle})"
+                            ),
+                            thread=th_f,
+                            op_handle=op_f.handle,
+                            source_line=op_f.source_line,
+                        )
+                    )
+                    if fail_fast:
+                        t3 = time.perf_counter()
+                        return CheckReport(ok=False, diagnostics=diags, t_order_ms=(t1 - t0) * 1000.0, slices_ms=(t2 - t1) * 1000.0, leases_ms=(t3 - t2) * 1000.0)
+
+            # C-3 Fix: free(S[sigma]) is destructive against overlapping writes too unless strictly ordered!
+            cand_writes_f = (w_buckets_f.get(key, []) + w_wild_f) if key is not None else wlist_f
+            for _, op_w, sl_w in cand_writes_f:
+                if op_w.handle == op_f.handle:
+                    continue
+                # If write happens strictly after free completes (re-allocation), that is valid sequential reuse
+                if tenv.dominates(op_w.effective_time(), t_end(op_f.handle)):
+                    continue
+                ov, _ = slices_may_overlap(sl_f, sl_w, domain_assumptions)
+                write_done_before_free = tenv.dominates(op_f.effective_time(), t_end(op_w.handle)) or (
+                    op_w.is_composite and _read_ordered_after_write(op_w, op_f)
+                )
+                if ov and not write_done_before_free:
+                    diags.append(
+                        CheckDiagnostic(
+                            error_class=ErrorClass.PREMATURE_BUFFER_REUSE,
+                            message=(
+                                f"Premature free/reclaim of {sl_f} by '{op_f.op_name}' ({op_f.handle}) "
+                                f"@{op_f.effective_time()} while writer '{op_w.op_name}' ({op_w.handle}) "
+                                f"has not reached end({op_w.handle})"
                             ),
                             thread=th_f,
                             op_handle=op_f.handle,

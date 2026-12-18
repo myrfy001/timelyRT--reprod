@@ -18,6 +18,7 @@ from typing import Dict, List, Tuple
 from timely.formats import PagedFormat, RingFormat, SingletonFormat
 from timelyrt.backends.descriptor import describe_backend
 from timelyrt.ir.l2_unified import L2Buffer, L2MemoryPlan, L2Module
+from timelyrt.semantics.translation_validator import derive_deployment_placement
 
 
 def _pack_scratch_intervals(buffers: List[L2Buffer]) -> Tuple[int, int]:
@@ -65,7 +66,7 @@ def run_host_kernel_coplan(l2: L2Module, *, hbm_cap_bytes: int | None = None) ->
     l2.schedule_plan.tile_k = descs["gemm"].tile_k
     l2.schedule_plan.chunk_size = aligned_chunk
 
-    # 2. Compute model weights bytes per rank
+    # 2. Compute model weights bytes per rank from explicit Placement(Replicated | Shard) (fixes C-5 for 1P1D!)
     L = int(c.get("L", 36))
     D = int(c.get("D", 4096))
     I = int(c.get("I", 12288))
@@ -73,11 +74,17 @@ def run_host_kernel_coplan(l2: L2Module, *, hbm_cap_bytes: int | None = None) ->
     Hq = int(c.get("Hq", 32))
     Hk = int(c.get("Hk", 8))
     Dh = int(c.get("Dh", 128))
-    tp = max(1, int(c.get("TP", hw.num_devices if (hw and hw.num_devices > 1 and c.get("MODEL_ARCH") != "qwen3_moe") else 1)))
-    ep = max(1, int(c.get("EP", hw.num_devices if (hw and hw.num_devices > 1 and c.get("MODEL_ARCH") == "qwen3_moe") else 1)))
+    model_arch = str(c.get("MODEL_ARCH", "qwen3_dense"))
+    placement = derive_deployment_placement(
+        l2.schedule_plan.deployment_mode,
+        model_arch,
+        hw.num_devices if hw else 1,
+        c,
+    )
+    tp = placement.tp_degree
+    ep = placement.ep_degree
     dtype_bytes = 2
 
-    model_arch = str(c.get("MODEL_ARCH", "qwen3_dense"))
     if model_arch == "qwen3_moe":
         E = int(c.get("NUM_EXPERTS", 128))
         attn_w = L * (D * (Hq + 2 * Hk) * Dh // tp + (Hq * Dh // tp) * D) * dtype_bytes

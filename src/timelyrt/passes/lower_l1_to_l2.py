@@ -523,6 +523,7 @@ def lower_l1_to_l2(
                     schedule_observed_vars=schedule_observed,
                     emit_pd_kv_tx=emit_pd_kv_tx,
                 ),
+                layer_input=(dense_funcs[0][1].params[0] if dense_funcs[0][1].params else "h"),
             )
         )
         if has_pd_sched:

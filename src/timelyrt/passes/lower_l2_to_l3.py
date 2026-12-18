@@ -121,6 +121,7 @@ def lower_l2_to_l3(l2: L2Module) -> Tuple[L3HostIR, L3KernelIR, VerificationResu
                 "name": lb.name,
                 "layer_type": lb.layer_type,
                 "layer_indices": list(lb.layer_indices),
+                "layer_input": lb.layer_input,
                 "ops": [
                     {
                         "node_id": op.node_id,
@@ -180,6 +181,9 @@ def lower_l2_to_l3(l2: L2Module) -> Tuple[L3HostIR, L3KernelIR, VerificationResu
             "enable_scratch_packing": sp.enable_scratch_packing,
             "timeof_policy": sp.timeof_policy,
             "deployment_mode": sp.deployment_mode,
+            "searched_lead": sp.searched_lead,
+            "searched_chunk_size": sp.searched_chunk_size,
+            "searched_pd_granularity_g": sp.searched_pd_granularity_g,
         },
         memory_config={
             "total_hbm_bytes": mp.total_hbm_bytes if mp else 0,

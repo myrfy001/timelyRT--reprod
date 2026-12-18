@@ -26,12 +26,13 @@ def run_optimization_pipeline(
     timeof_policy: str = "full_fusion",
     hbm_cap_bytes: Optional[int] = None,
     enable_cross_layer_res_norm: bool = True,
+    auto_search: bool = False,
 ) -> Tuple[L2Module, L3HostIR, L3KernelIR, VerificationResult]:
     l2 = lower_l1_to_l2(l1, check_report=check_report, timeof_policy=timeof_policy)
     l2 = run_t_preserving_fusion(l2, enable_cross_layer_res_norm=enable_cross_layer_res_norm)
     l2 = run_collective_rewrites(l2)
     l2 = run_host_kernel_coplan(l2, hbm_cap_bytes=hbm_cap_bytes)
-    l2 = run_cost_model_and_search(l2)
+    l2 = run_cost_model_and_search(l2, auto_search=auto_search)
     l2 = run_stream_and_ring_synthesis(l2)
     host_ir, kernel_ir, ver = lower_l2_to_l3(l2)
     return l2, host_ir, kernel_ir, ver

@@ -42,6 +42,7 @@ from timelyrt.backends.emit_multi_dcu_cpp import (
 from timelyrt.ir.printer import print_l1, print_l2, print_l3
 from timelyrt.passes import run_optimization_pipeline
 from timelyrt.semantics.checker import CheckReport, check_module
+from timelyrt.semantics.translation_validator import validate_translation
 
 
 RUNTIME_DIR = Path(__file__).resolve().parent / "runtime"
@@ -288,6 +289,8 @@ def compile_specs(
     hbm_cap_bytes: Optional[int] = None,
     build_native: bool = False,
     kernel_cache_dir: Optional[Union[str, Path]] = None,
+    auto_search: bool = False,
+    validate_ir: bool = True,
 ) -> CompileResult:
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
@@ -307,7 +310,7 @@ def compile_specs(
     # 3. M4 L1->L2->L3 Co-Optimization & L3 Zero-Alloc Verification
     t_opt0 = time.perf_counter()
     l2, host_ir, kernel_ir, ver = run_optimization_pipeline(
-        l1, rep, timeof_policy=timeof_policy, hbm_cap_bytes=hbm_cap_bytes
+        l1, rep, timeof_policy=timeof_policy, hbm_cap_bytes=hbm_cap_bytes, auto_search=auto_search
     )
     res.optimize_ms = (time.perf_counter() - t_opt0) * 1000.0
     if not ver.ok:
@@ -339,13 +342,17 @@ def compile_specs(
         (out_path / "timely_kernels_tu.hip").write_text(tu_src, encoding="utf-8")
         (out_path / "timely_kernels_api.hpp").write_text(api_src, encoding="utf-8")
 
+    tri_src = ""
     if "triton" in kernel_targets:
-        tri_src = emit_triton_kernels(kernel_ir)
+        tri_src = emit_triton_kernels(kernel_ir, host_ir=host_ir)
         tri_file = out_path / "timely_kernels_triton.py"
         tri_file.write_text(tri_src, encoding="utf-8")
         res.emitted_files["kernel_triton"] = str(tri_file)
         res.generated_kernel_loc += _loc(tri_src)
 
+    cpp_src = ""
+    py_src = ""
+    rs_src = ""
     if "cpp" in targets:
         if host_ir.deployment_mode == "tp_overlap":
             cpp_src = emit_tp2_engine_cpp(host_ir)
@@ -375,6 +382,21 @@ def compile_specs(
         res.emitted_files["host_rust"] = str(rs_file)
 
     res.emit_ms = (time.perf_counter() - t_em0) * 1000.0
+
+    # 4b. Model-Agnostic EUF + Affine Layout + Placement Translation Validation Gate!
+    if validate_ir:
+        tv = validate_translation(
+            l1,
+            l2,
+            host_ir,
+            emitted_cpp=cpp_src,
+            emitted_py=py_src,
+            emitted_rs=rs_src,
+            emitted_triton=tri_src,
+        )
+        if not tv.ok:
+            res.errors.extend(tv.errors)
+            return res
 
     # 5. Optional Native Compilation on Hygon DCU K500SM (Separate Kernel Cache + Host g++ + rustc!)
     kernel_cache_hit = False

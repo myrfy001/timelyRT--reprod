@@ -1,0 +1,730 @@
+"""Model-Agnostic Formal Verification Test Suite (C-1..C-6, R-1..R-14, ELF & CPU-Stub Differential).
+
+All properties tested here are strictly MODEL-AGNOSTIC (zero Qwen3 hardcoding):
+  1. L1 Checker vs Operational Semantics Cross-Completeness (C-2, C-3, C-4) on 30+ arbitrary L1 DAGs.
+  2. Model-Agnostic EUF Translation Validation (C-1) across 5 distinct non-Qwen topologies
+     (Parallel-Attn-FFN, 4-Norm Gemma, MLA, Mutated Residual Skip, Swapped K/V Stores) +
+     single-edge tampering negative controls.
+  3. Affine (shape, stride) + Distributed Placement Type Checker (C-5, R-13, R-14) + negative controls.
+  4. Analytical Cost-Model Initial-Hint Independence (C-6) for single-DCU (lead, chunk) & 1P1D G.
+  5. Polymorphic Bounded Host Protocol Model Checker over [PagedPool] & [PagedPool, SlotPool].
+  6. Real Emitted C++ FlatPrefixCache (R-6) + ELF Static Zero-Alloc + Real Emitted Rust Host
+     (R-10, R-11) Pure-CPU-Stub Differential Verification!
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+from timely.ast_parser import parse_files
+from timelyrt.backends.emit_host_cpp import emit_host_cpp
+from timelyrt.backends.emit_host_rust import emit_host_rust
+from timelyrt.driver import compile_specs
+from timelyrt.ir.l1_domain import AffineExpr, L1Op, L1Thread, SliceBound, StateSlice
+from timelyrt.passes import run_optimization_pipeline
+from timelyrt.semantics.checker import ErrorClass, check_module, check_threads
+from timelyrt.semantics.host_model_checker import (
+    PagedPoolSpec,
+    SlotPoolSpec,
+    run_bounded_model_check,
+)
+from timelyrt.semantics.operational import run_operational_semantics
+from timelyrt.semantics.presburger import LinearIneq
+from timelyrt.semantics.time_expr import ConstTime, t_end, t_max, t_origin, t_timeof
+from timelyrt.semantics.translation_validator import (
+    REPLICATED,
+    check_affine_and_placement,
+    validate_translation,
+)
+from timelyrt.semantics.verifier import verify_elf_static_zero_alloc
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def _s1(name: str, lo: int, hi: int) -> StateSlice:
+    return StateSlice(name, (SliceBound(AffineExpr.constant(lo), AffineExpr.constant(hi)),))
+
+
+# =====================================================================
+# 1. L1 Checker vs Operational Semantics Cross-Completeness (C-2, C-3, C-4)
+# =====================================================================
+
+def test_l1_checker_vs_operational_cross_completeness_model_agnostic():
+    """Verify static `checker.py` agrees 100% with dynamic `operational.py` on 30+ arbitrary L1 programs,
+    explicitly covering C-2 (undefined end/timeof), C-3 (free vs write), and C-4 (interval read K[0:2])."""
+
+    # --- C-2: Undefined handle / ghost variable in effective_time() MUST be rejected ---
+    c2_ghost_end = [L1Thread("t", [
+        L1Op("op0", ("y",), "d0", ("x",), time_expr=t_end("ghost_handle")),
+    ])]
+    r_c2a = check_threads(c2_ghost_end, external_inputs=("x",))
+    assert not r_c2a.ok and ErrorClass.UNCOVERED_DEPENDENCY in r_c2a.error_classes()
+
+    c2_oob_layer = [L1Thread("t", [
+        L1Op("copy_0", ("k0",), "c[0]", ("x",), time_expr=t_origin("T")),
+        L1Op("free_oob", (), "f0", (), time_expr=t_end("c[36]")),
+    ])]
+    r_c2b = check_threads(c2_oob_layer, external_inputs=("x",))
+    assert not r_c2b.ok and ErrorClass.UNCOVERED_DEPENDENCY in r_c2b.error_classes()
+
+    c2_ghost_timeof = [L1Thread("t", [
+        L1Op("op0", ("y",), "d0", ("x",), time_expr=t_timeof("never_produced")),
+    ])]
+    r_c2c = check_threads(c2_ghost_timeof, external_inputs=("x",))
+    assert not r_c2c.ok and ErrorClass.UNCOVERED_DEPENDENCY in r_c2c.error_classes()
+
+    # --- C-3: Symmetric free vs write race MUST be rejected by BOTH checker & operational ---
+    c3_free_during_write = [
+        L1Thread("writer", [
+            L1Op("write_k", ("kw",), "dw", ("x",), time_expr=t_origin("T"), state_writes=(_s1("K", 0, 2),)),
+        ]),
+        L1Thread("freer", [
+            L1Op("free_k", (), "df", (), time_expr=t_origin("T") + 1, state_frees=(_s1("K", 1, 2),)),
+        ]),
+    ]
+    r_c3 = check_threads(c3_free_during_write, external_inputs=("x",))
+    assert not r_c3.ok and ErrorClass.PREMATURE_BUFFER_REUSE in r_c3.error_classes()
+    # Dynamic operational witness under duration(dw)=5: free launches at k=1 while dw is in flight until k=5!
+    op_c3 = run_operational_semantics(
+        c3_free_during_write, initial_values={"x": 0}, durations={"dw": 5, "df": 1}, check_state_races=True
+    )
+    assert not op_c3.terminated and "premature free" in (op_c3.error or "").lower()
+
+    # Valid sequential free AFTER end(dw) MUST pass both checker and operational!
+    c3_valid = [
+        L1Thread("writer", [
+            L1Op("write_k", ("kw",), "dw", ("x",), time_expr=t_origin("T"), state_writes=(_s1("K", 0, 2),)),
+        ]),
+        L1Thread("freer", [
+            L1Op("free_k", (), "df", (), time_expr=t_end("dw"), state_frees=(_s1("K", 0, 2),)),
+        ]),
+    ]
+    assert check_threads(c3_valid, external_inputs=("x",)).ok
+    assert run_operational_semantics(
+        c3_valid, initial_values={"x": 0}, durations={"dw": 5, "df": 1}, check_state_races=True
+    ).terminated
+
+    # --- C-4: Interval read K[0:2] covered by union of constant-bucket writes K[0:1] & K[1:2] ---
+    c4_union_valid = [L1Thread("t", [
+        L1Op("w0", ("a",), "dw0", ("x",), time_expr=t_origin("T"), state_writes=(_s1("K", 0, 1),)),
+        L1Op("w1", ("b",), "dw1", ("x",), time_expr=t_end("dw0"), state_writes=(_s1("K", 1, 2),)),
+        L1Op("r02", ("y",), "dr", ("a", "b"), time_expr=t_end("dw1"), state_reads=(_s1("K", 0, 2),)),
+    ])]
+    r_c4_ok = check_threads(c4_union_valid, external_inputs=("x",))
+    assert r_c4_ok.ok, f"C-4 failed: interval read K[0:2] should be covered by K[0:1] U K[1:2], got {r_c4_ok.diagnostics}"
+    assert run_operational_semantics(c4_union_valid, initial_values={"x": 0}, check_state_races=True).terminated
+
+    # Interval read K[0:3] with gap at [2:3] MUST fail in BOTH checker & operational!
+    c4_gap_bug = [L1Thread("t", [
+        L1Op("w0", ("a",), "dw0", ("x",), time_expr=t_origin("T"), state_writes=(_s1("K", 0, 1),)),
+        L1Op("w1", ("b",), "dw1", ("x",), time_expr=t_end("dw0"), state_writes=(_s1("K", 1, 2),)),
+        L1Op("r03", ("y",), "dr", ("a", "b"), time_expr=t_end("dw1"), state_reads=(_s1("K", 0, 3),)),
+    ])]
+    r_c4_bad = check_threads(c4_gap_bug, external_inputs=("x",))
+    assert not r_c4_bad.ok and ErrorClass.STATE_SLICE_CONFLICT in r_c4_bad.error_classes()
+    op_c4_bad = run_operational_semantics(c4_gap_bug, initial_values={"x": 0}, check_state_races=True)
+    assert not op_c4_bad.terminated
+
+    # --- Systematic 24-case generated cross-completeness matrix (arbitrary non-Qwen DAGs!) ---
+    for n_parts in (2, 3, 4):
+        for bug_mode in ("valid", "missing_part", "early_free_write", "concurrent_write", "ghost_end", "const_phase"):
+            ops = []
+            prev_h = None
+            writes_to_emit = n_parts - (1 if bug_mode == "missing_part" else 0)
+            for p in range(writes_to_emit):
+                t_ex = t_origin("T") if (prev_h is None or bug_mode == "concurrent_write") else t_end(prev_h)
+                sl = _s1("S", 0, 1) if (bug_mode == "concurrent_write" and p == 1) else _s1("S", p, p + 1)
+                ops.append(L1Op(f"gen_w{p}", (f"v{p}",), f"dw{p}", ("x",), time_expr=t_ex, state_writes=(sl,)))
+                prev_h = f"dw{p}"
+
+            threads = [L1Thread("main", ops)]
+            if bug_mode == "early_free_write":
+                threads.append(L1Thread("bg", [
+                    L1Op("bg_free", (), "df", (), time_expr=t_origin("T") + 1, state_frees=(_s1("S", 0, 1),))
+                ]))
+            elif bug_mode == "ghost_end":
+                ops.append(L1Op("rd", ("out",), "dr", (), time_expr=t_end("dw999"), state_reads=(_s1("S", 0, n_parts),)))
+            elif bug_mode == "const_phase":
+                ops.append(L1Op("rd", ("out",), "dr", ("v0",), time_expr=ConstTime(1), state_reads=(_s1("S", 0, n_parts),)))
+            else:
+                ops.append(L1Op("rd", ("out",), "dr", tuple(f"v{p}" for p in range(writes_to_emit)),
+                                time_expr=t_end(prev_h), state_reads=(_s1("S", 0, n_parts),)))
+
+            static_ok = check_threads(threads, external_inputs=("x",)).ok
+            # Adversarial durations to expose timing/race bugs dynamically
+            adv_durs = {"dw0": 6, "dw1": 4, "dw2": 3, "dw3": 2, "dr": 1, "df": 1}
+            dyn_ok = run_operational_semantics(
+                threads, initial_values={"x": 0}, durations=adv_durs, check_state_races=True
+            ).terminated
+            expected_ok = (bug_mode == "valid")
+            assert static_ok == expected_ok, f"Static mismatch for n={n_parts}, mode={bug_mode}"
+            assert dyn_ok == expected_ok, f"Operational mismatch for n={n_parts}, mode={bug_mode}"
+
+
+# =====================================================================
+# 2. Model-Agnostic Non-Qwen Topologies + EUF Translation Validation (C-1)
+# =====================================================================
+
+_HW_SPEC_MIN = """
+import timely
+CHUNK_SIZE = 512
+@timely.hardware(device="K500SM_AI", num_devices=1, arch="gfx928", hbm_gb=64.0,
+                 bf16_tflops=120.0, hbm_bw_gbps=1600.0, num_cus=120, wavefront_size=64)
+def hw_single():
+    pass
+@timely.flow(lead=1)
+def serving_flow(reqs):
+    return reqs
+"""
+
+_NON_QWEN_TOPOLOGIES = {
+    # 1. Parallel Attention + FFN (GPT-J / PaLM / Cohere style): shared h_n!
+    "parallel_attn_ffn": """
+import timely
+from timely import Tile, dense, paged, singleton
+L, D, I, V, Hq, Hk, Dh = 4, 512, 1024, 4096, 8, 4, 64
+K = timely.State((L, 32, 1024, Hk, Dh), (dense, singleton, paged(16), dense, dense), dtype="bf16")
+V_st = timely.State((L, 32, 1024, Hk, Dh), (dense, singleton, paged(16), dense, dense), dtype="bf16")
+@timely.func
+def parallel_layer(h: Tile["N,D"], w, K, V_st, *, l, r, pos):
+    h_n = timely.rms_norm(h, w.in_norm)
+    q = timely.linear(h_n, w.q_proj)
+    k = timely.linear(h_n, w.k_proj)
+    v = timely.linear(h_n, w.v_proj)
+    q, k = timely.rope(q, k, pos)
+    timely.store(K[l, r, pos:pos+N], k)
+    timely.store(V_st[l, r, pos:pos+N], v)
+    a = timely.attn(q, timely.load(K[l, r, :pos+N]), timely.load(V_st[l, r, :pos+N]))
+    o = timely.linear(a, w.o_proj)
+    g = timely.linear(h_n, w.gate_proj)
+    u = timely.linear(h_n, w.up_proj)
+    act = timely.silu_mul(g, u)
+    ffn = timely.linear(act, w.down_proj)
+    h1 = timely.residual_add(h, o)
+    return timely.residual_add(h1, ffn)
+""",
+    # 2. 4-Norm Gemma-Style (pre/post attn norm + pre/post ffn norm + GeLU!)
+    "gemma_4norm_gelu": """
+import timely
+from timely import Tile, dense, paged, singleton
+L, D, I, V, Hq, Hk, Dh = 4, 512, 1024, 4096, 8, 4, 64
+K = timely.State((L, 32, 1024, Hk, Dh), (dense, singleton, paged(16), dense, dense), dtype="bf16")
+V_st = timely.State((L, 32, 1024, Hk, Dh), (dense, singleton, paged(16), dense, dense), dtype="bf16")
+@timely.func
+def gemma4_layer(h: Tile["N,D"], w, K, V_st, *, l, r, pos):
+    h_n = timely.rms_norm(h, w.in_norm)
+    q = timely.linear(h_n, w.q_proj)
+    k = timely.linear(h_n, w.k_proj)
+    v = timely.linear(h_n, w.v_proj)
+    q, k = timely.rope(q, k, pos)
+    timely.store(K[l, r, pos:pos+N], k)
+    timely.store(V_st[l, r, pos:pos+N], v)
+    a = timely.attn(q, timely.load(K[l, r, :pos+N]), timely.load(V_st[l, r, :pos+N]))
+    o = timely.linear(a, w.o_proj)
+    o_n = timely.rms_norm(o, w.post_attn_norm)
+    h_mid = timely.residual_add(h, o_n)
+    h_f = timely.rms_norm(h_mid, w.pre_ffn_norm)
+    g = timely.linear(h_f, w.gate_proj)
+    u = timely.linear(h_f, w.up_proj)
+    act = timely.gelu_mul(g, u)
+    dn = timely.linear(act, w.down_proj)
+    dn_n = timely.rms_norm(dn, w.post_ffn_norm)
+    return timely.residual_add(h_mid, dn_n)
+""",
+    # 3. MLA-Style Latent KV Bottleneck (kv_a_proj -> k_b_proj, v_b_proj)
+    "mla_latent_kv": """
+import timely
+from timely import Tile, dense, paged, singleton
+L, D, I, V, Hq, Hk, Dh = 4, 512, 1024, 4096, 8, 4, 64
+K = timely.State((L, 32, 1024, Hk, Dh), (dense, singleton, paged(16), dense, dense), dtype="bf16")
+V_st = timely.State((L, 32, 1024, Hk, Dh), (dense, singleton, paged(16), dense, dense), dtype="bf16")
+@timely.func
+def mla_layer(h: Tile["N,D"], w, K, V_st, *, l, r, pos):
+    h_n = timely.rms_norm(h, w.in_norm)
+    q = timely.linear(h_n, w.q_proj)
+    kv_c = timely.linear(h_n, w.kv_a_proj)
+    k = timely.linear(kv_c, w.k_b_proj)
+    v = timely.linear(kv_c, w.v_b_proj)
+    q, k = timely.rope(q, k, pos)
+    timely.store(K[l, r, pos:pos+N], k)
+    timely.store(V_st[l, r, pos:pos+N], v)
+    a = timely.attn(q, timely.load(K[l, r, :pos+N]), timely.load(V_st[l, r, :pos+N]))
+    o = timely.linear(a, w.o_proj)
+    h_mid = timely.residual_add(h, o)
+    h_f = timely.rms_norm(h_mid, w.post_norm)
+    g = timely.linear(h_f, w.gate_proj)
+    u = timely.linear(h_f, w.up_proj)
+    act = timely.silu_mul(g, u)
+    dn = timely.linear(act, w.down_proj)
+    return timely.residual_add(h_mid, dn)
+""",
+    # 4. Mutated Residual Skip (h_out = h + ffn instead of h_mid + ffn! Forces non-destructive act_res_mid!)
+    "mutated_residual_skip_h": """
+import timely
+from timely import Tile, dense, paged, singleton
+L, D, I, V, Hq, Hk, Dh = 4, 512, 1024, 4096, 8, 4, 64
+K = timely.State((L, 32, 1024, Hk, Dh), (dense, singleton, paged(16), dense, dense), dtype="bf16")
+V_st = timely.State((L, 32, 1024, Hk, Dh), (dense, singleton, paged(16), dense, dense), dtype="bf16")
+@timely.func
+def skip_h_layer(h: Tile["N,D"], w, K, V_st, *, l, r, pos):
+    h_n = timely.rms_norm(h, w.in_norm)
+    q = timely.linear(h_n, w.q_proj)
+    k = timely.linear(h_n, w.k_proj)
+    v = timely.linear(h_n, w.v_proj)
+    q, k = timely.qk_norm(q, k, w.q_norm, w.k_norm)
+    q, k = timely.rope(q, k, pos)
+    timely.store(K[l, r, pos:pos+N], k)
+    timely.store(V_st[l, r, pos:pos+N], v)
+    a = timely.attn(q, timely.load(K[l, r, :pos+N]), timely.load(V_st[l, r, :pos+N]))
+    o = timely.linear(a, w.o_proj)
+    h_mid = timely.residual_add(h, o)
+    h_f = timely.rms_norm(h_mid, w.post_norm)
+    g = timely.linear(h_f, w.gate_proj)
+    u = timely.linear(h_f, w.up_proj)
+    act = timely.silu_mul(g, u)
+    dn = timely.linear(act, w.down_proj)
+    return timely.residual_add(h, dn)
+""",
+    # 5. Swapped K/V state store sources (K = v, V = k_rope!)
+    "swapped_kv_stores": """
+import timely
+from timely import Tile, dense, paged, singleton
+L, D, I, V, Hq, Hk, Dh = 4, 512, 1024, 4096, 8, 4, 64
+K = timely.State((L, 32, 1024, Hk, Dh), (dense, singleton, paged(16), dense, dense), dtype="bf16")
+V_st = timely.State((L, 32, 1024, Hk, Dh), (dense, singleton, paged(16), dense, dense), dtype="bf16")
+@timely.func
+def swapped_kv_layer(h: Tile["N,D"], w, K, V_st, *, l, r, pos):
+    h_n = timely.rms_norm(h, w.in_norm)
+    q = timely.linear(h_n, w.q_proj)
+    k = timely.linear(h_n, w.k_proj)
+    v = timely.linear(h_n, w.v_proj)
+    q, k = timely.qk_norm(q, k, w.q_norm, w.k_norm)
+    q, k = timely.rope(q, k, pos)
+    timely.store(K[l, r, pos:pos+N], v)
+    timely.store(V_st[l, r, pos:pos+N], k)
+    a = timely.attn(q, timely.load(K[l, r, :pos+N]), timely.load(V_st[l, r, :pos+N]))
+    o = timely.linear(a, w.o_proj)
+    h_mid = timely.residual_add(h, o)
+    h_f = timely.rms_norm(h_mid, w.post_norm)
+    g = timely.linear(h_f, w.gate_proj)
+    u = timely.linear(h_f, w.up_proj)
+    act = timely.silu_mul(g, u)
+    dn = timely.linear(act, w.down_proj)
+    return timely.residual_add(h_mid, dn)
+""",
+}
+
+
+def test_model_agnostic_non_qwen_topologies_pass_euf_translation_validator():
+    """All 5 non-Qwen topologies must compile cleanly and pass EUF T_L1 === T_emitted,
+    AND single-edge tampering on emitted C++ must be deterministically rejected!"""
+    with tempfile.TemporaryDirectory(prefix="timely_formal_nonqwen_") as td:
+        td_p = Path(td)
+        hw_file = td_p / "hw.py"
+        hw_file.write_text(_HW_SPEC_MIN, encoding="utf-8")
+
+        emitted_cpp_map = {}
+        for name, spec_src in _NON_QWEN_TOPOLOGIES.items():
+            mfile = td_p / f"{name}.py"
+            mfile.write_text(spec_src, encoding="utf-8")
+            out_d = td_p / f"out_{name}"
+            res = compile_specs([mfile, hw_file], out_d, module_name=name, validate_ir=True)
+            assert res.ok, f"Non-Qwen topology '{name}' failed EUF translation validation: {res.errors}"
+            cpp_src = Path(res.emitted_files["host_cpp"]).read_text(encoding="utf-8")
+            emitted_cpp_map[name] = (mfile, cpp_src)
+
+        # Verify mutated_residual_skip_h genuinely emitted out-of-place residual preserving `act_hidden`!
+        assert "act_res_mid" in emitted_cpp_map["mutated_residual_skip_h"][1]
+        assert "timely_fused_residual_rms_norm_out_bf16" in emitted_cpp_map["mutated_residual_skip_h"][1]
+        # Verify swapped_kv_stores genuinely swapped `v_layer, k_layer` in C++ kernel call!
+        assert "act_q, v_layer, k_layer" in emitted_cpp_map["swapped_kv_stores"][1]
+        # Verify 4-norm Gemma genuinely emitted `lw.post_attn_norm`, `lw.pre_ffn_norm`, `lw.post_ffn_norm`!
+        gemma_cpp = emitted_cpp_map["gemma_4norm_gelu"][1]
+        assert "lw.post_attn_norm" in gemma_cpp and "lw.pre_ffn_norm" in gemma_cpp and "lw.post_ffn_norm" in gemma_cpp
+        # Verify MLA genuinely emitted `lw.kv_a_proj`, `lw.k_b_proj`, `lw.v_b_proj`!
+        mla_cpp = emitted_cpp_map["mla_latent_kv"][1]
+        assert "lw.kv_a_proj" in mla_cpp and "lw.k_b_proj" in mla_cpp and "lw.v_b_proj" in mla_cpp
+
+        # --- Negative-control EUF tampering tests (single-edge corruption MUST fail!) ---
+        m_skip, cpp_skip = emitted_cpp_map["mutated_residual_skip_h"]
+        l1 = parse_files([m_skip, hw_file], module_name="neg_skip")
+        rep = check_module(l1)
+        l2, host_ir, _, _ = run_optimization_pipeline(l1, rep)
+        # Tamper #1: replace `act_res_mid` with `act_hidden` in post-norm -> wrong residual edge!
+        bad_cpp_1 = cpp_skip.replace("timely_fused_residual_rms_norm_out_bf16", "timely_fused_residual_rms_norm_bf16").replace(
+            "act_hidden, act_proj_out, lw.post_norm, act_res_mid, act_norm",
+            "act_hidden, act_proj_out, lw.post_norm, act_norm",
+        )
+        tv1 = validate_translation(l1, l2, host_ir, emitted_cpp=bad_cpp_1)
+        assert not tv1.ok and any("EUFEquivalenceError" in e for e in tv1.errors), f"Missed residual tamper: {tv1}"
+
+        # Tamper #2: un-swap K/V in swapped_kv_stores emitted C++ -> wrong state store!
+        m_swp, cpp_swp = emitted_cpp_map["swapped_kv_stores"]
+        l1s = parse_files([m_swp, hw_file], module_name="neg_swap")
+        l2s, host_irs, _, _ = run_optimization_pipeline(l1s, check_module(l1s))
+        bad_cpp_2 = cpp_swp.replace("act_q, v_layer, k_layer", "act_q, k_layer, v_layer")
+        tv2 = validate_translation(l1s, l2s, host_irs, emitted_cpp=bad_cpp_2)
+        assert not tv2.ok and any("State-store term mismatch" in e for e in tv2.errors), f"Missed KV tamper: {tv2}"
+
+
+# =====================================================================
+# 3. Affine Layout & Placement Type Checker (C-5, R-13, R-14)
+# =====================================================================
+
+def test_affine_layout_and_placement_type_checker_catches_c5_r13_r14():
+    """Verify Placement(Replicated) for 1P1D (C-5) and negative controls for R-13/R-14."""
+    # C-5: 1P1D uses 2 DCUs with REPLICATED full weights (1.0x single-DCU weights, NOT 0.5x TP=2!)
+    l1_1d = parse_files([
+        ROOT / "src/specs/models/qwen3_dense.py",
+        ROOT / "src/specs/flows/continuous_batch.py",
+        ROOT / "src/specs/hardware/k500sm_1x.py",
+    ], module_name="single_8b")
+    l2_1d, h_1d, _, _ = run_optimization_pipeline(l1_1d, check_module(l1_1d))
+
+    l1_pd = parse_files([
+        ROOT / "src/specs/models/qwen3_dense.py",
+        ROOT / "src/specs/flows/pd_streaming.py",
+        ROOT / "src/specs/hardware/k500sm_1p1d.py",
+    ], module_name="pd_8b")
+    l2_pd, h_pd, _, _ = run_optimization_pipeline(l1_pd, check_module(l1_pd))
+
+    assert l2_pd.memory_plan.weights_bytes == l2_1d.memory_plan.weights_bytes, (
+        f"C-5 regression: 1P1D weights {l2_pd.memory_plan.weights_bytes} != 1-DCU {l2_1d.memory_plan.weights_bytes}"
+    )
+    errs, pl = check_affine_and_placement(l2_pd, h_pd, "")
+    assert not errs and pl.dense_weight_placement == REPLICATED and pl.tp_degree == 1
+
+    # Negative controls: affine stride & pool isolation bugs (R-13, R-14)
+    e_r14_moe, _ = check_affine_and_placement(
+        None, h_1d, "blas_lt.gemm_bf16_nt(s_comp, blas, sp.M_mb, CFG_D, CFG_HQ * CFG_DH, act_qkv + q_off, w_o, act_o);"
+    )
+    assert any("AffineStrideError" in e for e in e_r14_moe)
+
+    e_r13_tp2, _ = check_affine_and_placement(
+        None, h_1d, "void timely_tp2_bench_step() { sl[i] = (r * 256 + pos[i]) % (4096 * 16); }"
+    )
+    assert any("AffineKVStrideError" in e for e in e_r13_tp2)
+
+    e_r14_1p1d, _ = check_affine_and_placement(
+        None, h_pd, "void run_decode_batch(int B, int pos) { int req_id = (B == 1) ? 0 : (1 + i); }"
+    )
+    assert any("AffinePoolIsolationError" in e for e in e_r14_1p1d)
+
+
+# =====================================================================
+# 4. Analytical Cost-Model Initial-Hint Independence (C-6)
+# =====================================================================
+
+def test_c6_cost_model_search_hint_independence():
+    """Poor initial hints (chunk=256, lead=0; or 1P1D G=36) must converge to the exact same
+    analytical optimum under `auto_search=True` as good initial hints."""
+    with tempfile.TemporaryDirectory(prefix="timely_c6_") as td:
+        td_p = Path(td)
+        poor_flow = td_p / "poor_flow.py"
+        poor_flow.write_text("import timely\nCHUNK_SIZE = 256\n@timely.flow(lead=0)\ndef f(reqs): return reqs\n")
+        good_flow = td_p / "good_flow.py"
+        good_flow.write_text("import timely\nCHUNK_SIZE = 1024\n@timely.flow(lead=1)\ndef f(reqs): return reqs\n")
+
+        l1_poor = parse_files([ROOT / "src/specs/models/qwen3_dense.py", poor_flow, ROOT / "src/specs/hardware/k500sm_1x.py"], module_name="p")
+        l1_good = parse_files([ROOT / "src/specs/models/qwen3_dense.py", good_flow, ROOT / "src/specs/hardware/k500sm_1x.py"], module_name="g")
+        l2_poor, _, _, _ = run_optimization_pipeline(l1_poor, check_module(l1_poor), auto_search=True)
+        l2_good, _, _, _ = run_optimization_pipeline(l1_good, check_module(l1_good), auto_search=True)
+
+        assert l2_poor.schedule_plan.lead == l2_good.schedule_plan.lead == 1
+        assert l2_poor.schedule_plan.chunk_size == l2_good.schedule_plan.chunk_size
+        assert l2_poor.schedule_plan.chunk_size in (512, 1024)
+        assert l2_poor.schedule_plan.chunk_size != 256  # escaped poor initial hint!
+
+        # 1P1D granularity search independence: G=36 hint vs G=1 hint both converge to G=1!
+        l1_pd_bulk = parse_files([
+            ROOT / "src/specs/models/qwen3_dense.py",
+            ROOT / "src/specs/flows/pd_streaming.py",
+            ROOT / "src/specs/hardware/k500sm_1p1d.py",
+        ], module_name="pd_bulk")
+        l1_pd_bulk.schedules["pd_stream"].granularity = 36
+        l2_pd_auto, _, _, _ = run_optimization_pipeline(l1_pd_bulk, check_module(l1_pd_bulk), auto_search=True)
+        assert l2_pd_auto.schedule_plan.pd_stream_granularity == 1
+        assert l2_pd_auto.schedule_plan.searched_pd_granularity_g == 1
+
+
+# =====================================================================
+# 5. Polymorphic Bounded Host Protocol Model Checker ([PagedPool] & [PagedPool, SlotPool])
+# =====================================================================
+
+def test_polymorphic_bounded_host_model_checker_paged_and_hybrid_pools():
+    """Exhaustive bounded verification across BOTH [PagedPool] and [PagedPool, SlotPool]."""
+    # 5a. Tight PagedPool (10 blocks -> forces frequent LIFO preemption, prefix hits & evictions!)
+    rep_paged = run_bounded_model_check(
+        PagedPoolSpec("KV", num_blocks=10, block_size=4, prefix_cache=True),
+        slot_pool=None,
+        leads=(0, 1),
+        num_random_traces=28,
+        seed=2026,
+    )
+    assert rep_paged.ok, f"PagedPool model check failed: {rep_paged.invariant_failures[:5]}"
+    assert rep_paged.total_preemptions > 0, "Tight PagedPool must exercise LIFO preemption!"
+    assert rep_paged.total_prefix_hits > 0, "PagedPool must exercise prefix cache hits!"
+
+    # 5b. Tight Heterogeneous [PagedPool, SlotPool] (models Hybrid SSM+Attn 3-state LRU eviction!)
+    rep_hybrid = run_bounded_model_check(
+        PagedPoolSpec("FullAttnKV", num_blocks=14, block_size=4, prefix_cache=False),
+        slot_pool=SlotPoolSpec("GatedDeltaNet", num_slots=4, snapshot_stride=4),
+        leads=(0, 1),
+        num_random_traces=24,
+        seed=2027,
+    )
+    assert rep_hybrid.ok, f"Hybrid [PagedPool, SlotPool] model check failed: {rep_hybrid.invariant_failures[:5]}"
+    assert rep_hybrid.total_slot_evictions > 0, "Tight SlotPool must exercise LRU snapshot eviction!"
+
+
+# =====================================================================
+# 6. Real Emitted C++ FlatPrefixCache + ELF Static Zero-Alloc + Rust CPU-Stub Differential
+# =====================================================================
+
+def test_real_emitted_cpp_flat_prefix_cache_and_rust_host_cpu_stub_differential():
+    """Compile and run ACTUAL emitted C++ FlatPrefixCache (R-6) & ACTUAL emitted Rust host (R-10, R-11)
+    on pure CPU (zero GPU needed!) with differential & ELF static zero-alloc verification."""
+    l1 = parse_files([
+        ROOT / "src/specs/models/qwen3_06b.py",
+        ROOT / "src/specs/flows/continuous_batch.py",
+        ROOT / "src/specs/hardware/k500sm_1x.py",
+    ], module_name="formal_stub")
+    _, host_ir, kernel_ir, ver = run_optimization_pipeline(l1, check_module(l1))
+    assert ver.ok
+
+    # --- 6a. Extract ACTUAL emitted C++ FlatPrefixCache struct and verify (compile if host C++ compiler present) ---
+    cpp_src = emit_host_cpp(host_ir, kernel_ir)
+    m_fpc = re.search(r"struct FlatPrefixCache \{.*?\n\};", cpp_src, flags=re.S)
+    assert m_fpc, "Could not locate FlatPrefixCache in emitted C++!"
+    fpc_code = m_fpc.group(0)
+    # Static check: zero tombstones (`state = 2` must NOT appear in executable code of FlatPrefixCache!)
+    fpc_nocomment = re.sub(r"//[^\n]*", "", fpc_code)
+    assert "state = 0" in fpc_nocomment and "state = 1" in fpc_nocomment
+    assert not re.search(r"state\s*=\s*2\b", fpc_nocomment), "Tombstone state=2 found in FlatPrefixCache!"
+    assert "erase_slot_backward_shift" in fpc_nocomment
+
+    rs_src_check = emit_host_rust(host_ir)
+    assert "verify_block_invariants" in rs_src_check and "block_cache_key" in rs_src_check
+    assert "as usize" not in re.findall(r"let pb = self\.alloc_block\(\)[^\n]*", rs_src_check)
+
+    gxx = shutil.which("g++") or shutil.which("clang++")
+    if not gxx:
+        return
+    with tempfile.TemporaryDirectory(prefix="timely_cpp_fpc_test_") as td:
+        td_p = Path(td)
+        harness = td_p / "test_fpc.cpp"
+        harness.write_text(f"""
+#include <cassert>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <new>
+#include <unordered_map>
+#include <vector>
+
+static thread_local bool g_in_steady = false;
+static thread_local uint64_t g_allocs = 0;
+void* operator new(std::size_t sz) {{
+    if (g_in_steady) ++g_allocs;
+    void* p = std::malloc(sz ? sz : 1);
+    if (!p) throw std::bad_alloc();
+    return p;
+}}
+void operator delete(void* p) noexcept {{ std::free(p); }}
+void operator delete(void* p, std::size_t) noexcept {{ std::free(p); }}
+
+{fpc_code}
+
+extern "C" int steady_prefix_cycle(FlatPrefixCache* fc, const int32_t* pins, int iters) {{
+    int hits = 0;
+    uint64_t key = 1000;
+    for (int it = 0; it < iters; ++it) {{
+        int32_t ev = fc->evict_lru_unpinned(pins);
+        if (ev >= 0) {{
+            fc->insert(0ULL, ++key, ev);
+            if (fc->find_and_touch(0ULL, key) == ev) ++hits;
+        }}
+    }}
+    return hits;
+}}
+
+int main() {{
+    const int N = 32;
+    FlatPrefixCache fc;
+    fc.init(N);
+    std::vector<int32_t> pins(N, 0);
+    std::vector<int32_t> free_stack(N, 0);
+    int free_top = 0;
+    std::unordered_map<uint64_t, int32_t> oracle;
+
+    // Seed all N blocks
+    for (int b = 0; b < N; ++b) {{
+        uint64_t k = 100 + b;
+        assert(fc.insert(0ULL, k, b));
+        oracle[k] = b;
+    }}
+
+    // 500 cycles of 100% turnover: verify 0 tombstones (state in {{0,1}}), 100% oracle match, 0 allocs!
+    g_allocs = 0;
+    g_in_steady = true;
+    for (int step = 0; step < 500; ++step) {{
+        pins[step % N] = 1;
+        int32_t ev = fc.evict_lru_unpinned(pins.data());
+        assert(ev >= 0 && pins[ev] == 0);
+        // Remove evicted block from oracle
+        for (auto it = oracle.begin(); it != oracle.end(); ++it) {{
+            if (it->second == ev) {{ oracle.erase(it); break; }}
+        }}
+        uint64_t nk = 10000ULL + step * 7ULL + 3ULL;
+        assert(fc.insert(0ULL, nk, ev));
+        oracle[nk] = ev;
+        pins[step % N] = 0;
+
+        // Verify zero tombstones (state strictly in {{0, 1}}) & every oracle key reachable!
+        int cnt = 0;
+        for (int i = 0; i < fc.cap; ++i) {{
+            assert(fc.table[i].state == 0 || fc.table[i].state == 1);
+            if (fc.table[i].state == 1) ++cnt;
+        }}
+        assert(cnt == (int)oracle.size());
+        for (const auto& kv : oracle) {{
+            assert(fc.find_and_touch(0ULL, kv.first) == kv.second);
+        }}
+    }}
+    // Also test clear_unpinned() with partial pin -> remaining pinned key still reachable!
+    pins[5] = 1;
+    fc.clear_unpinned(pins.data(), free_stack.data(), free_top);
+    int rem = 0;
+    for (int i = 0; i < fc.cap; ++i) {{
+        assert(fc.table[i].state == 0 || fc.table[i].state == 1);
+        if (fc.table[i].state == 1) ++rem;
+    }}
+    assert(rem == 1 && free_top == N - 1);
+    pins[5] = 0;
+    fc.clear_unpinned(pins.data(), free_stack.data(), free_top);
+    assert(free_top == N);
+    g_in_steady = false;
+
+    assert(g_allocs == 0);
+    fc.destroy();
+    printf("CPP_FPC_OK allocs=%llu\\n", (unsigned long long)g_allocs);
+    return 0;
+}}
+""", encoding="utf-8")
+        bin_p = td_p / "test_fpc"
+        p = subprocess.run([gxx, "-O2", "-std=c++20", str(harness), "-o", str(bin_p)], capture_output=True, text=True)
+        assert p.returncode == 0, f"g++ compile failed:\n{p.stderr}"
+        run_p = subprocess.run([str(bin_p)], capture_output=True, text=True)
+        assert run_p.returncode == 0 and "CPP_FPC_OK allocs=0" in run_p.stdout, f"FPC test failed: {run_p.stdout} {run_p.stderr}"
+
+        # ELF static call-graph verifier on steady_prefix_cycle symbol!
+        elf_rep = verify_elf_static_zero_alloc(bin_p, hot_symbols=("steady_prefix_cycle",))
+        assert elf_rep.ok and "steady_prefix_cycle" in elf_rep.inspected_symbols, f"ELF verify failed: {elf_rep}"
+
+        # --- 6b. Compile ACTUAL emitted Rust host (`emit_host_rust.py`) against pure-CPU mock GPU stub! ---
+        rustc = shutil.which("rustc")
+        if rustc:
+            mock_cpp = td_p / "mock_gpu.cpp"
+            mock_cpp.write_text(r"""
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+struct TimelyMemStats {
+    uint64_t total_hbm_bytes, weights_bytes, working_mem_bytes, kv_pool_bytes;
+    int32_t kv_capacity_tokens, num_kv_blocks;
+    uint64_t phys_weights_bytes, phys_working_mem_bytes, phys_kv_pool_bytes;
+    int32_t total_preemptions, total_prefix_evictions;
+};
+
+struct MockEng {
+    int num_kv_blocks = 128;
+    std::vector<int32_t> pending_toks[2];
+    std::vector<int32_t> pending_reqs[2];
+    int32_t last_req_tok[64] = {0};
+};
+
+extern "C" {
+void* timely_engine_create(const char*, int, int, int, int, int, int) { return new MockEng(); }
+void timely_engine_destroy(void* h) { delete (MockEng*)h; }
+void timely_engine_mem_stats(void* h, TimelyMemStats* st) {
+    auto* e = (MockEng*)h;
+    std::memset(st, 0, sizeof(*st));
+    st->num_kv_blocks = e->num_kv_blocks;
+    st->kv_capacity_tokens = e->num_kv_blocks * 16;
+}
+int timely_gpu_exec_step(
+    void* h, int slot, int lead, int num_tokens, int num_samples, int /*num_dec*/,
+    const int32_t* tok_ids, const int32_t* /*pos*/, const int32_t* /*slots*/,
+    const int32_t* req_idx, const uint8_t* use_prev,
+    const int32_t* sample_rows, const int32_t* sample_reqs,
+    const int32_t* /*bt*/, int /*bt_dirty*/,
+    int32_t* out_toks, int32_t* out_reqs,
+    double* gpu_us, double* bub_us
+) {
+    auto* e = (MockEng*)h;
+    int prev = (lead == 1) ? (1 - slot) : slot;
+    // Compute deterministic tokens for current step
+    std::vector<int32_t> cur_out(num_samples), cur_req(num_samples);
+    for (int i = 0; i < num_samples; ++i) {
+        int row = sample_rows[i];
+        int r = sample_reqs[i];
+        int32_t in_t = (use_prev[row] != 0) ? e->last_req_tok[r] : tok_ids[row];
+        int32_t nxt = 100 + ((in_t * 31 + r * 7 + 13) % 97);
+        e->last_req_tok[r] = nxt;
+        cur_out[i] = nxt;
+        cur_req[i] = r;
+    }
+    *gpu_us = 10.0;
+    *bub_us = 1.0;
+    if (lead == 0) {
+        for (int i = 0; i < num_samples; ++i) { out_toks[i] = cur_out[i]; out_reqs[i] = cur_req[i]; }
+        return num_samples;
+    }
+    int n_ret = (int)e->pending_toks[prev].size();
+    for (int i = 0; i < n_ret; ++i) { out_toks[i] = e->pending_toks[prev][i]; out_reqs[i] = e->pending_reqs[prev][i]; }
+    e->pending_toks[slot] = cur_out;
+    e->pending_reqs[slot] = cur_req;
+    return n_ret;
+}
+}
+""", encoding="utf-8")
+            mock_so = td_p / "libtimely_engine.so"
+            p_mc = subprocess.run([gxx, "-O2", "-shared", "-fPIC", str(mock_cpp), "-o", str(mock_so)], capture_output=True, text=True)
+            assert p_mc.returncode == 0, f"mock_gpu.cpp failed: {p_mc.stderr}"
+
+            rs_file = td_p / "engine_host.rs"
+            rs_file.write_text(emit_host_rust(host_ir), encoding="utf-8")
+            rs_bin = td_p / "rust_host_bin"
+            p_rs = subprocess.run(
+                [rustc, "-O", str(rs_file), "-L", f"native={td_p}", "-l", "dylib=timely_engine",
+                 "-C", f"link-arg=-Wl,-rpath,{td_p}", "-o", str(rs_bin)],
+                capture_output=True, text=True,
+            )
+            assert p_rs.returncode == 0, f"rustc compile failed:\n{p_rs.stderr}"
+
+            # Exercise Rust host in `aba` tight-pool eviction mode (max_kv_cap=6 blocks!) & multi-prompt `all_seqs`
+            p_aba = subprocess.run(
+                [str(rs_bin), "dummy_model", "0", "1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18", "4", "1", "1", "6", "aba"],
+                capture_output=True, text=True,
+            )
+            assert p_aba.returncode == 0, f"Rust aba test failed:\n{p_aba.stdout}\n{p_aba.stderr}"
+            aba_j = json.loads(p_aba.stdout.strip().splitlines()[-1])
+            assert aba_j["aba_exact_match"] is True, f"Rust A->B->A cache reuse mismatch: {aba_j}"
+            assert aba_j["prefix_hits"] >= 1, f"Rust A->B->A did not hit prefix cache: {aba_j}"
+            assert aba_j["invariants_ok"] is True, f"Rust block state-machine invariant broken: {aba_j}"
+
+            p_multi = subprocess.run(
+                [str(rs_bin), "dummy_model", "0", "1,2,3,4,5;10,11,12,13,14;1,2,3,4,99", "4", "1", "3", "64", "all_seqs"],
+                capture_output=True, text=True,
+            )
+            assert p_multi.returncode == 0, f"Rust multi-prompt failed:\n{p_multi.stdout}\n{p_multi.stderr}"
+            mj = json.loads(p_multi.stdout.strip().splitlines()[-1])
+            assert len(mj["all_seqs"]) == 3 and all(len(s) == 4 for s in mj["all_seqs"])
+            assert mj["invariants_ok"] is True

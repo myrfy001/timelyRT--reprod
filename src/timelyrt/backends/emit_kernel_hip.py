@@ -314,6 +314,56 @@ __global__ void timely_fused_residual_rms_norm_bf16(
         yi[i] = vo;
     }
 }
+
+/* C-1 SSA Out-of-Place Fused ResidualAdd + RMSNorm (used when residual input stays live!) */
+__launch_bounds__(512)
+__global__ void timely_fused_residual_rms_norm_out_bf16(
+    const hip_bfloat16* __restrict__ a,
+    const hip_bfloat16* __restrict__ b,
+    const hip_bfloat16* __restrict__ w,
+    hip_bfloat16* __restrict__ res_out,
+    hip_bfloat16* __restrict__ norm_out,
+    int num_tokens,
+    int hidden_size,
+    float eps
+) {
+    __shared__ float smem[16];
+    int tok = blockIdx.x;
+    if (tok >= num_tokens) return;
+    const bf16x8* ai = reinterpret_cast<const bf16x8*>(a + (int64_t)tok * hidden_size);
+    const bf16x8* bi = reinterpret_cast<const bf16x8*>(b + (int64_t)tok * hidden_size);
+    const bf16x8* wi = reinterpret_cast<const bf16x8*>(w);
+    bf16x8* ro = reinterpret_cast<bf16x8*>(res_out + (int64_t)tok * hidden_size);
+    bf16x8* yi = reinterpret_cast<bf16x8*>(norm_out + (int64_t)tok * hidden_size);
+    int n8 = hidden_size / 8;
+
+    float sum_sq = 0.0f;
+    for (int i = threadIdx.x; i < n8; i += blockDim.x) {
+        bf16x8 va = ai[i], vb = bi[i], vs;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            float v = bf16_to_f32(va.v[k]) + bf16_to_f32(vb.v[k]);
+            vs.v[k] = f32_to_bf16(v);
+            float vf = bf16_to_f32(vs.v[k]);
+            sum_sq += vf * vf;
+        }
+        ro[i] = vs;
+    }
+    float total_sq = block_reduce_sum(sum_sq, smem);
+    __shared__ float inv_rms;
+    if (threadIdx.x == 0) inv_rms = rsqrtf(total_sq / (float)hidden_size + eps);
+    __syncthreads();
+
+    float scale = inv_rms;
+    for (int i = threadIdx.x; i < n8; i += blockDim.x) {
+        bf16x8 vr = ro[i], vw = wi[i], vo;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            vo.v[k] = f32_to_bf16(bf16_to_f32(vr.v[k]) * scale * bf16_to_f32(vw.v[k]));
+        }
+        yi[i] = vo;
+    }
+}
 ''')
 
     if has_unfused_residual:
@@ -334,6 +384,28 @@ __global__ void timely_residual_add_bf16(
         #pragma unroll
         for (int k = 0; k < 8; ++k) vo.v[k] = f32_to_bf16(bf16_to_f32(vr.v[k]) + bf16_to_f32(vd.v[k]));
         r[i] = vo;
+    }
+}
+
+/* C-1 SSA Out-of-Place ResidualAdd (preserves both operands when input remains live!) */
+__global__ void timely_residual_add_out_bf16(
+    const hip_bfloat16* __restrict__ a,
+    const hip_bfloat16* __restrict__ b,
+    hip_bfloat16* __restrict__ out,
+    int num_tokens,
+    int hidden_size
+) {
+    int tok = blockIdx.x;
+    if (tok >= num_tokens) return;
+    const bf16x8* ai = reinterpret_cast<const bf16x8*>(a + (int64_t)tok * hidden_size);
+    const bf16x8* bi = reinterpret_cast<const bf16x8*>(b + (int64_t)tok * hidden_size);
+    bf16x8* oi = reinterpret_cast<bf16x8*>(out + (int64_t)tok * hidden_size);
+    int n8 = hidden_size / 8;
+    for (int i = threadIdx.x; i < n8; i += blockDim.x) {
+        bf16x8 va = ai[i], vb = bi[i], vo;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) vo.v[k] = f32_to_bf16(bf16_to_f32(va.v[k]) + bf16_to_f32(vb.v[k]));
+        oi[i] = vo;
     }
 }
 ''')

@@ -69,6 +69,9 @@ def run_operational_semantics(
     origin: int = 0,
     max_phase: int = 500,
     leases: Optional[Dict[str, List[str]]] = None,
+    *,
+    check_state_races: bool = False,
+    pre_initialized_slices: Sequence = (),
 ) -> ExecutionResult:
     """Execute threads under Timely's small-step operational semantics <k, sigma, T>.
 
@@ -97,6 +100,17 @@ def run_operational_semantics(
     in_flight: List[InFlightCall] = []
     trace: List[TraceEvent] = []
     reclaimed_at: Dict[str, int] = {}
+
+    # Dynamic state/value race tracking when check_state_races=True (for formal cross-completeness vs checker.py!)
+    produced_vals = {
+        o
+        for th in threads
+        for op in th.ops
+        for o in (op.outputs + op.early_publishes)
+    }
+    written_slices: List = list(pre_initialized_slices)
+    if check_state_races:
+        from timelyrt.semantics.presburger import slice_is_covered_by, slices_may_overlap
 
     def _duration_for(op: L1Op) -> int:
         if op.handle in dur_map:
@@ -133,6 +147,8 @@ def run_operational_semantics(
                 for o in call.op.outputs:
                     if o not in sigma_val:
                         sigma_val[o] = k
+                if check_state_races:
+                    written_slices.extend(call.op.state_writes)
                 sigma_end[call.op.handle] = k
                 trace.append(
                     TraceEvent(k, "St-Finish", f"{call.op.op_name} ({call.op.handle}) -> {call.op.outputs}")
@@ -173,7 +189,8 @@ def run_operational_semantics(
                     # Check input readiness: forall i, sigma(x_i) exists and n_i <= k
                     unready = [
                         x for x in op.inputs
-                        if x in sigma_val and sigma_val[x] > k
+                        if (x in sigma_val and sigma_val[x] > k)
+                        or (check_state_races and x in produced_vals and x not in sigma_val)
                     ]
                     if unready:
                         return ExecutionResult(
@@ -185,6 +202,60 @@ def run_operational_semantics(
                             error=f"Premature read in {op.op_name}@{t_expr} at k={k}: unready={unready}",
                             reclaimed_at=reclaimed_at,
                         )
+                    if check_state_races:
+                        # 1. Check state reads are covered by completed writes + pre_initialized_slices
+                        for sl_r in op.state_reads:
+                            same_st = [s for s in written_slices if s.state_name == sl_r.state_name]
+                            cov, wit = slice_is_covered_by(sl_r, same_st)
+                            if not cov:
+                                return ExecutionResult(
+                                    terminated=False, final_phase=k, sigma_val=sigma_val, sigma_end=sigma_end,
+                                    trace=trace, error=f"Dynamic uninitialized read {sl_r} in {op.handle} at k={k} (wit={wit})",
+                                    reclaimed_at=reclaimed_at,
+                                )
+                        # 2. Check concurrent overlapping writes with in-flight ops
+                        for sl_w in op.state_writes:
+                            for fly in in_flight:
+                                for f_w in fly.op.state_writes:
+                                    if f_w.state_name == sl_w.state_name and slices_may_overlap(sl_w, f_w)[0]:
+                                        return ExecutionResult(
+                                            terminated=False, final_phase=k, sigma_val=sigma_val, sigma_end=sigma_end,
+                                            trace=trace, error=f"Dynamic concurrent write race {sl_w} vs {f_w} ({op.handle} vs {fly.op.handle}) at k={k}",
+                                            reclaimed_at=reclaimed_at,
+                                        )
+                                for f_r in fly.op.state_reads:
+                                    if f_r.state_name == sl_w.state_name and slices_may_overlap(sl_w, f_r)[0]:
+                                        return ExecutionResult(
+                                            terminated=False, final_phase=k, sigma_val=sigma_val, sigma_end=sigma_end,
+                                            trace=trace, error=f"Dynamic write-while-reading race {sl_w} vs {f_r} at k={k}",
+                                            reclaimed_at=reclaimed_at,
+                                        )
+                        # 3. Check premature free against BOTH in-flight readers AND in-flight writers!
+                        for sl_f in op.state_frees:
+                            for fly in in_flight:
+                                for f_r in fly.op.state_reads:
+                                    if f_r.state_name == sl_f.state_name and slices_may_overlap(sl_f, f_r)[0]:
+                                        return ExecutionResult(
+                                            terminated=False, final_phase=k, sigma_val=sigma_val, sigma_end=sigma_end,
+                                            trace=trace, error=f"Dynamic premature free {sl_f} during in-flight read {f_r} ({fly.op.handle}) at k={k}",
+                                            reclaimed_at=reclaimed_at,
+                                        )
+                                for f_w in fly.op.state_writes:
+                                    if f_w.state_name == sl_f.state_name and slices_may_overlap(sl_f, f_w)[0]:
+                                        return ExecutionResult(
+                                            terminated=False, final_phase=k, sigma_val=sigma_val, sigma_end=sigma_end,
+                                            trace=trace, error=f"Dynamic premature free {sl_f} during in-flight write {f_w} ({fly.op.handle}) at k={k}",
+                                            reclaimed_at=reclaimed_at,
+                                        )
+                        # 4. Check premature in-place reuse against in-flight readers
+                        if op.in_place_target:
+                            for fly in in_flight:
+                                if op.in_place_target in fly.op.inputs:
+                                    return ExecutionResult(
+                                        terminated=False, final_phase=k, sigma_val=sigma_val, sigma_end=sigma_end,
+                                        trace=trace, error=f"Dynamic premature in-place reuse of {op.in_place_target} while {fly.op.handle} reads it at k={k}",
+                                        reclaimed_at=reclaimed_at,
+                                    )
                     # Also check if any input is produced by an in-flight/unstarted op not yet in sigma_val
                     # (We distinguish model parameters/constants from op outputs via caller or check below)
                     dur = _duration_for(op)
