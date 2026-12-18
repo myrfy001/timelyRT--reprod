@@ -118,23 +118,28 @@ static constexpr int CFG_USE_GELU = {use_gelu_int};
 
 #define NCCL_CHK(c) do {{ ncclResult_t r=(c); if(r!=ncclSuccess){{fprintf(stderr,"RCCL err %d\\n",(int)r);exit(1);}} }} while(0)
 
-struct EP2SubPlan {{
+struct EPSubPlan {{
     int tok_off = 0;
     int M_mb = 0;
     int n_local = 0;
     int n_send = 0;
     int n_recv = 0;
-    int total_pairs = 0; // n_local + n_recv handled by this rank's 64 experts
-    std::vector<int> exp_cnt;        // [CFG_LOCAL_E] = local_cnt + recv_cnt
+    int total_pairs = 0; // n_local + n_recv handled by this rank's CFG_LOCAL_E experts
+    int send_cnt_peer[CFG_EP] = {{0}};
+    int send_off_peer[CFG_EP + 1] = {{0}};
+    int recv_cnt_peer[CFG_EP] = {{0}};
+    int recv_off_peer[CFG_EP + 1] = {{0}};
+    std::vector<int> exp_cnt;        // [CFG_LOCAL_E] = local_cnt + sum(recv_cnt)
     std::vector<int> exp_off;        // [CFG_LOCAL_E + 1]
     std::vector<int> sorted_experts; // active owned experts sorted by exp_cnt DESC
     int min_e = 0, max_e = 0;
     double skew = 1.0;
 
-    // Host copies of routing metadata for independent 128-expert CPU reference verification
+    // Host copies of routing metadata for independent full-expert CPU reference verification
     std::vector<int32_t> h_topk_ids;
     std::vector<float> h_topk_w;
 }};
+using EP2SubPlan = EPSubPlan;
 
 struct MoERank {{
     int rank = 0, dev = 0;
@@ -240,8 +245,8 @@ struct MoERank {{
              + (uint64_t)CFG_W_SLABS * (gu_elems + dn_elems)) * 2ULL;
 
         size_t T = (size_t)max_toks;
-        size_t P = T * CFG_TOPK;       // max pairs per rank (send/local)
-        size_t P2 = 2 * P;             // max combined pairs received by 1 rank (local + remote)
+        size_t P = T * CFG_TOPK;              // max pairs originated by 1 rank
+        size_t P_recv = (size_t)CFG_EP * P;   // worst-case skewed pairs received by 1 rank across all CFG_EP ranks
         TIMELY_HIP_CHECK(hipMalloc(&act_h, T * CFG_D * 2));
         TIMELY_HIP_CHECK(hipMalloc(&act_qkv, T * (CFG_HQ + 2 * CFG_HK) * CFG_DH * 2));
         TIMELY_HIP_CHECK(hipMalloc(&act_q, T * CFG_HQ * CFG_DH * 2));
@@ -253,19 +258,19 @@ struct MoERank {{
         TIMELY_HIP_CHECK(hipMalloc(&d_exp_counts, CFG_E * 4));
 
         for (int b = 0; b < 2; ++b) {{
-            TIMELY_HIP_CHECK(hipMalloc(&perm_in[b], P2 * CFG_D * 2));
+            TIMELY_HIP_CHECK(hipMalloc(&perm_in[b], P_recv * CFG_D * 2));
             TIMELY_HIP_CHECK(hipMalloc(&send_buf[b], P * CFG_D * 2));
-            TIMELY_HIP_CHECK(hipMalloc(&ep_recv[b], P * CFG_D * 2));
-            TIMELY_HIP_CHECK(hipMalloc(&exp_gu[b], P2 * 2 * CFG_I * 2));
-            TIMELY_HIP_CHECK(hipMalloc(&exp_act[b], P2 * CFG_I * 2));
-            TIMELY_HIP_CHECK(hipMalloc(&exp_out[b], P2 * CFG_D * 2));
-            TIMELY_HIP_CHECK(hipMalloc(&comb_send[b], P * CFG_D * 2));
+            TIMELY_HIP_CHECK(hipMalloc(&ep_recv[b], P_recv * CFG_D * 2));
+            TIMELY_HIP_CHECK(hipMalloc(&exp_gu[b], P_recv * 2 * CFG_I * 2));
+            TIMELY_HIP_CHECK(hipMalloc(&exp_act[b], P_recv * CFG_I * 2));
+            TIMELY_HIP_CHECK(hipMalloc(&exp_out[b], P_recv * CFG_D * 2));
+            TIMELY_HIP_CHECK(hipMalloc(&comb_send[b], P_recv * CFG_D * 2));
             TIMELY_HIP_CHECK(hipMalloc(&comb_recv[b], P * CFG_D * 2));
             TIMELY_HIP_CHECK(hipMalloc(&d_topk_w[b], P * 4));
             TIMELY_HIP_CHECK(hipMalloc(&d_loc_src[b], P * 4));
             TIMELY_HIP_CHECK(hipMalloc(&d_loc_dst[b], P * 4));
             TIMELY_HIP_CHECK(hipMalloc(&d_snd_src[b], P * 4));
-            TIMELY_HIP_CHECK(hipMalloc(&d_rcv_dst[b], P * 4));
+            TIMELY_HIP_CHECK(hipMalloc(&d_rcv_dst[b], P_recv * 4));
             TIMELY_HIP_CHECK(hipMalloc(&d_tok_to_local[b], P * 4));
             TIMELY_HIP_CHECK(hipMalloc(&d_tok_to_remote[b], P * 4));
         }}
@@ -367,19 +372,41 @@ struct MoERank {{
         }}
     }}
 
-    void dispatch_alltoall_mb(int mb, const EP2SubPlan& sp, hipStream_t stream) {{
-        int peer = 1 - rank;
+    void dispatch_alltoall_mb(int mb, const EPSubPlan& sp, hipStream_t stream) {{
+        if constexpr (CFG_EP <= 1) return;
         NCCL_CHK(ncclGroupStart());
-        if (sp.n_send > 0) NCCL_CHK(ncclSend(send_buf[mb], (size_t)sp.n_send * CFG_D, ncclBfloat16, peer, comm, stream));
-        if (sp.n_recv > 0) NCCL_CHK(ncclRecv(ep_recv[mb], (size_t)sp.n_recv * CFG_D, ncclBfloat16, peer, comm, stream));
+        for (int peer = 0; peer < CFG_EP; ++peer) {{
+            if (peer == rank) continue;
+            if (sp.send_cnt_peer[peer] > 0) {{
+                NCCL_CHK(ncclSend(
+                    send_buf[mb] + (size_t)sp.send_off_peer[peer] * CFG_D,
+                    (size_t)sp.send_cnt_peer[peer] * CFG_D, ncclBfloat16, peer, comm, stream));
+            }}
+            if (sp.recv_cnt_peer[peer] > 0) {{
+                NCCL_CHK(ncclRecv(
+                    ep_recv[mb] + (size_t)sp.recv_off_peer[peer] * CFG_D,
+                    (size_t)sp.recv_cnt_peer[peer] * CFG_D, ncclBfloat16, peer, comm, stream));
+            }}
+        }}
         NCCL_CHK(ncclGroupEnd());
     }}
 
-    void combine_alltoall_mb(int mb, const EP2SubPlan& sp, hipStream_t stream) {{
-        int peer = 1 - rank;
+    void combine_alltoall_mb(int mb, const EPSubPlan& sp, hipStream_t stream) {{
+        if constexpr (CFG_EP <= 1) return;
         NCCL_CHK(ncclGroupStart());
-        if (sp.n_recv > 0) NCCL_CHK(ncclSend(comb_send[mb], (size_t)sp.n_recv * CFG_D, ncclBfloat16, peer, comm, stream));
-        if (sp.n_send > 0) NCCL_CHK(ncclRecv(comb_recv[mb], (size_t)sp.n_send * CFG_D, ncclBfloat16, peer, comm, stream));
+        for (int peer = 0; peer < CFG_EP; ++peer) {{
+            if (peer == rank) continue;
+            if (sp.recv_cnt_peer[peer] > 0) {{
+                NCCL_CHK(ncclSend(
+                    comb_send[mb] + (size_t)sp.recv_off_peer[peer] * CFG_D,
+                    (size_t)sp.recv_cnt_peer[peer] * CFG_D, ncclBfloat16, peer, comm, stream));
+            }}
+            if (sp.send_cnt_peer[peer] > 0) {{
+                NCCL_CHK(ncclRecv(
+                    comb_recv[mb] + (size_t)sp.send_off_peer[peer] * CFG_D,
+                    (size_t)sp.send_cnt_peer[peer] * CFG_D, ncclBfloat16, peer, comm, stream));
+            }}
+        }}
         NCCL_CHK(ncclGroupEnd());
     }}
 
@@ -459,41 +486,36 @@ struct MoERank {{
     }}
 }};
 
-/* Build coupled EP=2 dispatch/combine plans across Rank 0 and Rank 1 for microbatch slot `mb`. */
-static void build_ep2_plan_pair(MoERank& r0, MoERank& r1, int mb, int tok_off, int M_mb, EP2SubPlan& p0, EP2SubPlan& p1) {{
-    MoERank* ranks[2] = {{&r0, &r1}};
-    EP2SubPlan* plans[2] = {{&p0, &p1}};
-    std::vector<int32_t> ids[2];
-    std::vector<float> ws[2];
-    std::vector<int> loc_cnt[2], snd_cnt[2];
+/* Build coupled arbitrary-CFG_EP dispatch/combine plans across ALL CFG_EP ranks for microbatch slot `mb`. */
+static void build_ep_plan_all(MoERank* ranks, int mb, int tok_off, int M_mb, EPSubPlan* plans) {{
+    std::vector<int32_t> ids[CFG_EP];
+    std::vector<float> ws[CFG_EP];
+    // cnt[src_rank][dst_owner][local_expert]
+    std::vector<int> cnt[CFG_EP][CFG_EP];
 
-    for (int r = 0; r < 2; ++r) {{
-        TIMELY_HIP_CHECK(hipSetDevice(ranks[r]->dev));
-        TIMELY_HIP_CHECK(hipMemsetAsync(ranks[r]->d_exp_counts, 0, CFG_E * 4, ranks[r]->s_comp));
-        hipLaunchKernelGGL(timely_moe_topk_route_bf16, dim3(M_mb), dim3(1), 0, ranks[r]->s_comp,
-            ranks[r]->router_logits + (size_t)tok_off * CFG_E,
-            ranks[r]->d_topk_ids, ranks[r]->d_topk_w[mb], ranks[r]->d_exp_counts, M_mb, CFG_E, CFG_TOPK);
-        TIMELY_HIP_CHECK(hipStreamSynchronize(ranks[r]->s_comp));
+    for (int r = 0; r < CFG_EP; ++r) {{
+        TIMELY_HIP_CHECK(hipSetDevice(ranks[r].dev));
+        TIMELY_HIP_CHECK(hipMemsetAsync(ranks[r].d_exp_counts, 0, CFG_E * 4, ranks[r].s_comp));
+        hipLaunchKernelGGL(timely_moe_topk_route_bf16, dim3(M_mb), dim3(1), 0, ranks[r].s_comp,
+            ranks[r].router_logits + (size_t)tok_off * CFG_E,
+            ranks[r].d_topk_ids, ranks[r].d_topk_w[mb], ranks[r].d_exp_counts, M_mb, CFG_E, CFG_TOPK);
+        TIMELY_HIP_CHECK(hipStreamSynchronize(ranks[r].s_comp));
         ids[r].resize((size_t)M_mb * CFG_TOPK);
         ws[r].resize((size_t)M_mb * CFG_TOPK);
-        TIMELY_HIP_CHECK(hipMemcpy(ids[r].data(), ranks[r]->d_topk_ids, ids[r].size() * 4, hipMemcpyDeviceToHost));
-        TIMELY_HIP_CHECK(hipMemcpy(ws[r].data(), ranks[r]->d_topk_w[mb], ws[r].size() * 4, hipMemcpyDeviceToHost));
+        TIMELY_HIP_CHECK(hipMemcpy(ids[r].data(), ranks[r].d_topk_ids, ids[r].size() * 4, hipMemcpyDeviceToHost));
+        TIMELY_HIP_CHECK(hipMemcpy(ws[r].data(), ranks[r].d_topk_w[mb], ws[r].size() * 4, hipMemcpyDeviceToHost));
 
-        loc_cnt[r].assign(CFG_LOCAL_E, 0);
-        snd_cnt[r].assign(CFG_LOCAL_E, 0);
-        int e_start = r * CFG_LOCAL_E;
+        for (int dst = 0; dst < CFG_EP; ++dst) cnt[r][dst].assign(CFG_LOCAL_E, 0);
         for (int i = 0; i < M_mb * CFG_TOPK; ++i) {{
             int e = ids[r][i];
-            if (e >= e_start && e < e_start + CFG_LOCAL_E) loc_cnt[r][e - e_start]++;
-            else snd_cnt[r][e - (1 - r) * CFG_LOCAL_E]++;
+            int owner = e / CFG_LOCAL_E;
+            int le = e % CFG_LOCAL_E;
+            cnt[r][owner][le]++;
         }}
     }}
 
-    for (int r = 0; r < 2; ++r) {{
-        int peer = 1 - r;
-        int e_start = r * CFG_LOCAL_E;
-        int pe_start = peer * CFG_LOCAL_E;
-        auto& pl = *plans[r];
+    for (int r = 0; r < CFG_EP; ++r) {{
+        auto& pl = plans[r];
         pl.tok_off = tok_off;
         pl.M_mb = M_mb;
         pl.h_topk_ids = ids[r];
@@ -503,16 +525,13 @@ static void build_ep2_plan_pair(MoERank& r0, MoERank& r1, int mb, int tok_off, i
         pl.sorted_experts.clear();
 
         int min_e = 1 << 30, max_e = 0, act_e = 0;
-        int n_loc = 0, n_snd = 0, n_rcv = 0;
-        std::vector<int> snd_off(CFG_LOCAL_E + 1, 0);
+        int n_loc = 0;
         for (int le = 0; le < CFG_LOCAL_E; ++le) {{
-            int c = loc_cnt[r][le] + snd_cnt[peer][le];
+            int c = 0;
+            for (int src = 0; src < CFG_EP; ++src) c += cnt[src][r][le];
             pl.exp_cnt[le] = c;
             pl.exp_off[le + 1] = pl.exp_off[le] + c;
-            snd_off[le + 1] = snd_off[le] + snd_cnt[r][le];
-            n_loc += loc_cnt[r][le];
-            n_snd += snd_cnt[r][le];
-            n_rcv += snd_cnt[peer][le];
+            n_loc += cnt[r][r][le];
             if (c > 0) {{
                 min_e = std::min(min_e, c); max_e = std::max(max_e, c); ++act_e;
                 pl.sorted_experts.push_back(le);
@@ -520,6 +539,24 @@ static void build_ep2_plan_pair(MoERank& r0, MoERank& r1, int mb, int tok_off, i
         }}
         std::sort(pl.sorted_experts.begin(), pl.sorted_experts.end(),
                   [&](int a, int b) {{ return pl.exp_cnt[a] > pl.exp_cnt[b]; }});
+
+        pl.send_off_peer[0] = 0;
+        pl.recv_off_peer[0] = 0;
+        for (int p = 0; p < CFG_EP; ++p) {{
+            int sc = 0, rc = 0;
+            if (p != r) {{
+                for (int le = 0; le < CFG_LOCAL_E; ++le) {{
+                    sc += cnt[r][p][le];
+                    rc += cnt[p][r][le];
+                }}
+            }}
+            pl.send_cnt_peer[p] = sc;
+            pl.recv_cnt_peer[p] = rc;
+            pl.send_off_peer[p + 1] = pl.send_off_peer[p] + sc;
+            pl.recv_off_peer[p + 1] = pl.recv_off_peer[p] + rc;
+        }}
+        int n_snd = pl.send_off_peer[CFG_EP];
+        int n_rcv = pl.recv_off_peer[CFG_EP];
         pl.n_local = n_loc; pl.n_send = n_snd; pl.n_recv = n_rcv;
         pl.total_pairs = pl.exp_off[CFG_LOCAL_E];
         pl.min_e = (act_e > 0) ? min_e : 0;
@@ -527,73 +564,102 @@ static void build_ep2_plan_pair(MoERank& r0, MoERank& r1, int mb, int tok_off, i
         double mean_e = (double)pl.total_pairs / std::max(1, act_e);
         pl.skew = (mean_e > 0.0) ? ((double)max_e / mean_e) : 1.0;
 
-        // Build exact scatter/gather index maps
+        // Build exact scatter/gather index maps across all CFG_EP peers (ZERO OOB!)
         std::vector<int32_t> loc_src(std::max(1, n_loc), 0), loc_dst(std::max(1, n_loc), 0);
         std::vector<int32_t> snd_src(std::max(1, n_snd), 0);
         std::vector<int32_t> rcv_dst(std::max(1, n_rcv), 0);
         std::vector<int32_t> tok_to_loc(M_mb * CFG_TOPK, -1), tok_to_rem(M_mb * CFG_TOPK, -1);
 
-        std::vector<int> loc_cur(CFG_LOCAL_E, 0), snd_cur = snd_off;
+        std::vector<int> loc_cur(CFG_LOCAL_E, 0);
+        std::vector<int> snd_cur[CFG_EP];
+        for (int p = 0; p < CFG_EP; ++p) {{
+            snd_cur[p].assign(CFG_LOCAL_E, 0);
+            int cur = pl.send_off_peer[p];
+            for (int le = 0; le < CFG_LOCAL_E; ++le) {{
+                snd_cur[p][le] = cur;
+                cur += (p == r) ? 0 : cnt[r][p][le];
+            }}
+        }}
         int loc_idx = 0;
         for (int t = 0; t < M_mb; ++t) {{
             for (int k = 0; k < CFG_TOPK; ++k) {{
                 int e = ids[r][t * CFG_TOPK + k];
-                if (e >= e_start && e < e_start + CFG_LOCAL_E) {{
-                    int le = e - e_start;
+                int owner = e / CFG_LOCAL_E;
+                int le = e % CFG_LOCAL_E;
+                if (owner == r) {{
                     int row = pl.exp_off[le] + (loc_cur[le]++);
                     loc_src[loc_idx] = t;
                     loc_dst[loc_idx] = row;
                     ++loc_idx;
                     tok_to_loc[t * CFG_TOPK + k] = row;
                 }} else {{
-                    int pe = e - pe_start;
-                    int spos = snd_cur[pe]++;
+                    int spos = snd_cur[owner][le]++;
                     snd_src[spos] = t;
                     tok_to_rem[t * CFG_TOPK + k] = spos;
                 }}
             }}
         }}
-        // Peer's send_buf arrives in le = 0..63 order; map each incoming row into [exp_off[le]+loc_cnt[le] ..)
-        int rpos = 0;
-        for (int le = 0; le < CFG_LOCAL_E; ++le) {{
-            int base = pl.exp_off[le] + loc_cnt[r][le];
-            for (int j = 0; j < snd_cnt[peer][le]; ++j) {{
-                rcv_dst[rpos++] = base + j;
+        // Each peer `src != r` sends its slice `[recv_off_peer[src]..)` in le = 0..CFG_LOCAL_E-1 order
+        std::vector<int> exp_fill_cur(CFG_LOCAL_E, 0);
+        for (int le = 0; le < CFG_LOCAL_E; ++le) exp_fill_cur[le] = pl.exp_off[le] + cnt[r][r][le];
+        for (int src = 0; src < CFG_EP; ++src) {{
+            if (src == r) continue;
+            int rpos = pl.recv_off_peer[src];
+            for (int le = 0; le < CFG_LOCAL_E; ++le) {{
+                for (int j = 0; j < cnt[src][r][le]; ++j) {{
+                    rcv_dst[rpos++] = exp_fill_cur[le]++;
+                }}
             }}
         }}
 
-        TIMELY_HIP_CHECK(hipSetDevice(ranks[r]->dev));
+        TIMELY_HIP_CHECK(hipSetDevice(ranks[r].dev));
         if (n_loc > 0) {{
-            TIMELY_HIP_CHECK(hipMemcpy(ranks[r]->d_loc_src[mb], loc_src.data(), n_loc * 4, hipMemcpyHostToDevice));
-            TIMELY_HIP_CHECK(hipMemcpy(ranks[r]->d_loc_dst[mb], loc_dst.data(), n_loc * 4, hipMemcpyHostToDevice));
+            TIMELY_HIP_CHECK(hipMemcpy(ranks[r].d_loc_src[mb], loc_src.data(), n_loc * 4, hipMemcpyHostToDevice));
+            TIMELY_HIP_CHECK(hipMemcpy(ranks[r].d_loc_dst[mb], loc_dst.data(), n_loc * 4, hipMemcpyHostToDevice));
         }}
         if (n_snd > 0) {{
-            TIMELY_HIP_CHECK(hipMemcpy(ranks[r]->d_snd_src[mb], snd_src.data(), n_snd * 4, hipMemcpyHostToDevice));
+            TIMELY_HIP_CHECK(hipMemcpy(ranks[r].d_snd_src[mb], snd_src.data(), n_snd * 4, hipMemcpyHostToDevice));
         }}
         if (n_rcv > 0) {{
-            TIMELY_HIP_CHECK(hipMemcpy(ranks[r]->d_rcv_dst[mb], rcv_dst.data(), n_rcv * 4, hipMemcpyHostToDevice));
+            TIMELY_HIP_CHECK(hipMemcpy(ranks[r].d_rcv_dst[mb], rcv_dst.data(), n_rcv * 4, hipMemcpyHostToDevice));
         }}
-        TIMELY_HIP_CHECK(hipMemcpy(ranks[r]->d_tok_to_local[mb], tok_to_loc.data(), tok_to_loc.size() * 4, hipMemcpyHostToDevice));
-        TIMELY_HIP_CHECK(hipMemcpy(ranks[r]->d_tok_to_remote[mb], tok_to_rem.data(), tok_to_rem.size() * 4, hipMemcpyHostToDevice));
+        TIMELY_HIP_CHECK(hipMemcpy(ranks[r].d_tok_to_local[mb], tok_to_loc.data(), tok_to_loc.size() * 4, hipMemcpyHostToDevice));
+        TIMELY_HIP_CHECK(hipMemcpy(ranks[r].d_tok_to_remote[mb], tok_to_rem.data(), tok_to_rem.size() * 4, hipMemcpyHostToDevice));
     }}
 }}
 
 struct TimelyMoEHandle {{
-    int devs[2] = {{2, 3}};
-    ncclComm_t comms[2] = {{nullptr, nullptr}};
-    MoERank ranks[2];
+    int devs[CFG_EP] = {{0}};
+    ncclComm_t comms[CFG_EP] = {{nullptr}};
+    MoERank ranks[CFG_EP];
 }};
 
 extern "C" {{
 
-TimelyMoEHandle* timely_moe_create(int dev0, int dev1, int comm_cus) {{
+TimelyMoEHandle* timely_moe_create_n(const int* dev_ids, int ndev, int comm_cus) {{
+    if (!dev_ids || ndev != CFG_EP) return nullptr;
     auto* h = new TimelyMoEHandle();
-    h->devs[0] = dev0; h->devs[1] = dev1;
-    NCCL_CHK(ncclCommInitAll(h->comms, 2, h->devs));
-    std::thread t0([&]() {{ h->ranks[0].init(0, dev0, h->comms[0], comm_cus); }});
-    std::thread t1([&]() {{ h->ranks[1].init(1, dev1, h->comms[1], comm_cus); }});
-    t0.join(); t1.join();
+    for (int r = 0; r < CFG_EP; ++r) h->devs[r] = dev_ids[r];
+    if constexpr (CFG_EP > 1) {{
+        NCCL_CHK(ncclCommInitAll(h->comms, CFG_EP, h->devs));
+    }}
+    std::vector<std::thread> ths;
+    ths.reserve(CFG_EP);
+    for (int r = 0; r < CFG_EP; ++r) {{
+        ths.emplace_back([&, r]() {{ h->ranks[r].init(r, h->devs[r], h->comms[r], comm_cus); }});
+    }}
+    for (auto& th : ths) th.join();
     return h;
+}}
+
+TimelyMoEHandle* timely_moe_create(int dev0, int dev1, int comm_cus) {{
+    int dev_ids[CFG_EP];
+    dev_ids[0] = dev0;
+    if constexpr (CFG_EP > 1) dev_ids[1] = dev1;
+    if constexpr (CFG_EP > 2) {{
+        for (int r = 2; r < CFG_EP; ++r) dev_ids[r] = r;
+    }}
+    return timely_moe_create_n(dev_ids, CFG_EP, comm_cus);
 }}
 
 void timely_moe_destroy(TimelyMoEHandle* h) {{ delete h; }}
@@ -606,7 +672,7 @@ void timely_moe_repartition_cus(TimelyMoEHandle* h, int comm_cus) {{
     if (!h) return;
     int cc = std::max(4, std::min(CFG_TOTAL_CUS - 8, comm_cus));
     int comp_c = CFG_TOTAL_CUS - cc;
-    for (int r = 0; r < 2; ++r) {{
+    for (int r = 0; r < CFG_EP; ++r) {{
         TIMELY_HIP_CHECK(hipSetDevice(h->devs[r]));
         TIMELY_HIP_CHECK(hipDeviceSynchronize());
         if (h->ranks[r].s_comp) hipStreamDestroy(h->ranks[r].s_comp);
@@ -639,34 +705,38 @@ static inline float moe_f32_round_bf16(float f) {{
     return out;
 }}
 
-/* Round 3 Audit P0-1: Independent Full-128-Expert CPU Reference Verification!
- * Computes exact FP32 Top-8 MoE FFN summing ALL 128 experts (Rank 0 + Rank 1 weights) on CPU
- * for BOTH Rank 0 and Rank 1 tokens, and checks serial, bucketed, and staggered NB=2 against it! */
+/* Round 3 Audit P0-1 & FV-Round 10: Independent Full-CFG_E-Expert CPU Reference Verification across ALL CFG_EP ranks! */
 void timely_moe_verify_parity(
     TimelyMoEHandle* h, int M,
     double* out_diff_serial_vs_ref128,
     double* out_diff_bucketed_vs_ref128,
     double* out_diff_nb2_vs_ref128
 ) {{
-    EP2SubPlan p0_full, p1_full, p0_mb0, p1_mb0, p0_mb1, p1_mb1;
-    build_ep2_plan_pair(h->ranks[0], h->ranks[1], 0, 0, M, p0_full, p1_full);
+    EPSubPlan p_full[CFG_EP], p_mb0[CFG_EP], p_mb1[CFG_EP];
+    build_ep_plan_all(h->ranks, 0, 0, M, p_full);
 
     auto run_and_fetch = [&](int mode) -> std::vector<std::vector<float>> {{
         if (mode == 2) {{
             int m0 = M / 2, m1 = M - m0;
-            build_ep2_plan_pair(h->ranks[0], h->ranks[1], 0, 0, m0, p0_mb0, p1_mb0);
-            build_ep2_plan_pair(h->ranks[0], h->ranks[1], 1, m0, m1, p0_mb1, p1_mb1);
-            std::thread a([&]() {{ h->ranks[0].exec_layers(2, 1, p0_mb0, p0_mb1); }});
-            std::thread b([&]() {{ h->ranks[1].exec_layers(2, 1, p1_mb0, p1_mb1); }});
-            a.join(); b.join();
+            build_ep_plan_all(h->ranks, 0, 0, m0, p_mb0);
+            build_ep_plan_all(h->ranks, 1, m0, m1, p_mb1);
+            std::vector<std::thread> ths;
+            ths.reserve(CFG_EP);
+            for (int r = 0; r < CFG_EP; ++r) {{
+                ths.emplace_back([&, r]() {{ h->ranks[r].exec_layers(2, 1, p_mb0[r], p_mb1[r]); }});
+            }}
+            for (auto& th : ths) th.join();
         }} else {{
-            build_ep2_plan_pair(h->ranks[0], h->ranks[1], 0, 0, M, p0_full, p1_full);
-            std::thread a([&]() {{ h->ranks[0].exec_layers(mode, 1, p0_full, p0_full); }});
-            std::thread b([&]() {{ h->ranks[1].exec_layers(mode, 1, p1_full, p1_full); }});
-            a.join(); b.join();
+            build_ep_plan_all(h->ranks, 0, 0, M, p_full);
+            std::vector<std::thread> ths;
+            ths.reserve(CFG_EP);
+            for (int r = 0; r < CFG_EP; ++r) {{
+                ths.emplace_back([&, r]() {{ h->ranks[r].exec_layers(mode, 1, p_full[r], p_full[r]); }});
+            }}
+            for (auto& th : ths) th.join();
         }}
-        std::vector<std::vector<float>> res(2, std::vector<float>((size_t)M * CFG_D));
-        for (int r = 0; r < 2; ++r) {{
+        std::vector<std::vector<float>> res(CFG_EP, std::vector<float>((size_t)M * CFG_D));
+        for (int r = 0; r < CFG_EP; ++r) {{
             std::vector<hip_bfloat16> hb((size_t)M * CFG_D);
             TIMELY_HIP_CHECK(hipSetDevice(h->devs[r]));
             TIMELY_HIP_CHECK(hipMemcpy(hb.data(), h->ranks[r].comb_out, hb.size() * 2, hipMemcpyDeviceToHost));
@@ -679,11 +749,11 @@ void timely_moe_verify_parity(
     auto g_bkt = run_and_fetch(1);
     auto g_nb2 = run_and_fetch(2);
 
-    // Fetch ALL 128 experts (slab 0 from Rank 0 and Rank 1) + both ranks' act_o to CPU
+    // Fetch ALL CFG_E experts (slab 0 across all CFG_EP ranks) + all ranks' act_o to CPU
     size_t gu_e = (size_t)CFG_LOCAL_E * 2 * CFG_I * CFG_D;
     size_t dn_e = (size_t)CFG_LOCAL_E * CFG_D * CFG_I;
-    std::vector<hip_bfloat16> wgu_all[2], wdn_all[2], act_o_all[2];
-    for (int r = 0; r < 2; ++r) {{
+    std::vector<hip_bfloat16> wgu_all[CFG_EP], wdn_all[CFG_EP], act_o_all[CFG_EP];
+    for (int r = 0; r < CFG_EP; ++r) {{
         wgu_all[r].resize(gu_e); wdn_all[r].resize(dn_e); act_o_all[r].resize((size_t)M * CFG_D);
         TIMELY_HIP_CHECK(hipSetDevice(h->devs[r]));
         TIMELY_HIP_CHECK(hipMemcpy(wgu_all[r].data(), h->ranks[r].w_gu_slabs[0], gu_e * 2, hipMemcpyDeviceToHost));
@@ -691,19 +761,17 @@ void timely_moe_verify_parity(
         TIMELY_HIP_CHECK(hipMemcpy(act_o_all[r].data(), h->ranks[r].act_o, act_o_all[r].size() * 2, hipMemcpyDeviceToHost));
     }}
 
-    // Verify independent CPU Full-128-Expert Top-8 reference across first 8 tokens of BOTH ranks
-    // (including both local AND remote peer experts in every single token!)
-    const EP2SubPlan* plans_full[2] = {{&p0_full, &p1_full}};
+    // Verify independent CPU Full-CFG_E-Expert Top-K reference across first 8 tokens of ALL CFG_EP ranks
     int check_toks = std::min(M, 8);
     double d_ser = 0.0, d_bkt = 0.0, d_nb2 = 0.0;
     std::vector<float> gu(2 * CFG_I), act(CFG_I), ref_row(CFG_D);
-    for (int r = 0; r < 2; ++r) {{
+    for (int r = 0; r < CFG_EP; ++r) {{
         for (int t = 0; t < check_toks; ++t) {{
             std::fill(ref_row.begin(), ref_row.end(), 0.0f);
             const hip_bfloat16* x = act_o_all[r].data() + (size_t)t * CFG_D;
             for (int k = 0; k < CFG_TOPK; ++k) {{
-                int e = plans_full[r]->h_topk_ids[t * CFG_TOPK + k];
-                float w = plans_full[r]->h_topk_w[t * CFG_TOPK + k];
+                int e = p_full[r].h_topk_ids[t * CFG_TOPK + k];
+                float w = p_full[r].h_topk_w[t * CFG_TOPK + k];
                 int owner = e / CFG_LOCAL_E;
                 int le = e % CFG_LOCAL_E;
                 const hip_bfloat16* Wgu = wgu_all[owner].data() + (size_t)le * 2 * CFG_I * CFG_D;
@@ -736,8 +804,8 @@ void timely_moe_verify_parity(
             }}
         }}
     }}
-    // Also verify ALL M tokens across both ranks match between serial, bucketed, and NB=2!
-    for (int r = 0; r < 2; ++r) {{
+    // Also verify ALL M tokens across all ranks match between serial, bucketed, and NB=2!
+    for (int r = 0; r < CFG_EP; ++r) {{
         for (size_t i = 0; i < g_ser[r].size(); ++i) {{
             d_bkt = std::max(d_bkt, (double)std::fabs(g_ser[r][i] - g_bkt[r][i]));
             d_nb2 = std::max(d_nb2, (double)std::fabs(g_ser[r][i] - g_nb2[r][i]));
@@ -751,29 +819,37 @@ void timely_moe_verify_parity(
 double timely_moe_bench_step(
     TimelyMoEHandle* h, int M, int mode, int* out_min_e, int* out_max_e, double* out_skew
 ) {{
-    EP2SubPlan p0_a, p1_a, p0_b, p1_b;
+    EPSubPlan p_a[CFG_EP], p_b[CFG_EP];
     if (mode == 2) {{
         int m0 = M / 2, m1 = M - m0;
-        build_ep2_plan_pair(h->ranks[0], h->ranks[1], 0, 0, m0, p0_a, p1_a);
-        build_ep2_plan_pair(h->ranks[0], h->ranks[1], 1, m0, m1, p0_b, p1_b);
-        *out_min_e = p0_a.min_e + p0_b.min_e;
-        *out_max_e = p0_a.max_e + p0_b.max_e;
-        *out_skew = 0.5 * (p0_a.skew + p0_b.skew);
+        build_ep_plan_all(h->ranks, 0, 0, m0, p_a);
+        build_ep_plan_all(h->ranks, 1, m0, m1, p_b);
+        *out_min_e = p_a[0].min_e + p_b[0].min_e;
+        *out_max_e = p_a[0].max_e + p_b[0].max_e;
+        *out_skew = 0.5 * (p_a[0].skew + p_b[0].skew);
     }} else {{
-        build_ep2_plan_pair(h->ranks[0], h->ranks[1], 0, 0, M, p0_a, p1_a);
-        p0_b = p0_a; p1_b = p1_a;
-        *out_min_e = p0_a.min_e; *out_max_e = p0_a.max_e; *out_skew = p0_a.skew;
+        build_ep_plan_all(h->ranks, 0, 0, M, p_a);
+        for (int r = 0; r < CFG_EP; ++r) p_b[r] = p_a[r];
+        *out_min_e = p_a[0].min_e; *out_max_e = p_a[0].max_e; *out_skew = p_a[0].skew;
     }}
     // Warmup
-    std::thread w0([&]() {{ h->ranks[0].exec_layers(mode, CFG_L, p0_a, p0_b); }});
-    std::thread w1([&]() {{ h->ranks[1].exec_layers(mode, CFG_L, p1_a, p1_b); }});
-    w0.join(); w1.join();
+    {{
+        std::vector<std::thread> ths;
+        ths.reserve(CFG_EP);
+        for (int r = 0; r < CFG_EP; ++r) {{
+            ths.emplace_back([&, r]() {{ h->ranks[r].exec_layers(mode, CFG_L, p_a[r], p_b[r]); }});
+        }}
+        for (auto& th : ths) th.join();
+    }}
     int iters = 3;
     double t0 = now_us();
     for (int it = 0; it < iters; ++it) {{
-        std::thread a([&]() {{ h->ranks[0].exec_layers(mode, CFG_L, p0_a, p0_b); }});
-        std::thread b([&]() {{ h->ranks[1].exec_layers(mode, CFG_L, p1_a, p1_b); }});
-        a.join(); b.join();
+        std::vector<std::thread> ths;
+        ths.reserve(CFG_EP);
+        for (int r = 0; r < CFG_EP; ++r) {{
+            ths.emplace_back([&, r]() {{ h->ranks[r].exec_layers(mode, CFG_L, p_a[r], p_b[r]); }});
+        }}
+        for (auto& th : ths) th.join();
     }}
     return (now_us() - t0) / (1000.0 * iters);
 }}

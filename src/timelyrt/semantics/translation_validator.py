@@ -843,6 +843,22 @@ def check_affine_and_placement(
                     f"expected `E // ep = {E_moe} // {ep} = {expected_loc_e}`"
                 )
 
+        # 1c. FV-Round 10: Static function-body check for MoE EP rank-array parameterization (no hardcoded [2]!)
+        if host_ir.model_arch == "qwen3_moe" and "TimelyMoEHandle" in code:
+            if not re.search(r"\bMoERank\s+ranks\s*\[\s*CFG_EP\s*\]", code):
+                errors.append(
+                    "[PlacementTypeError] MoE C++ body must declare `MoERank ranks[CFG_EP]` (missing CFG_EP parameterization)"
+                )
+            for bad_pat, desc in (
+                (r"\bMoERank\s+ranks\s*\[\s*2\s*\]", "hardcoded `MoERank ranks[2]`"),
+                (r"\bwgu_all\s*\[\s*2\s*\]", "hardcoded `wgu_all[2]`"),
+                (r"\bpeer\s*=\s*1\s*-\s*(?:rank|r)\b", "hardcoded 2-rank `peer = 1 - rank`"),
+            ):
+                if re.search(bad_pat, code):
+                    errors.append(
+                        f"[PlacementTypeError] MoE C++ runtime body contains {desc}; must parameterize over `CFG_EP`"
+                    )
+
         # 2. Affine GEMM stride check (catches R-14: feeding strided act_qkv directly to w_o with K=Hq*Dh!)
         if re.search(
             r"gemm_bf16_nt\([^;]*?CFG_HQ\s*\*\s*CFG_DH\s*,\s*act_qkv\b",
@@ -1002,6 +1018,18 @@ def validate_translation(
                 errors.append(
                     f"[DimensionLoweringError] Emitted Hybrid HIP `{found_name} = {found_val}` != "
                     f"L1 AST constant `{l1_key} = {expected_val}`"
+                )
+
+        # FV-Round 10: Static kernel-body check forbidding hardcoded Qwen3.5-27B magic numbers in Hybrid HIP kernels!
+        for bad_hip_pat, desc in (
+            (r"\brow\s*\[\s*(?:2048|4096)\b", "hardcoded `row[2048/4096]` QKV offset (must use HKRN_HK_LIN*HKRN_DK_LIN)"),
+            (r"\bconv_w\s*\[\s*c\s*\*\s*4\b", "hardcoded `conv_w[c * 4]` stride (must use HKRN_CONV_K)"),
+            (r"\*\s*128\s*\*\s*128\b", "hardcoded `* 128 * 128` recurrent state stride (must use HKRN_DK_LIN * HKRN_DV_LIN)"),
+            (r"__shared__\s+float\s+sq\s*\[\s*128\s*\]", "hardcoded `__shared__ float sq[128]` (must use HKRN_DK_LIN)"),
+        ):
+            if re.search(bad_hip_pat, hip_clean):
+                errors.append(
+                    f"[AffineStrideError] Hybrid HIP kernel body contains {desc}"
                 )
 
     # 2. EUF Symbolic Term-Graph Equivalence (for single-DCU dense / arbitrary @timely.func C++20 lowering)

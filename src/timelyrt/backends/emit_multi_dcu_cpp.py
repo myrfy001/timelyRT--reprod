@@ -569,8 +569,10 @@ TimelyTP2Handle* timely_tp_create_n(const char* model_dir, const int* dev_ids, i
 TimelyTP2Handle* timely_tp2_create(const char* model_dir, int dev0, int dev1) {{
     int dev_ids[CFG_TP];
     dev_ids[0] = dev0;
-    if (CFG_TP > 1) dev_ids[1] = dev1;
-    for (int r = 2; r < CFG_TP; ++r) dev_ids[r] = r;
+    if constexpr (CFG_TP > 1) dev_ids[1] = dev1;
+    if constexpr (CFG_TP > 2) {{
+        for (int r = 2; r < CFG_TP; ++r) dev_ids[r] = r;
+    }}
     return timely_tp_create_n(model_dir, dev_ids, CFG_TP);
 }}
 

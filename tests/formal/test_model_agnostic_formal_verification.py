@@ -1320,8 +1320,16 @@ def tp_overlap(X, w, K, V, *, NB=2, II=1):
         moe_cpp = Path(res_moe.emitted_files["host_cpp"]).read_text(encoding="utf-8")
         for decl in ("static constexpr int CFG_L = 12;", "static constexpr int CFG_E = 32;", "static constexpr int CFG_TOPK = 4;", "static constexpr int CFG_EP = 4;", "static constexpr int CFG_LOCAL_E = CFG_E / CFG_EP;"):
             assert decl in moe_cpp, f"Missing MoE lowered decl '{decl}'"
+        # FV-Round 10: Verify MoE function bodies are parameterized over CFG_EP (zero hardcoded 2-rank arrays!)
+        assert "MoERank ranks[CFG_EP];" in moe_cpp
+        assert "wgu_all[CFG_EP]" in moe_cpp
+        assert "MoERank ranks[2]" not in moe_cpp and "peer = 1 - rank" not in moe_cpp
+        # Also verify EP=1 single-DCU MoE compiles cleanly with CFG_EP = 1!
+        res_moe1 = compile_specs([moe_f, cb_flow, hw_1x], td_p / "out_moe1", module_name="custom_moe_ep1", validate_ir=True)
+        assert res_moe1.ok, f"CustomMoE-12L EP=1 failed: {res_moe1.errors}"
+        assert "static constexpr int CFG_EP = 1;" in Path(res_moe1.emitted_files["host_cpp"]).read_text(encoding="utf-8")
 
-        # Negative controls for MoE CFG_E, CFG_TOPK, CFG_EP, CFG_LOCAL_E
+        # Negative controls for MoE CFG_E, CFG_TOPK, CFG_EP, CFG_LOCAL_E & function-body ranks[2]
         l1_m = parse_files([moe_f, cb_flow, hw_4x], module_name="neg_moe")
         l2_m, hir_m, _, _ = run_optimization_pipeline(l1_m, check_module(l1_m))
         tv_m_e = validate_translation(l1_m, l2_m, hir_m, emitted_cpp=moe_cpp.replace("CFG_E = 32;", "CFG_E = 128;", 1))
@@ -1332,6 +1340,10 @@ def tp_overlap(X, w, K, V, *, NB=2, II=1):
         assert not tv_m_ep.ok and any("PlacementTypeError" in e for e in tv_m_ep.errors), f"Missed CFG_EP tamper: {tv_m_ep}"
         tv_m_le = validate_translation(l1_m, l2_m, hir_m, emitted_cpp=moe_cpp.replace("CFG_LOCAL_E = CFG_E / CFG_EP;", "CFG_LOCAL_E = CFG_E / 2;", 1))
         assert not tv_m_le.ok and any("PlacementTypeError" in e for e in tv_m_le.errors), f"Missed CFG_LOCAL_E tamper: {tv_m_le}"
+        tv_m_body = validate_translation(l1_m, l2_m, hir_m, emitted_cpp=moe_cpp.replace("MoERank ranks[CFG_EP];", "MoERank ranks[2];", 1))
+        assert not tv_m_body.ok and any("PlacementTypeError" in e for e in tv_m_body.errors), f"Missed MoERank ranks[2] tamper: {tv_m_body}"
+        tv_m_wgu = validate_translation(l1_m, l2_m, hir_m, emitted_cpp=moe_cpp.replace("wgu_all[CFG_EP]", "wgu_all[2]", 1))
+        assert not tv_m_wgu.ok and any("PlacementTypeError" in e for e in tv_m_wgu.errors), f"Missed wgu_all[2] tamper: {tv_m_wgu}"
 
         # Non-divisible NUM_EXPERTS=30 on EP=4 must fail compile_specs with PlacementTypeError
         bad_moe_f = td_p / "bad_moe_div.py"
@@ -1348,6 +1360,11 @@ def tp_overlap(X, w, K, V, *, NB=2, II=1):
             assert decl in hyb_cpp, f"Missing Hybrid C++ lowered decl '{decl}'"
         for decl in ("HKRN_HK_LIN = 8;", "HKRN_HV_LIN = 16;", "HKRN_DK_LIN = 64;", "HKRN_DV_LIN = 64;", "HKRN_CONV_K = 3;"):
             assert decl in hyb_hip, f"Missing Hybrid HIP kernel lowered decl '{decl}'"
+        # FV-Round 10: Verify Hybrid HIP kernel bodies use HKRN_CONV_K / HKRN_DK_LIN / HKRN_DV_LIN (ZERO magic 4/128/2048/4096!)
+        assert "HKRN_CONV_K" in hyb_hip and "conv_w[c * 4" not in hyb_hip
+        assert "row[2048" not in hyb_hip and "row[4096" not in hyb_hip
+        assert "* 128 * 128" not in hyb_hip and "__shared__ float sq[HKRN_DK_LIN]" in hyb_hip
+        assert "smem[32]" in hyb_hip and "s_qscale, s_kscale, s_yscale" in hyb_hip
 
         l1_h = parse_files([hyb_f, cb_flow, hw_1x], module_name="neg_hyb")
         l2_h, hir_h, _, _ = run_optimization_pipeline(l1_h, check_module(l1_h))
@@ -1355,6 +1372,13 @@ def tp_overlap(X, w, K, V, *, NB=2, II=1):
         assert not tv_h_cpp.ok and any("DimensionLoweringError" in e for e in tv_h_cpp.errors), f"Missed HCFG_HV_LIN tamper: {tv_h_cpp}"
         tv_h_hip = validate_translation(l1_h, l2_h, hir_h, emitted_cpp=hyb_cpp, emitted_hip=hyb_hip.replace("HKRN_CONV_K = 3;", "HKRN_CONV_K = 4;", 1))
         assert not tv_h_hip.ok and any("DimensionLoweringError" in e for e in tv_h_hip.errors), f"Missed HKRN_CONV_K tamper: {tv_h_hip}"
+        # FV-Round 10 negative controls: tampering Hybrid HIP kernel body with magic numbers MUST fail!
+        tv_h_b1 = validate_translation(l1_h, l2_h, hir_h, emitted_cpp=hyb_cpp, emitted_hip=hyb_hip + "\n// test\nfloat _x = row[4096 + dv];\n")
+        assert not tv_h_b1.ok and any("AffineStrideError" in e for e in tv_h_b1.errors), f"Missed row[4096] body tamper: {tv_h_b1}"
+        tv_h_b2 = validate_translation(l1_h, l2_h, hir_h, emitted_cpp=hyb_cpp, emitted_hip=hyb_hip + "\nfloat _y = conv_w[c * 4 + 0];\n")
+        assert not tv_h_b2.ok and any("AffineStrideError" in e for e in tv_h_b2.errors), f"Missed conv_w[c * 4] body tamper: {tv_h_b2}"
+        tv_h_b3 = validate_translation(l1_h, l2_h, hir_h, emitted_cpp=hyb_cpp, emitted_hip=hyb_hip + "\nfloat* _z = rec_state + hv * 128 * 128;\n")
+        assert not tv_h_b3.ok and any("AffineStrideError" in e for e in tv_h_b3.errors), f"Missed * 128 * 128 body tamper: {tv_h_b3}"
 
         # 3. 4-GPU TP=4 (Prime-31L + generic TP flow + k500sm_4x_pcie.py)
         res_tp4 = compile_specs([p31_f, tp_flow_f, hw_4x], td_p / "out_tp4", module_name="prime_31l_tp4", validate_ir=True)
