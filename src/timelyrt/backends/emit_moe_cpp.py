@@ -94,20 +94,6 @@ static constexpr int CFG_USE_GELU = {use_gelu_int};
 
 #define NCCL_CHK(c) do {{ ncclResult_t r=(c); if(r!=ncclSuccess){{fprintf(stderr,"RCCL err %d\\n",(int)r);exit(1);}} }} while(0)
 
-static __global__ void timely_moe_extract_q_bf16(
-    const hip_bfloat16* __restrict__ qkv,
-    hip_bfloat16* __restrict__ q_out,
-    int M, int q_dim, int qkv_dim
-) {{
-    int row = blockIdx.x;
-    if (row >= M) return;
-    const hip_bfloat16* src = qkv + (size_t)row * qkv_dim;
-    hip_bfloat16* dst = q_out + (size_t)row * q_dim;
-    for (int i = threadIdx.x; i < q_dim; i += blockDim.x) {{
-        dst[i] = src[i];
-    }}
-}}
-
 struct EP2SubPlan {{
     int tok_off = 0;
     int M_mb = 0;

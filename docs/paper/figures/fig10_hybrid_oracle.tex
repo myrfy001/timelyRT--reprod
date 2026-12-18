@@ -16,13 +16,13 @@
   label style={font=\sffamily\scriptsize},
   title style={font=\sffamily\scriptsize, yshift=-3pt},
 ]
-\addplot[fill=navy!80, draw=navy] coordinates { (KV,50.24) (Cold,38.32) (Warm,2.94) };
+\addplot[fill=navy!80, draw=navy] coordinates { (KV,50.24) (Cold,23.23) (Warm,2.95) };
 \addplot[fill=tealc!78, draw=tealc] coordinates { (KV,18.82) (Cold,39.21) (Warm,8.44) };
 \legend{TimelyRT 64L C++/HIP, vLLM 0.18.1 (Eager)}
 \node[font=\sffamily\tiny, color=navy, anchor=south, xshift=-4pt] at (axis cs:KV,51.2) {\textbf{50.2K (2.67$\times$)}};
 \node[font=\sffamily\tiny, color=tealc!90!black, anchor=south, xshift=11pt] at (axis cs:KV,19.8) {18.8K};
-\node[font=\sffamily\tiny, color=navy, anchor=south, xshift=-10pt] at (axis cs:Cold,39.2) {3.83s};
-\node[font=\sffamily\tiny, color=tealc!90!black, anchor=south, xshift=11pt] at (axis cs:Cold,40.0) {3.92s};
+\node[font=\sffamily\tiny, color=navy, anchor=south, xshift=-10pt] at (axis cs:Cold,24.2) {2.32s};
+\node[font=\sffamily\tiny, color=tealc!90!black, anchor=south, xshift=11pt] at (axis cs:Cold,40.2) {3.92s};
 \node[font=\sffamily\tiny, color=navy, anchor=south, xshift=-10pt] at (axis cs:Warm,3.8) {\textbf{0.29s}};
 \node[font=\sffamily\tiny, color=tealc!90!black, anchor=south, xshift=11pt] at (axis cs:Warm,9.4) {0.84s};
 \end{axis}
@@ -35,9 +35,9 @@
   symbolic x coords={1x8B,1x0.6B,TP=2,1P1D,MoE},
   xtick=data,
   ymin=0, ymax=152,
-  xlabel={5 个真实部署 (共 27 个实测候选计划)},
+  xlabel={5 个真实部署 (\texttt{auto\_search=True} 无初值偏置)},
   ylabel={相对真机穷举 Oracle 性能 (\%)},
-  title={\textbf{(b) Fig. 14b 编译器程序化代价模型 Oracle 达成率}},
+  title={\textbf{(b) Fig. 14b 无初值偏置代价模型 Oracle 达成率}},
   grid=major, grid style={dashed, gray!25},
   legend style={at={(0.5,0.99)}, anchor=north, legend columns=2, font=\sffamily\tiny, draw=none, fill=none},
   nodes near coords, nodes near coords style={font=\sffamily\tiny, /pgf/number format/fixed, /pgf/number format/precision=0},
@@ -45,8 +45,8 @@
   label style={font=\sffamily\scriptsize},
   title style={font=\sffamily\scriptsize, yshift=-3pt},
 ]
-\addplot[fill=navy!82, draw=navy] coordinates { (1x8B,100.0) (1x0.6B,100.0) (TP=2,100.0) (1P1D,100.0) (MoE,100.0) };
-\addplot[fill=slatec!45, draw=slatec!80] coordinates { (1x8B,42.1) (1x0.6B,35.4) (TP=2,71.0) (1P1D,95.8) (MoE,81.6) };
-\legend{TimelyRT 代价模型 (均值 \textbf{100\%}), 最差搜索候选 (对照)}
+\addplot[fill=navy!82, draw=navy] coordinates { (1x8B,100.0) (1x0.6B,86.8) (TP=2,100.0) (1P1D,100.0) (MoE,100.0) };
+\addplot[fill=slatec!45, draw=slatec!80] coordinates { (1x8B,81.4) (1x0.6B,75.2) (TP=2,71.0) (1P1D,97.7) (MoE,85.6) };
+\legend{TimelyRT 代价模型 (均值 \textbf{97.3\%}), 最差搜索候选 (对照)}
 \end{axis}
 \end{tikzpicture}

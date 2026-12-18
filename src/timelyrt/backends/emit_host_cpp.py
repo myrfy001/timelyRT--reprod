@@ -215,8 +215,11 @@ def _emit_layer_forward_cpp(ir_info: Dict[str, Any]) -> Tuple[str, List[str], Li
                 sym_role[outs[0]] = "v"
 
         elif fused and "rope" in fused and ("k_store" in fused or "v_store" in fused) and qkv_merged:
-            # Inspect exact SSA inputs of k_store/v_store inside `sub_ops` to detect K/V state swaps!
-            k_dst, v_dst = "k_layer", "v_layer"
+            # Inspect exact SSA inputs of k_store/v_store inside `sub_ops` to handle arbitrary
+            # K/V bindings including swaps (`K<-v, V<-k`) AND duplicate-source writes (`V_cache<-k`) (C-1)!
+            k_store_role: Optional[str] = None
+            v_store_role: Optional[str] = None
+            store_ops_in_order: List[Tuple[str, str]] = []
             for sub in sub_ops:
                 sname = sub["op_name"]
                 sins = sub.get("inputs", [])
@@ -233,26 +236,61 @@ def _emit_layer_forward_cpp(ir_info: Dict[str, Any]) -> Tuple[str, List[str], Li
                         sym_role[souts[1]] = "k"
                         ssa_buf[souts[1]] = "act_k_tmp"
                 elif sname == "k_store" and sins:
-                    if sym_role.get(sins[0]) == "v":
-                        k_dst, v_dst = "v_layer", "k_layer"
+                    r_tag = sym_role.get(sins[0], "k")
+                    k_store_role = r_tag
+                    store_ops_in_order.append(("k_store", r_tag))
                 elif sname == "v_store" and sins:
-                    if sym_role.get(sins[0]) == "k":
-                        k_dst, v_dst = "v_layer", "k_layer"
+                    r_tag = sym_role.get(sins[0], "v")
+                    v_store_role = r_tag
+                    store_ops_in_order.append(("v_store", r_tag))
             for o in outs:
                 if sym_role.get(o) == "q":
                     ssa_buf[o] = "act_q"
-            if "q_norm" in fused:
-                lines.append("            // L3 Fused Region: q_norm + k_norm + rope + k_store + v_store")
-                lines.append("            hipLaunchKernelGGL(timely_fused_qk_norm_rope_kv_store_bf16,")
-                lines.append("                dim3(num_tokens, CFG_HQ + CFG_HK), dim3(WF_SIZE), 0, s_compute,")
-                lines.append("                act_qkv, lw.q_norm, lw.k_norm, d_positions, d_slots,")
-                lines.append(f"                act_q, {k_dst}, {v_dst}, num_tokens, CFG_HQ, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, CFG_RMS_EPS, CFG_ROPE_THETA);")
+            standard_bijection = (
+                (k_store_role == "k" and v_store_role == "v")
+                or (k_store_role == "v" and v_store_role == "k")
+            )
+            if standard_bijection:
+                k_dst, v_dst = ("k_layer", "v_layer") if k_store_role == "k" else ("v_layer", "k_layer")
+                if "q_norm" in fused:
+                    lines.append("            // L3 Fused Region: q_norm + k_norm + rope + k_store + v_store")
+                    lines.append("            hipLaunchKernelGGL(timely_fused_qk_norm_rope_kv_store_bf16,")
+                    lines.append("                dim3(num_tokens, CFG_HQ + CFG_HK), dim3(WF_SIZE), 0, s_compute,")
+                    lines.append("                act_qkv, lw.q_norm, lw.k_norm, d_positions, d_slots,")
+                    lines.append(f"                act_q, {k_dst}, {v_dst}, num_tokens, CFG_HQ, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, CFG_RMS_EPS, CFG_ROPE_THETA);")
+                else:
+                    lines.append("            // L3 Fused Region (no QK-Norm per user AST): rope + k_store + v_store")
+                    lines.append("            hipLaunchKernelGGL(timely_fused_rope_kv_store_no_qknorm_bf16,")
+                    lines.append("                dim3(num_tokens, CFG_HQ + CFG_HK), dim3(WF_SIZE), 0, s_compute,")
+                    lines.append("                act_qkv, d_positions, d_slots,")
+                    lines.append(f"                act_q, {k_dst}, {v_dst}, num_tokens, CFG_HQ, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, CFG_ROPE_THETA);")
             else:
-                lines.append("            // L3 Fused Region (no QK-Norm per user AST): rope + k_store + v_store")
-                lines.append("            hipLaunchKernelGGL(timely_fused_rope_kv_store_no_qknorm_bf16,")
-                lines.append("                dim3(num_tokens, CFG_HQ + CFG_HK), dim3(WF_SIZE), 0, s_compute,")
-                lines.append("                act_qkv, d_positions, d_slots,")
-                lines.append(f"                act_q, {k_dst}, {v_dst}, num_tokens, CFG_HQ, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, CFG_ROPE_THETA);")
+                # Non-standard KV store pairing (e.g. `store(V_cache, k)` or single-state store):
+                # de-fuse cleanly into head_norm/extract -> rope -> exact per-SSA-source paged store!
+                qw = "lw.q_norm" if "q_norm" in fused else "nullptr"
+                kw = "lw.k_norm" if "k_norm" in fused else "nullptr"
+                lines.append("            // L3 De-fused Region (non-standard KV SSA store binding)")
+                lines.append("            hipLaunchKernelGGL(timely_unfused_head_norm_bf16, dim3(num_tokens, CFG_HQ), dim3(WF_SIZE), 0, s_compute,")
+                lines.append(f"                act_qkv, {qw}, act_q, num_tokens, 0, CFG_HQ, (CFG_HQ + 2 * CFG_HK) * CFG_DH, CFG_DH, CFG_RMS_EPS);")
+                lines.append("            hipLaunchKernelGGL(timely_unfused_head_norm_bf16, dim3(num_tokens, CFG_HK), dim3(WF_SIZE), 0, s_compute,")
+                lines.append(f"                act_qkv, {kw}, act_k_tmp, num_tokens, CFG_HQ, CFG_HK, (CFG_HQ + 2 * CFG_HK) * CFG_DH, CFG_DH, CFG_RMS_EPS);")
+                lines.append("            hipLaunchKernelGGL(timely_unfused_rope_inplace_bf16, dim3(num_tokens, CFG_HQ), dim3(WF_SIZE), 0, s_compute,")
+                lines.append("                act_q, d_positions, num_tokens, CFG_HQ, CFG_DH, CFG_ROPE_THETA);")
+                lines.append("            hipLaunchKernelGGL(timely_unfused_rope_inplace_bf16, dim3(num_tokens, CFG_HK), dim3(WF_SIZE), 0, s_compute,")
+                lines.append("                act_k_tmp, d_positions, num_tokens, CFG_HK, CFG_DH, CFG_ROPE_THETA);")
+                for st_kind, src_role in store_ops_in_order:
+                    if st_kind == "k_store" and src_role == "k":
+                        lines.append("            hipLaunchKernelGGL(timely_unfused_kv_store_bf16, dim3(num_tokens, CFG_HK), dim3(WF_SIZE), 0, s_compute,")
+                        lines.append(f"                act_k_tmp, {v_src_buf}, d_slots, k_layer, v_layer, num_tokens, {v_head_off}, {v_stride}, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, 1);")
+                    elif st_kind == "v_store" and src_role == "k":
+                        lines.append("            hipLaunchKernelGGL(timely_unfused_kv_store_bf16, dim3(num_tokens, CFG_HK), dim3(WF_SIZE), 0, s_compute,")
+                        lines.append(f"                act_k_tmp, {v_src_buf}, d_slots, v_layer, k_layer, num_tokens, {v_head_off}, {v_stride}, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, 1);")
+                    elif st_kind == "k_store" and src_role == "v":
+                        lines.append("            hipLaunchKernelGGL(timely_unfused_kv_store_bf16, dim3(num_tokens, CFG_HK), dim3(WF_SIZE), 0, s_compute,")
+                        lines.append(f"                act_k_tmp, {v_src_buf}, d_slots, v_layer, k_layer, num_tokens, {v_head_off}, {v_stride}, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, 0);")
+                    else:
+                        lines.append("            hipLaunchKernelGGL(timely_unfused_kv_store_bf16, dim3(num_tokens, CFG_HK), dim3(WF_SIZE), 0, s_compute,")
+                        lines.append(f"                act_k_tmp, {v_src_buf}, d_slots, k_layer, v_layer, num_tokens, {v_head_off}, {v_stride}, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, 0);")
 
         elif fused and "q_norm" in fused and "k_norm" in fused and "rope" not in fused:
             lines.append("            // L3 Fused Region (stopped at mid-chain timeof(k)): q_norm + k_norm")
@@ -322,22 +360,27 @@ def _emit_layer_forward_cpp(ir_info: Dict[str, Any]) -> Tuple[str, List[str], Li
 
         elif name == "paged_attn":
             q_b = _buf_of(ins[0], "act_q") if ins else "act_q"
+            # C-1: Bind K/V state buffers directly from L2 `k_state`/`v_state` SSA state reads!
+            k_st_name = str(attrs.get("k_state", "K"))
+            v_st_name = str(attrs.get("v_state", "V"))
+            k_read_buf = "v_layer" if k_st_name.lower().startswith("v") else "k_layer"
+            v_read_buf = "v_layer" if v_st_name.lower().startswith("v") else "k_layer"
             lines.append("            // L3 Attention: Head-First Split-K GQA MMAC Decode + GQA-Shared FlashAttention-2 Causal Prefill")
             lines.append("            if (cur_num_dec_toks > 0) {")
             lines.append("                timely_run_paged_gqa_decode_bf16(")
-            lines.append(f"                    s_compute, {q_b}, k_layer, v_layer, d_block_tables[slot], d_req_idx, d_positions,")
+            lines.append(f"                    s_compute, {q_b}, {k_read_buf}, {v_read_buf}, d_block_tables[slot], d_req_idx, d_positions,")
             lines.append("                    act_attn_out, cur_num_dec_toks, CFG_HQ, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, max_blocks_per_req, sm_scale,")
             lines.append("                    d_splitk_part_o, d_splitk_part_ml, SPLITK_MAX_TOK_SPLITS);")
             lines.append("            }")
             lines.append("            if (cur_num_prefill_segs > 1 && CFG_DH == 128 && CFG_BLOCK_SIZE == 16 && (CFG_HQ == 4 * CFG_HK || CFG_HQ == 2 * CFG_HK)) {")
             lines.append("                timely_run_flash_prefill_gqa_batched_bf16(")
-            lines.append(f"                    s_compute, {q_b}, k_layer, v_layer, d_block_tables[slot], d_prefill_segs, act_attn_out,")
+            lines.append(f"                    s_compute, {q_b}, {k_read_buf}, {v_read_buf}, d_block_tables[slot], d_prefill_segs, act_attn_out,")
             lines.append("                    cur_num_prefill_segs, cur_max_prefill_seg_toks, max_blocks_per_req, CFG_HQ, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, sm_scale);")
             lines.append("            } else {")
             lines.append("                for (int ps = 0; ps < cur_num_prefill_segs; ++ps) {")
             lines.append("                    const auto& seg = cur_prefill_segs[ps];")
             lines.append("                    timely_run_flash_prefill_gqa_bf16(")
-            lines.append(f"                        s_compute, blas, flash_sc, {q_b}, k_layer, v_layer,")
+            lines.append(f"                        s_compute, blas, flash_sc, {q_b}, {k_read_buf}, {v_read_buf},")
             lines.append("                        d_block_tables[slot] + (size_t)seg.req_id * max_blocks_per_req,")
             lines.append("                        act_attn_out, seg.tok_off, seg.num_toks, seg.q_pos_start,")
             lines.append("                        CFG_HQ, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, sm_scale);")

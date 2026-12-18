@@ -10,13 +10,13 @@
 % Row 1: Specs -> L1 -> Checker -> L2
 \node[box, text width=3.1cm] (specs) at (0, 3.1) {\textbf{Timely 模块化规约}\\(56--72 LoC)\\\texttt{@func / State / @flow}\\\texttt{@schedule / @hardware}};
 \node[box, text width=2.8cm] (l1) at (3.7, 3.1) {\textbf{L1 Domain IR}\\纯 Python AST 解析\\逐轴 State 布局 +\\显式逻辑时间 $t$};
-\node[pass, text width=3.4cm] (chk) at (7.6, 3.1) {\textbf{$O(L)$ 静态良构性检查}\\小步操作语义 + 符号时间\\Presburger 切片与租约\\(\textbf{32/32} Bug 检出, 0 误报)};
-\node[pass, text width=3.35cm] (l2) at (11.75, 3.1) {\textbf{L2 统一联合优化 IR}\\AST 算子图 / \texttt{timeof} 融合\\跨流通信交接 / HBM 共规划\\分析代价模型 (\textbf{100\%} Oracle)};
+\node[pass, text width=3.4cm] (chk) at (7.6, 3.1) {\textbf{$O(L)$ 静态检查 + 形式化验证}\\符号时间 / Presburger (\textbf{32/32})\\EUF 翻译验证 + 仿射/Placement};
+\node[pass, text width=3.35cm] (l2) at (11.75, 3.1) {\textbf{L2 统一联合优化 IR}\\真 SSA 融合 / 跨流通信交接\\HBM 共规划 / 无初值偏置搜优\\(5 部署 \textbf{97.35\%} 真机 Oracle)};
 
 % Row 2: L3 Split -> Separate Build Cache
-\node[back, text width=3.55cm] (l3h) at (1.8, 1.30) {\textbf{L3 Host IR (零分配验证)}\\单表 \texttt{PackedStepMeta} (1 H2D)\\KV 水位门控 / 16 档分桶预捕获图};
+\node[back, text width=3.55cm] (l3h) at (1.8, 1.30) {\textbf{L3 Host IR (多态模型检验)}\\单表 \texttt{PackedStepMeta} (1 H2D)\\无墓碑 LRU + 水位门控 + 16 档图};
 \node[back, text width=3.75cm] (l3k) at (7.0, 1.30) {\textbf{L3 Kernel IR (Route-B v2)}\\112.3 TFLOP/s SB-LDS + 融合 \texttt{GateUp+SiLU}\\1 KB 突发 Head-First GQA (\textbf{0} Scratch)};
-\node[back, text width=4.2cm] (cache) at (11.75, 1.30) {\textbf{SHA-256 核函数增量构建桥}\\内核不变 $\Rightarrow$ 复用 \texttt{libtimely\_kernels\_<sha>.so}\\仅 \texttt{g++} 重编纯 C++20 主机 (\textbf{4.53--7.00 s})};
+\node[back, text width=4.2cm] (cache) at (11.75, 1.30) {\textbf{SHA-256 核函数增量构建桥}\\内核不变 $\Rightarrow$ 复用 \texttt{libtimely\_kernels\_<sha>.so}\\仅 \texttt{g++} 重编纯 C++20 主机 (\textbf{4.54--7.66 s})};
 
 % Row 3: Targets & K500SM Runtime
 \node[hw, text width=4.5cm] (hosts) at (2.3, -0.40) {\textbf{多目标独立主机运行时}\\C++20 (\texttt{g++}) / Rust (\texttt{rustc}) / Python\\静态 UTF-8 Stop-String + \texttt{s\_h2d} 重叠};

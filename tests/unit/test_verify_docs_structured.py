@@ -38,9 +38,10 @@ def test_verify_docs_structured_passes_clean_and_rejects_tampered_number_or_rati
             f"Negative control 1 failed to catch tampered cell number: ok={ok1}, errs={errs1}"
         )
 
-        # Negative Control 2: Tamper with one stated speedup ratio (1.169× -> 1.500×)
-        tampered_ratio = orig_report.replace("1.169×", "1.500×", 1)
-        assert tampered_ratio != orig_report
+        # Negative Control 2: Tamper with the first stated 3-decimal speedup ratio in Cold/Warm table
+        import re as _re
+        tampered_ratio, n_sub = _re.subn(r"1\.\d{3}×", "1.500×", orig_report, count=1)
+        assert n_sub == 1 and tampered_ratio != orig_report
         (td_p / "docs/reproduction_report.md").write_text(tampered_ratio, encoding="utf-8")
         ok2, errs2 = verify_docs(sc, docs_root=td_p)
         assert not ok2 and any("Speedup ratio mismatch" in e for e in errs2), (

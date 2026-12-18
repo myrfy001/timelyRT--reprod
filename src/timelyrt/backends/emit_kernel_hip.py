@@ -587,6 +587,7 @@ __global__ void timely_unfused_head_norm_bf16(
     int tid = threadIdx.x;
     const hip_bfloat16* src = src_buf + (int64_t)tok * row_stride + (head_offset + h) * Dh;
     hip_bfloat16* dst = out + ((int64_t)tok * num_heads + h) * Dh;
+    if (!w) { dst[tid] = src[tid]; dst[tid + 64] = src[tid + 64]; return; }
     float x0 = bf16_to_f32(src[tid]), x1 = bf16_to_f32(src[tid + 64]);
     float sq = x0 * x0 + x1 * x1;
     for (int off = 32; off > 0; off >>= 1) sq += __shfl_xor(sq, off, 64);
@@ -827,6 +828,20 @@ __global__ void timely_moe_topk_route_bf16(
         topk_ids[tok * top_k + k] = chosen[k];
         topk_weights[tok * top_k + k] = vals[k] / (wsum + 1e-9f);
         atomicAdd(&expert_counts[chosen[k]], 1);
+    }
+}
+
+__global__ void timely_moe_extract_q_bf16(
+    const hip_bfloat16* __restrict__ qkv,
+    hip_bfloat16* __restrict__ q_out,
+    int M, int q_dim, int qkv_dim
+) {
+    int row = blockIdx.x;
+    if (row >= M) return;
+    const hip_bfloat16* src = qkv + (size_t)row * qkv_dim;
+    hip_bfloat16* dst = q_out + (size_t)row * q_dim;
+    for (int i = threadIdx.x; i < q_dim; i += blockDim.x) {
+        dst[i] = src[i];
     }
 }
 

@@ -10,16 +10,16 @@
   "build_summary": {
     "module_name": "qwen35_27b_hybrid",
     "spec_loc": 67,
-    "generated_host_loc": 657,
-    "generated_kernel_loc": 1670,
-    "check_ms": 5.72,
-    "optimize_ms": 0.95,
-    "emit_ms": 13.33,
-    "native_build_ms": 15991.46,
+    "generated_host_loc": 806,
+    "generated_kernel_loc": 3154,
+    "check_ms": 5.94,
+    "optimize_ms": 1.32,
+    "emit_ms": 26.84,
+    "native_build_ms": 19657.65,
     "kernel_cache_hit": false,
-    "kernel_sha16": "908c02059375540c",
-    "kernel_build_ms": 11402.13,
-    "host_build_ms": 4588.46,
+    "kernel_sha16": "96c6dbad45a9e8c8",
+    "kernel_build_ms": 14601.37,
+    "host_build_ms": 5055.22,
     "rust_build_ms": 0.0,
     "fusion_stats": {
       "unfused_custom_launches": 450,
@@ -43,7 +43,8 @@
       "weights_gib": 50.096,
       "scratch_shared_mib": 112.0,
       "scratch_unshared_mib": 175.16,
-      "kv_capacity_tokens": 52852,
+      "workspace_mib": 80.0,
+      "kv_capacity_tokens": 52340,
       "h2d_copies_per_step": 4
     }
   },
@@ -89,12 +90,13 @@
     "snap_stride_tokens": 256,
     "auto_cache_hit_tokens": 512,
     "exact_parity_cold_vs_hit": true,
-    "cold_576_ttft_ms": 2046.59,
-    "auto_hit_512_plus_64_ttft_ms": 292.51,
-    "speedup_x": 7.0
+    "cold_576_ttft_ms": 2041.93,
+    "auto_hit_512_plus_64_ttft_ms": 294.49,
+    "speedup_x": 6.93
   },
   "native_64layer_prefix_agent_1024_plus_64": {
     "prompt_aligned_with_vllm_baseline": true,
+    "same_prompt_cold_vs_warm_verified": true,
     "auto_prefix_cache_enabled": true,
     "auto_cache_hit_tokens": 1024,
     "exact_token_parity_cold_vs_snap": true,
@@ -118,13 +120,29 @@
       369,
       9859
     ],
-    "cold_full_prefill_ttft_ms": 3831.7,
-    "snap_clone_d2d_ms": 0.52,
-    "suffix_64tok_prefill_ms": 293.92,
-    "snap_restore_plus_64tok_suffix_ttft_ms": 294.44,
-    "end_to_end_ttft_speedup_x": 13.01,
-    "native_64layer_decode_tpot_ms": 119.1,
+    "cold_full_prefill_ttft_ms": 2322.6,
+    "cold_other_prompt_ttft_ms": 3836.09,
+    "snap_clone_d2d_ms": 0.57,
+    "suffix_64tok_prefill_ms": 293.95,
+    "snap_restore_plus_64tok_suffix_ttft_ms": 294.52,
+    "end_to_end_ttft_speedup_x": 7.89,
+    "native_64layer_decode_tpot_ms": 119.04,
     "b1_decode_tok_s": 8.4
+  },
+  "lru_12_prefix_rotation_and_full_cache_b4": {
+    "num_distinct_prefixes": 12,
+    "linear_slots_total": 12,
+    "evictions_after_12_prefixes": 1,
+    "evictions_after_full_cache_b4": 4,
+    "mru_hit_tokens": 512,
+    "full_cache_b4_hit_tokens": [
+      512,
+      512,
+      512,
+      512
+    ],
+    "zero_abort_and_zero_leak": true,
+    "concurrency_constraint_note": "12 FP32 recurrent slots cap simultaneous active+cached linear states at 12 (LRU auto-evicts unpinned snapshots for B<=12)."
   },
   "batched_decode_b4": {
     "batch_size": 4,
@@ -135,8 +153,8 @@
       1024,
       1024
     ],
-    "avg_ttft_ms": 293.38,
-    "step_tpot_ms": 209.34,
+    "avg_ttft_ms": 293.16,
+    "step_tpot_ms": 209.17,
     "aggregate_decode_tok_s": 19.1,
     "exact_parity_b4_short_vs_hf_32_of_32": true,
     "exact_parity_req0_vs_b1_cold": true,

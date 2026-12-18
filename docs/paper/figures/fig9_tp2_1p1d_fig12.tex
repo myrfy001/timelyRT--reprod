@@ -16,10 +16,10 @@
   title style={font=\sffamily\scriptsize, yshift=-3pt},
 ]
 \addplot[dashed, color=slatec!70, domain=8:2048] {1.0};
-\addplot[color=navy, mark=*, mark size=1.8pt, line width=1.2pt] coordinates { (8,0.593) (32,0.661) (64,0.745) (128,0.775) (256,0.883) (512,1.053) (1024,1.301) (2048,1.294) };
-\addplot[color=navy!50, mark=o, mark size=1.6pt, dashed, line width=0.9pt] coordinates { (8,0.594) (32,0.646) (64,0.736) (128,0.749) (256,0.844) (512,1.046) (1024,1.290) (2048,1.252) };
-\addplot[color=tealc, mark=triangle*, mark size=2pt, line width=1.1pt] coordinates { (64,1.437) (256,1.149) (512,1.186) (1024,1.143) };
-\addplot[color=redc, mark=square*, mark size=1.8pt, line width=1.1pt] coordinates { (64,0.775) (256,0.802) (512,0.765) (1024,0.928) };
+\addplot[color=navy, mark=*, mark size=1.8pt, line width=1.2pt] coordinates { (8,0.599) (32,0.655) (64,0.748) (128,0.771) (256,0.883) (512,1.051) (1024,1.301) (2048,1.297) };
+\addplot[color=navy!50, mark=o, mark size=1.6pt, dashed, line width=0.9pt] coordinates { (8,0.592) (32,0.644) (64,0.737) (128,0.745) (256,0.846) (512,1.057) (1024,1.292) (2048,1.255) };
+\addplot[color=tealc, mark=triangle*, mark size=2pt, line width=1.1pt] coordinates { (64,1.346) (256,1.141) (512,1.196) (1024,1.155) };
+\addplot[color=redc, mark=square*, mark size=1.8pt, line width=1.1pt] coordinates { (64,0.770) (256,0.770) (512,0.823) (1024,0.958) };
 \legend{1.0$\times$ 基线, Dense TP=2 \texttt{NB=2 (100/20)}, Dense TP=2 无分区, MoE \texttt{NB=1} 4-stream 分桶, MoE \texttt{NB=2} (权重双读反转)}
 \node[font=\sffamily\tiny, color=navy, anchor=south] at (axis cs:1024,1.32) {\textbf{1.301$\times$}};
 \end{axis}
@@ -44,12 +44,12 @@
   label style={font=\sffamily\scriptsize},
   title style={font=\sffamily\scriptsize, yshift=-3pt},
 ]
-\addplot[fill=navy!80, draw=navy] coordinates { (Unchunk,172.24) (Chunk512,228.29) (1P1D-G36,88.87) (1P1D-G1,88.89) };
-\addplot[fill=orangec!85, draw=orangec] coordinates { (Unchunk,66.13) (Chunk512,382.6) (1P1D-G36,90.94) (1P1D-G1,90.79) };
-\addplot[fill=redc!80, draw=redc] coordinates { (Unchunk,2665.07) (Chunk512,396.15) (1P1D-G36,91.72) (1P1D-G1,91.62) };
+\addplot[fill=navy!80, draw=navy] coordinates { (Unchunk,171.87) (Chunk512,229.77) (1P1D-G36,86.15) (1P1D-G1,86.17) };
+\addplot[fill=orangec!85, draw=orangec] coordinates { (Unchunk,66.25) (Chunk512,386.9) (1P1D-G36,88.42) (1P1D-G1,88.24) };
+\addplot[fill=redc!80, draw=redc] coordinates { (Unchunk,2666.23) (Chunk512,399.07) (1P1D-G36,89.22) (1P1D-G1,89.14) };
 \legend{mean TPOT, p95 TPOT, max TPOT}
-\node[font=\sffamily\tiny, color=redc, anchor=south] at (axis cs:Unchunk,2800) {\textbf{2665}};
-\node[font=\sffamily\tiny, color=orangec!90!black, anchor=south] at (axis cs:Chunk512,430) {383/396};
-\node[draw=tealc!70, fill=white, rounded corners=1.5pt, inner sep=1.8pt, font=\sffamily\tiny, text=tealc!90!black, align=center] at (axis cs:1P1D-G36,295) {\textbf{G=1: 88.9/90.8/91.6}\\(4.21$\times$↓ p95 vs Chunk)};
+\node[font=\sffamily\tiny, color=redc, anchor=south] at (axis cs:Unchunk,2800) {\textbf{2666}};
+\node[font=\sffamily\tiny, color=orangec!90!black, anchor=south] at (axis cs:Chunk512,430) {387/399};
+\node[draw=tealc!70, fill=white, rounded corners=1.5pt, inner sep=1.8pt, font=\sffamily\tiny, text=tealc!90!black, align=center] at (axis cs:1P1D-G36,295) {\textbf{G=1: 86.2/88.2/89.1}\\(4.38$\times$↓ p95 vs Chunk)};
 \end{axis}
 \end{tikzpicture}

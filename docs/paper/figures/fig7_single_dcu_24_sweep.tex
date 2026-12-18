@@ -16,7 +16,7 @@
   label style={font=\sffamily\scriptsize},
   title style={font=\sffamily\scriptsize, yshift=-3pt},
 ]
-\addplot[fill=navy!80, draw=navy] coordinates { (C8-Cold,262) (C32-Cold,744) (C64-Cold,999) (C32-Warm,942) (C64-Warm,1412) };
+\addplot[fill=navy!80, draw=navy] coordinates { (C8-Cold,262) (C32-Cold,743) (C64-Cold,997) (C32-Warm,941) (C64-Warm,1408) };
 \addplot[fill=orangec!82, draw=orangec] coordinates { (C8-Cold,129) (C32-Cold,401) (C64-Cold,604) (C32-Warm,452) (C64-Warm,744) };
 \addplot[fill=tealc!75, draw=tealc] coordinates { (C8-Cold,234) (C32-Cold,729) (C64-Cold,855) (C32-Warm,909) (C64-Warm,1150) };
 \legend{TimelyRT, SGLang, vLLM}
@@ -39,7 +39,7 @@
   label style={font=\sffamily\scriptsize},
   title style={font=\sffamily\scriptsize, yshift=-3pt},
 ]
-\addplot[fill=tealc!82, draw=tealc!95!black] coordinates { (8B-C1,1.008) (8B-C32,1.020) (8B-C64,1.169) (8B-W64,1.228) (F13c-32,1.046) (F13c-44,1.392) (F13c-56,1.219) (Pois-4,1.047) (Pois-8,1.076) (0.6B-16,1.607) (Stop-32,1.403) (Stop-64,1.160) };
+\addplot[fill=tealc!82, draw=tealc!95!black] coordinates { (8B-C1,1.008) (8B-C32,1.019) (8B-C64,1.166) (8B-W64,1.225) (F13c-32,1.046) (F13c-44,1.392) (F13c-56,1.218) (Pois-4,1.063) (Pois-8,1.083) (0.6B-16,1.593) (Stop-32,1.407) (Stop-64,1.162) };
 \draw[dashed, color=redc, thick] (axis cs:8B-C1,1.0) -- (axis cs:Stop-64,1.0);
 \node[font=\sffamily\tiny, color=redc, anchor=north west, fill=white, inner sep=1pt] at (axis cs:8B-C1,0.97) {\textbf{1.00$\times$ \texttt{vllm\_hcu} 持平线 (全 24 项均 $\ge 1.003\times$)}};
 \end{axis}

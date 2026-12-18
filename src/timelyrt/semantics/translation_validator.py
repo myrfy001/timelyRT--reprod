@@ -608,9 +608,12 @@ def _parse_cpp_layer_calls(
                     in_t = buf_env[f"{src}:k"]
                 else:
                     in_t = _get_buf(src)
-                op_tag = "q_norm" if "q_norm" in w_name else "k_norm"
-                buf_env[dst] = sym_app(op_tag, in_t, sym_atom(f"w:{op_tag}"))
-                ops_seen.append(op_tag)
+                if w_name == "nullptr":
+                    buf_env[dst] = in_t
+                else:
+                    op_tag = "q_norm" if "q_norm" in w_name else "k_norm"
+                    buf_env[dst] = sym_app(op_tag, in_t, sym_atom(f"w:{op_tag}"))
+                    ops_seen.append(op_tag)
 
             elif kname == "timely_unfused_rope_inplace_bf16" and len(kargs) >= 4:
                 buf, heads = kargs[0], kargs[3]

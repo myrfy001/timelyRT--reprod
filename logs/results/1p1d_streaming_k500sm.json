@@ -1,7 +1,7 @@
 {
   "model": "Qwen3-8B_1P1D_real_weights_FusedMMAC_FlashAttn2",
-  "dev_p": 0,
-  "dev_d": 2,
+  "dev_p": 2,
+  "dev_d": 3,
   "p2p_capable": true,
   "parity_g1_vs_g36_exact": true,
   "decoded_tokens": [
@@ -28,14 +28,14 @@
       "kv_total_mb": 576.0,
       "tok_match": true,
       "bulk_g36": {
-        "prefill_ms": 897.75,
-        "kv_wait_ms": 45.49,
-        "ttft_ms": 943.24
+        "prefill_ms": 1713.63,
+        "kv_wait_ms": 46.18,
+        "ttft_ms": 1759.81
       },
       "stream_g1": {
-        "prefill_ms": 897.33,
+        "prefill_ms": 1713.4,
         "kv_wait_ms": 0.0,
-        "ttft_ms": 897.33
+        "ttft_ms": 1713.4
       },
       "wait_reduction_pct": 100.0
     },
@@ -44,14 +44,14 @@
       "kv_total_mb": 1152.0,
       "tok_match": true,
       "bulk_g36": {
-        "prefill_ms": 1994.1,
-        "kv_wait_ms": 89.97,
-        "ttft_ms": 2084.07
+        "prefill_ms": 3874.8,
+        "kv_wait_ms": 90.88,
+        "ttft_ms": 3965.68
       },
       "stream_g1": {
-        "prefill_ms": 1996.92,
+        "prefill_ms": 3876.3,
         "kv_wait_ms": 0.0,
-        "ttft_ms": 1996.92
+        "ttft_ms": 3876.3
       },
       "wait_reduction_pct": 100.0
     },
@@ -60,14 +60,14 @@
       "kv_total_mb": 2304.0,
       "tok_match": true,
       "bulk_g36": {
-        "prefill_ms": 4818.24,
-        "kv_wait_ms": 178.3,
-        "ttft_ms": 4996.54
+        "prefill_ms": 9606.49,
+        "kv_wait_ms": 181.75,
+        "ttft_ms": 9788.25
       },
       "stream_g1": {
-        "prefill_ms": 4822.47,
+        "prefill_ms": 9610.26,
         "kv_wait_ms": 0.0,
-        "ttft_ms": 4822.47
+        "ttft_ms": 9610.26
       },
       "wait_reduction_pct": 100.0
     }
@@ -75,68 +75,73 @@
   "granularity_sweep_8k": {
     "G=1": {
       "G": 1,
-      "prefill_ms": 1996.92,
+      "prefill_ms": 3875.36,
       "kv_wait_ms": 0.0,
-      "ttft_ms": 1996.92
+      "ttft_ms": 3875.36
     },
     "G=4": {
       "G": 4,
-      "prefill_ms": 1998.37,
+      "prefill_ms": 3874.75,
       "kv_wait_ms": 0.0,
-      "ttft_ms": 1998.37
+      "ttft_ms": 3874.75
     },
     "G=9": {
       "G": 9,
-      "prefill_ms": 1997.11,
+      "prefill_ms": 3873.51,
       "kv_wait_ms": 0.0,
-      "ttft_ms": 1997.11
+      "ttft_ms": 3873.51
     },
     "G=18": {
       "G": 18,
-      "prefill_ms": 1999.73,
+      "prefill_ms": 3874.32,
       "kv_wait_ms": 0.0,
-      "ttft_ms": 1999.73
+      "ttft_ms": 3874.32
     },
     "G=36": {
       "G": 36,
-      "prefill_ms": 1995.07,
-      "kv_wait_ms": 89.83,
-      "ttft_ms": 2084.9
+      "prefill_ms": 3874.95,
+      "kv_wait_ms": 91.51,
+      "ttft_ms": 3966.46
     }
   },
   "concurrent_decode_512": {
     "batch_B": 1,
     "prefill_stream_len": 8192,
     "dec_ctx_len": 512,
-    "concurrent_decode_steps_measured": 176,
-    "isolated_p50_ms": 43.72,
-    "isolated_p95_ms": 44.54,
-    "concurrent_p50_ms": 43.9,
-    "concurrent_p95_ms": 44.74,
-    "p50_delta_pct": 0.4,
-    "p95_delta_pct": 0.45
+    "concurrent_decode_steps_measured": 359,
+    "isolated_p50_ms": 43.31,
+    "isolated_p95_ms": 44.0,
+    "concurrent_p50_ms": 43.25,
+    "concurrent_p95_ms": 44.13,
+    "p50_delta_pct": -0.14,
+    "p95_delta_pct": 0.3
   },
   "concurrent_decode_b32_512": {
     "batch_B": 32,
     "prefill_stream_len": 8192,
     "dec_ctx_len": 512,
-    "concurrent_decode_steps_measured": 89,
-    "isolated_p50_ms": 86.57,
-    "isolated_p95_ms": 88.67,
-    "concurrent_p50_ms": 86.88,
-    "concurrent_p95_ms": 89.06,
-    "p50_delta_pct": 0.35,
-    "p95_delta_pct": 0.44
+    "concurrent_decode_steps_measured": 173,
+    "isolated_p50_ms": 89.54,
+    "isolated_p95_ms": 91.54,
+    "concurrent_p50_ms": 89.69,
+    "concurrent_p95_ms": 91.52,
+    "p50_delta_pct": 0.17,
+    "p95_delta_pct": -0.02
   },
   "build_summary": {
     "module_name": "qwen3_8b_1p1d",
     "spec_loc": 72,
-    "generated_host_loc": 418,
-    "generated_kernel_loc": 742,
-    "check_ms": 35.09,
-    "optimize_ms": 1.41,
-    "emit_ms": 2.92,
-    "native_build_ms": 10527.4,
+    "generated_host_loc": 556,
+    "generated_kernel_loc": 2735,
+    "check_ms": 35.74,
+    "optimize_ms": 1.48,
+    "emit_ms": 17.63,
+    "native_build_ms": 18267.03,
+    "kernel_cache_hit": false,
+    "kernel_sha16": "1133a549f3f759fd",
+    "kernel_build_ms": 13586.58,
+    "host_build_ms": 4679.39,
+    "rust_build_ms": 0.0,
     "fusion_stats": {
       "unfused_custom_launches": 362,
       "fused_custom_launches": 182,
@@ -156,10 +161,11 @@
       "pd_stream_granularity": 1
     },
     "memory_plan": {
-      "weights_gib": 8.787,
-      "scratch_shared_mib": 44.0,
-      "scratch_unshared_mib": 88.55,
-      "kv_capacity_tokens": 709353,
+      "weights_gib": 15.256,
+      "scratch_shared_mib": 32.0,
+      "scratch_unshared_mib": 94.55,
+      "workspace_mib": 4.06,
+      "kv_capacity_tokens": 307856,
       "h2d_copies_per_step": 1
     }
   }

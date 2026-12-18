@@ -176,6 +176,7 @@ def _lower_func_ast_to_l2_ops(
 
     # Track whether K store has been seen so kv_tx fires right after both K and V stores
     saw_k_store = False
+    load_state_map: Dict[str, str] = {}
 
     for idx, op in enumerate(fn.ops):
         name = op.op_name
@@ -184,7 +185,10 @@ def _lower_func_ast_to_l2_ops(
         outs = op.outputs if op.outputs else (op.handle,)
 
         if name == "load":
-            # State loads are bound as inputs to downstream attention/gdn ops (no standalone kernel launch)
+            # Record SSA symbol -> State name for downstream attention/GDN state-read binding (C-1)
+            st_n = op.state_reads[0].state_name if op.state_reads else "K"
+            for o in outs:
+                load_state_map[o] = st_n
             continue
 
         elif name == "rms_norm":
@@ -284,7 +288,16 @@ def _lower_func_ast_to_l2_ops(
                 )
 
         elif name in ("attn", "paged_attn"):
-            _add(f"paged_attn_{idx}", "paged_attn", "compute_attn", data_ins, outs, attrs=dict(op.attrs))
+            attn_attrs = dict(op.attrs)
+            if len(data_ins) >= 2 and data_ins[1] in load_state_map:
+                attn_attrs["k_state"] = load_state_map[data_ins[1]]
+            elif len(op.state_reads) >= 1:
+                attn_attrs["k_state"] = op.state_reads[0].state_name
+            if len(data_ins) >= 3 and data_ins[2] in load_state_map:
+                attn_attrs["v_state"] = load_state_map[data_ins[2]]
+            elif len(op.state_reads) >= 2:
+                attn_attrs["v_state"] = op.state_reads[1].state_name
+            _add(f"paged_attn_{idx}", "paged_attn", "compute_attn", data_ins, outs, attrs=attn_attrs)
 
         elif name == "proj_rope":
             # Concise spec macro used by hybrid/MoE specs: expands ONLY because user wrote `timely.proj_rope(...)`

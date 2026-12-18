@@ -456,15 +456,15 @@ public:
             hipblasSetStream(fallback_blas, stream);
             hipblasStatus_t wst = hipblasGemmEx(
                 fallback_blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
-                N, M, K, &alpha, B, HIP_R_16BF, K, A, HIP_R_16BF, K,
-                &beta, C, HIP_R_16BF, N, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT
+                N, M, K, &alpha, B, HIPBLAS_R_16B, K, A, HIPBLAS_R_16B, K,
+                &beta, C, HIPBLAS_R_16B, N, HIPBLAS_R_32F, HIPBLAS_GEMM_DEFAULT
             );
             if (wst == HIPBLAS_STATUS_SUCCESS) {
                 hipEventRecord(ev0, stream);
                 hipblasStatus_t rst = hipblasGemmEx(
                     fallback_blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
-                    N, M, K, &alpha, B, HIP_R_16BF, K, A, HIP_R_16BF, K,
-                    &beta, C, HIP_R_16BF, N, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT
+                    N, M, K, &alpha, B, HIPBLAS_R_16B, K, A, HIPBLAS_R_16B, K,
+                    &beta, C, HIPBLAS_R_16B, N, HIPBLAS_R_32F, HIPBLAS_GEMM_DEFAULT
                 );
                 hipEventRecord(ev1, stream);
                 hipEventSynchronize(ev1);

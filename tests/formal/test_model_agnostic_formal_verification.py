@@ -317,6 +317,62 @@ def swapped_kv_layer(h: Tile["N,D"], w, K, V_st, *, l, r, pos):
     dn = timely.linear(act, w.down_proj)
     return timely.residual_add(h_mid, dn)
 """,
+    # 6. C-1 adversarial mutation: BOTH K and V_cache store `k` (`store(V_cache[...], k)`) -> must de-fuse & pass EUF!
+    "duplicate_k_to_v_store": """
+import timely
+from timely import Tile, dense, paged, singleton
+L, D, I, V, Hq, Hk, Dh = 4, 512, 1024, 4096, 8, 4, 64
+K = timely.State((L, 32, 1024, Hk, Dh), (dense, singleton, paged(16), dense, dense), dtype="bf16")
+V_cache = timely.State((L, 32, 1024, Hk, Dh), (dense, singleton, paged(16), dense, dense), dtype="bf16")
+
+@timely.func
+def dup_k_store_layer(h: Tile["N,D"], w, K, V_cache, *, l, r, pos):
+    h_n = timely.rms_norm(h, w.in_norm)
+    q = timely.linear(h_n, w.q_proj)
+    k = timely.linear(h_n, w.k_proj)
+    v = timely.linear(h_n, w.v_proj)
+    q, k = timely.qk_norm(q, k, w.q_norm, w.k_norm)
+    q, k = timely.rope(q, k, pos)
+    timely.store(K[l, r, pos:pos+N], k)
+    timely.store(V_cache[l, r, pos:pos+N], k)
+    a = timely.attn(q, timely.load(K[l, r, :pos+N]), timely.load(V_cache[l, r, :pos+N]))
+    o = timely.linear(a, w.o_proj)
+    h_mid = timely.residual_add(h, o)
+    h_f = timely.rms_norm(h_mid, w.post_norm)
+    g = timely.linear(h_f, w.gate_proj)
+    u = timely.linear(h_f, w.up_proj)
+    act = timely.silu_mul(g, u)
+    dn = timely.linear(act, w.down_proj)
+    return timely.residual_add(h_mid, dn)
+""",
+    # 7. C-1 adversarial mutation: `attn(q, load(K), load(K))` reading K for BOTH K and V slots -> must bind (k_layer, k_layer)!
+    "attn_reads_k_twice": """
+import timely
+from timely import Tile, dense, paged, singleton
+L, D, I, V, Hq, Hk, Dh = 4, 512, 1024, 4096, 8, 4, 64
+K = timely.State((L, 32, 1024, Hk, Dh), (dense, singleton, paged(16), dense, dense), dtype="bf16")
+V_cache = timely.State((L, 32, 1024, Hk, Dh), (dense, singleton, paged(16), dense, dense), dtype="bf16")
+
+@timely.func
+def attn_kk_layer(h: Tile["N,D"], w, K, V_cache, *, l, r, pos):
+    h_n = timely.rms_norm(h, w.in_norm)
+    q = timely.linear(h_n, w.q_proj)
+    k = timely.linear(h_n, w.k_proj)
+    v = timely.linear(h_n, w.v_proj)
+    q, k = timely.qk_norm(q, k, w.q_norm, w.k_norm)
+    q, k = timely.rope(q, k, pos)
+    timely.store(K[l, r, pos:pos+N], k)
+    timely.store(V_cache[l, r, pos:pos+N], v)
+    a = timely.attn(q, timely.load(K[l, r, :pos+N]), timely.load(K[l, r, :pos+N]))
+    o = timely.linear(a, w.o_proj)
+    h_mid = timely.residual_add(h, o)
+    h_f = timely.rms_norm(h_mid, w.post_norm)
+    g = timely.linear(h_f, w.gate_proj)
+    u = timely.linear(h_f, w.up_proj)
+    act = timely.silu_mul(g, u)
+    dn = timely.linear(act, w.down_proj)
+    return timely.residual_add(h_mid, dn)
+""",
 }
 
 
@@ -349,6 +405,12 @@ def test_model_agnostic_non_qwen_topologies_pass_euf_translation_validator():
         # Verify MLA genuinely emitted `lw.kv_a_proj`, `lw.k_b_proj`, `lw.v_b_proj`!
         mla_cpp = emitted_cpp_map["mla_latent_kv"][1]
         assert "lw.kv_a_proj" in mla_cpp and "lw.k_b_proj" in mla_cpp and "lw.v_b_proj" in mla_cpp
+        # Verify C-1 duplicate_k_to_v_store de-fused into two `timely_unfused_kv_store_bf16` writes from `act_k_tmp`!
+        dup_cpp = emitted_cpp_map["duplicate_k_to_v_store"][1]
+        assert "timely_unfused_kv_store_bf16" in dup_cpp and "d_slots, v_layer, k_layer" in dup_cpp
+        # Verify C-1 attn_reads_k_twice bound `(k_layer, k_layer)` in BOTH decode & prefill attention calls!
+        kk_cpp = emitted_cpp_map["attn_reads_k_twice"][1]
+        assert "act_q, k_layer, k_layer," in kk_cpp
 
         # --- Negative-control EUF tampering tests (single-edge corruption MUST fail!) ---
         m_skip, cpp_skip = emitted_cpp_map["mutated_residual_skip_h"]

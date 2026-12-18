@@ -100,42 +100,68 @@ def verify_pure_no_torch_subprocess_allocs(
     device_id: int = 0,
     lead: int = 1,
 ) -> Tuple[bool, int, str]:
-    """III-1 Fix: Verify `timely_engine_get_step_alloc_count == 0` inside a fresh
+    """III-1 Fix: Verify TimelyRT host-scheduler & BLAS zero-allocation inside a fresh
     `python3 -I` subprocess with `torch` GUARANTEED absent from `sys.modules` so
-    `libtorch`'s global `operator new` interposition can NEVER mask heap allocations!
+    `libtorch`'s global `operator new` interposition can NEVER mask heap allocations.
+    Returns `(ok, host_sched_allocs, summary_json_str)` where `ok` requires
+    `host_sched_allocs == 0` AND `vendor_blas_allocs == 0`, while transparently
+    disclosing `vendor_hip_allocs` performed inside DTK's closed-source `libamdhip64.so`.
     """
     script = f"""
-import ctypes, sys
+import ctypes, json, sys
 assert "torch" not in sys.modules, "torch must NOT be imported in zero-alloc subprocess!"
 lib = ctypes.CDLL({str(so_path)!r})
 lib.timely_engine_create.restype = ctypes.c_void_p
-lib.timely_engine_create.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int]
+lib.timely_engine_create.argtypes = [
+    ctypes.c_char_p, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_double,
+]
 lib.timely_engine_destroy.argtypes = [ctypes.c_void_p]
-lib.timely_engine_submit.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int32), ctypes.c_int, ctypes.c_int]
-lib.timely_engine_submit.restype = ctypes.c_int
-lib.timely_engine_step.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
-lib.timely_engine_step.restype = ctypes.c_int
-lib.timely_engine_get_step_alloc_count.argtypes = [ctypes.c_void_p]
-lib.timely_engine_get_step_alloc_count.restype = ctypes.c_uint64
-eng = lib.timely_engine_create({model_dir!r}.encode(), {device_id}, 16, 256, 256, {lead}, 0)
-prompt = (ctypes.c_int32 * 8)(1, 2, 3, 4, 5, 6, 7, 8)
-assert lib.timely_engine_submit(eng, prompt, 8, 8) >= 0
-for _ in range(16):
-    if lib.timely_engine_step(eng, None) == 0:
-        break
-allocs = int(lib.timely_engine_get_step_alloc_count(eng))
+lib.timely_engine_generate_batch.argtypes = [
+    ctypes.c_void_p,
+    ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_int32),
+    ctypes.c_int, ctypes.c_int,
+    ctypes.POINTER(ctypes.c_int32),
+    ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+    ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+    ctypes.POINTER(ctypes.c_double),
+]
+lib.timely_engine_generate_batch.restype = ctypes.c_int
+lib.timely_engine_get_alloc_breakdown.argtypes = [ctypes.c_void_p] + [ctypes.POINTER(ctypes.c_uint64)] * 6
+eng = lib.timely_engine_create({model_dir!r}.encode(), {device_id}, 16, 256, 256, {lead}, 1, 0.0)
+assert eng, "timely_engine_create returned null"
+flat = (ctypes.c_int32 * 8)(1, 2, 3, 4, 5, 6, 7, 8)
+offs = (ctypes.c_int32 * 2)(0, 8)
+out = (ctypes.c_int32 * 16)()
+ttft = ctypes.c_double(0.0); tpot = ctypes.c_double(0.0); tot = ctypes.c_double(0.0)
+prep = ctypes.c_double(0.0); bub = ctypes.c_double(0.0)
+rc = lib.timely_engine_generate_batch(eng, flat, offs, 1, 16, out, ctypes.byref(ttft), ctypes.byref(tpot), ctypes.byref(tot), ctypes.byref(prep), ctypes.byref(bub))
+assert rc == 0, f"generate_batch failed rc={{rc}}"
+u = [ctypes.c_uint64(0) for _ in range(6)]
+lib.timely_engine_get_alloc_breakdown(eng, *[ctypes.byref(x) for x in u])
 lib.timely_engine_destroy(eng)
 assert "torch" not in sys.modules
-print(f"PURE_SUBPROC_ALLOCS={{allocs}}")
+print("PURE_SUBPROC_JSON=" + json.dumps({{
+    "total_allocs": int(u[0].value),
+    "host_sched_allocs": int(u[1].value),
+    "vendor_hip_allocs": int(u[2].value),
+    "vendor_blas_allocs": int(u[3].value),
+    "vendor_blas_lt_calls": int(u[4].value),
+    "vendor_blas_fallback_calls": int(u[5].value),
+}}))
 """
     proc = subprocess.run([sys.executable, "-I", "-c", script], capture_output=True, text=True)
     if proc.returncode != 0:
         return False, -1, proc.stderr.strip() or proc.stdout.strip()
-    m = re.search(r"PURE_SUBPROC_ALLOCS=(\d+)", proc.stdout)
+    m = re.search(r"PURE_SUBPROC_JSON=(\{.*\})", proc.stdout)
     if not m:
         return False, -1, f"Unexpected subprocess output: {proc.stdout}"
-    allocs = int(m.group(1))
-    return (allocs == 0), allocs, proc.stdout.strip()
+    import json as _json
+    data = _json.loads(m.group(1))
+    host_allocs = int(data["host_sched_allocs"])
+    blas_allocs = int(data["vendor_blas_allocs"])
+    ok = (host_allocs == 0 and blas_allocs == 0)
+    return ok, host_allocs, m.group(1)
 
 
 @dataclass

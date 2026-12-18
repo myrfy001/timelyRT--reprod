@@ -4,9 +4,9 @@
 Runs the EXACT SAME deterministic variable-length Poisson arrival trace (seed=2026,
 in_len in [64, 384], out_len in [32, 160], 24 requests per rate) at 3 arrival rates
 (2.0, 4.0, 8.0 req/s) under matched 41.6 GiB physical HBM pool on 300W HCU 0 across:
-  - TimelyRT (`--engine timelyrt`, node11-cf HCU 0, hbm_cap_gb=41.6)
-  - SGLang 0.5.18 (`--engine sglang`, node11-cf HCU 0, mem_fraction_static=0.65)
-  - vLLM 0.18.1 (`--engine vllm`, node12-cf HCU 0, gpu_memory_utilization=0.65)
+  - TimelyRT (`--engine timelyrt`, same physical node HCU 0, hbm_cap_gb=41.6)
+  - SGLang 0.5.18 (`--engine sglang`, same physical node HCU 0, mem_fraction_static=0.65)
+  - vLLM 0.18.1 (`--engine vllm`, same physical node HCU 0, gpu_memory_utilization=0.65)
 
 Round 3 P0-3 Symmetry Guarantee:
   - ALL THREE engines execute an IDENTICAL multi-concurrency variable-length warmup trace
@@ -462,7 +462,7 @@ llm.shutdown()
     res = {
         "engine": "SGLang 0.5.18 (Triton)",
         "model": MODEL_8B,
-        "gpu": f"node11-cf HCU {os.environ['HIP_VISIBLE_DEVICES']} (K500SM_AI, 300W, 63.98 GiB)",
+        "gpu": f"{socket.gethostname()} HCU {os.environ['HIP_VISIBLE_DEVICES']} (K500SM_AI, 63.98 GiB)",
         "hbm_cap_gb": 19.7,
         "mem_fraction_static": 0.308,
         "available_kv_cache_gib": kv_gib,

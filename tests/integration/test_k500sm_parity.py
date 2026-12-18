@@ -200,7 +200,11 @@ def verify_model(name: str, model_spec: Path, model_dir: str, max_new: int = 32)
         Path(lib_path), model_dir, device_id=0, lead=1
     )
     assert sub_ok and sub_allocs == 0, f"Pure no-torch subprocess zero-alloc check failed: {sub_allocs} ({sub_msg})"
-    print(f"[III-1 Pure No-Torch Subprocess & ELF Check] elf_ok={elf_rep.ok}, pure_no_torch_step_allocs={sub_allocs}")
+    sub_breakdown = json.loads(sub_msg)
+    print(f"[III-1 Pure No-Torch Subprocess & ELF Check] elf_ok={elf_rep.ok}, "
+          f"host_sched_allocs={sub_breakdown['host_sched_allocs']}, "
+          f"vendor_blas_allocs={sub_breakdown['vendor_blas_allocs']}, "
+          f"vendor_hip_driver_allocs={sub_breakdown['vendor_hip_allocs']}")
 
     # 1. C++20 Host LEAD=0 (cold unique prompt B=1 + Paper §7.5 distinct B=32!)
     eng0 = CppEngine(lib_path, model_dir, max_reqs=64, max_seq_len=2048, chunk_size=512, lead_steps=0, use_hip_graph=False)
@@ -284,9 +288,12 @@ def verify_model(name: str, model_spec: Path, model_dir: str, max_new: int = 32)
     assert rust_b32["all_seqs"] == r_lead1_b32.tokens, f"Independent Rust Host B=32 ALL-32 distinct mismatch on {name}!"
     assert rust_b32.get("block_invariants_ok", True), f"Rust B=32 block invariants violated: {rust_b32}"
 
-    # Rust A->B->A prefix cache reuse (cap=12) & tight-pool LRU eviction (cap=4) (R-10, R-11, III-2)
-    aba_a_csv = ",".join(str(x) for x in prompts_b32[0])
-    aba_b_csv = ",".join(str(x) for x in prompts_b32[1])
+    # Rust A->B->A prefix cache reuse (cap=12) & tight-pool LRU eviction (cap=3) (R-10, R-11, III-2)
+    # Use ~40-tok prompts (>=2 full 16-tok blocks) so A caches 2 blocks and B (needing 3 blocks) MUST evict under cap=3!
+    aba_a_toks = (prompts_b32[0] + prompts_b32[2])[:40]
+    aba_b_toks = (prompts_b32[1] + prompts_b32[3])[:40]
+    aba_a_csv = ",".join(str(x) for x in aba_a_toks)
+    aba_b_csv = ",".join(str(x) for x in aba_b_toks)
     r_proc_aba = subprocess.run(
         [rust_bin, model_dir, "1", "8", "1", f"{aba_a_csv};{aba_b_csv}", "12", "aba"],
         capture_output=True, text=True, check=True,
@@ -319,7 +326,9 @@ def verify_model(name: str, model_spec: Path, model_dir: str, max_new: int = 32)
     early_stop_info = None
     if name == "qwen3_06b":
         # 5a. R-1 Early-Stop exact length parity between LEAD=0 and LEAD=1!
-        stop_tok_target = ref_toks[7]  # guaranteed hit at step index 7 (exact emitted length = 8!)
+        # Pick the first token whose earliest occurrence is >= index 5 (e.g. '17' at idx 6 -> exact length 7!)
+        stop_tok_target = next((t for i, t in enumerate(ref_toks) if i >= 5 and ref_toks.index(t) == i), ref_toks[5])
+        expected_stop_len = ref_toks.index(stop_tok_target) + 1
         eng_s0 = CppEngine(lib_path, model_dir, max_reqs=16, max_seq_len=512, chunk_size=256, lead_steps=0, use_hip_graph=False)
         eng_s0.set_stop_utf8(b"", [0], "", eos_token_id=int(stop_tok_target))
         rs0 = eng_s0.generate_batch([prompt_ids, prompts_b32[0]], 32)
@@ -332,8 +341,8 @@ def verify_model(name: str, model_spec: Path, model_dir: str, max_new: int = 32)
 
         l0_trim = [[t for t in seq if t >= 0] for seq in rs0.tokens]
         l1_trim = [[t for t in seq if t >= 0] for seq in rs1.tokens]
-        assert l0_trim[0] == ref_toks[:8] and l1_trim[0] == ref_toks[:8], (
-            f"R-1 Early-stop exact length mismatch: LEAD=0={l0_trim[0]} vs LEAD=1={l1_trim[0]} vs exp={ref_toks[:8]}"
+        assert l0_trim[0] == ref_toks[:expected_stop_len] and l1_trim[0] == ref_toks[:expected_stop_len], (
+            f"R-1 Early-stop exact length mismatch: LEAD=0={l0_trim[0]} vs LEAD=1={l1_trim[0]} vs exp={ref_toks[:expected_stop_len]}"
         )
         assert l0_trim == l1_trim, f"R-1 LEAD=0 vs LEAD=1 early-stop batch diverged: {l0_trim} vs {l1_trim}"
         early_stop_info = {
@@ -397,6 +406,7 @@ def verify_model(name: str, model_spec: Path, model_dir: str, max_new: int = 32)
         "exact_match_hf_cpp_py_rust": True,
         "steady_state_step_heap_allocs": allocs_lead0 + allocs_lead1,
         "pure_no_torch_subprocess_allocs": sub_allocs,
+        "pure_no_torch_alloc_breakdown": sub_breakdown,
         "elf_static_zero_alloc_ok": elf_rep.ok,
         "rust_aba_cache_reuse": rust_aba,
         "early_stop_lead0_vs_lead1": early_stop_info,

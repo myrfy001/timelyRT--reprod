@@ -15,8 +15,8 @@
   label style={font=\sffamily\scriptsize},
   title style={font=\sffamily\scriptsize, yshift=-3pt},
 ]
-\addplot[fill=navy!78, draw=navy] coordinates { (0.6B,20.11) (8B,20.23) (TP=2,19.83) (1P1D,17.9) (Hyb27B,19.16) (MoE,18.19) };
-\addplot[fill=tealc!82, draw=tealc] coordinates { (0.6B,6.99) (8B,7.0) (TP=2,6.76) (1P1D,4.53) (Hyb27B,4.66) (MoE,4.58) };
+\addplot[fill=navy!78, draw=navy] coordinates { (0.6B,21.04) (8B,20.94) (TP=2,19.98) (1P1D,18.22) (Hyb27B,19.76) (MoE,18.11) };
+\addplot[fill=tealc!82, draw=tealc] coordinates { (0.6B,7.65) (8B,7.66) (TP=2,6.76) (1P1D,4.68) (Hyb27B,5.06) (MoE,4.54) };
 \legend{冷编译 (\texttt{hipcc+g++}), 温增量 (\texttt{g++}链接缓存\texttt{.so})}
 \end{axis}
 
@@ -37,10 +37,10 @@
   label style={font=\sffamily\scriptsize},
   title style={font=\sffamily\scriptsize, yshift=-3pt},
 ]
-\addplot[fill=navy!75, draw=navy] coordinates { (8,2.168) (16,4.207) (36,9.535) (48,12.638) (96,25.634) (128,34.523) };
-\addplot[fill=orangec!80, draw=orangec] coordinates { (8,8.944) (16,17.851) (36,40.08) (48,53.239) (96,106.196) (128,141.481) };
-\addplot[fill=tealc!80, draw=tealc] coordinates { (8,0.716) (16,1.237) (36,2.682) (48,3.567) (96,7.097) (128,9.716) };
+\addplot[fill=navy!75, draw=navy] coordinates { (8,2.325) (16,4.562) (36,10.221) (48,13.709) (96,27.567) (128,36.97) };
+\addplot[fill=orangec!80, draw=orangec] coordinates { (8,8.937) (16,17.874) (36,39.707) (48,52.812) (96,106.083) (128,141.298) };
+\addplot[fill=tealc!80, draw=tealc] coordinates { (8,0.707) (16,1.25) (36,2.686) (48,3.6) (96,7.414) (128,9.743) };
 \legend{\texttt{t\_order}, \texttt{slice} (Presburger), \texttt{lease}}
-\node[font=\sffamily\tiny, color=navy, align=left] at (axis cs:48,162) {\textbf{$L{=}128 / L{=}8 = 15.62\times$}\\理想线性 $16.00\times$\\($L{=}128$: 185.7 ms)};
+\node[font=\sffamily\tiny, color=navy, align=left] at (axis cs:48,162) {\textbf{$L{=}128 / L{=}8 = 15.74\times$}\\理想线性 $16.00\times$\\($L{=}128$: 188.1 ms)};
 \end{axis}
 \end{tikzpicture}

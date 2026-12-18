@@ -111,7 +111,10 @@ def build_scorecard() -> dict[str, Any]:
             "node12_cf_hcu0_w": 300,
             "single_dcu_matched_300w_41_6g": True,
             "tp2_moe_symmetric_pair": "node11-cf HCU 2 + HCU 3 (100W symmetric)",
-            "p1d1_prefill_decode_pair": f"node11-cf HCU {p1d1.get('dev_p', 0)} (300W) -> HCU {p1d1.get('dev_d', 2)} (100W)",
+            "p1d1_prefill_decode_pair": (
+                f"node11-cf HCU {p1d1.get('dev_p', 0)} ({'300W' if p1d1.get('dev_p', 0) == 0 else '100W'}) "
+                f"-> HCU {p1d1.get('dev_d', 2)} ({'300W' if p1d1.get('dev_d', 2) == 0 else '100W'})"
+            ),
         },
         "parity_and_multi_target_hosts": {
             "verified_models": [m["model"] for m in par_models if m.get("exact_match_hf_cpp_py_rust")],
