@@ -283,7 +283,7 @@ def search_1p1d_granularity(
         link backlog + per-dispatch event/DMA launch overhead `(L / G) * launch_ms`.
     Returns `(best_G, best_exposed_wait_ms)`.
     """
-    L = int(model_cfg.get("L", 36))
+    L = max(1, int(model_cfg.get("L", 36)))
     Hk = int(model_cfg.get("Hk", 8))
     Dh = int(model_cfg.get("Dh", 128))
     ev_pre = estimate_step_time(
@@ -291,20 +291,23 @@ def search_1p1d_granularity(
         ScheduleCandidate(nb=1, ii=1, comm_cu_frac=0.0, chunk_size=1024, lead=1),
         deployment_mode="pd_stream",
     )
-    t_layer_comp_ms = ev_pre.step_time_ms / max(L, 1)
+    t_layer_comp_ms = ev_pre.step_time_ms / float(L)
     kv_bytes_per_layer = 2 * seq_len * Hk * Dh * 2
     t_layer_tx_ms = (kv_bytes_per_layer / (max(hw.link_bw_gbps, 1.0) * 1e9)) * 1000.0
     launch_overhead_ms = max(0.005, hw.link_latency_us / 1000.0)
 
-    cand_gs = sorted({g for g in (1, 2, 4, 6, 9, 12, 18, L) if 1 <= g <= L})
+    # Model-agnostic exact chunk-level discrete-event recurrence over all g in 1..L
+    # (zero hardcoded 36-layer divisors; exact backlog handling for non-divisible L % g != 0).
     best_g = 1
     best_wait = float("inf")
-    for g in cand_gs:
-        n_chunks = math.ceil(L / g)
-        trailing_g = L - (n_chunks - 1) * g
-        backlog_ms = max(0.0, (L - trailing_g) * (t_layer_tx_ms - t_layer_comp_ms))
-        exposed_wait_ms = backlog_ms + trailing_g * t_layer_tx_ms + n_chunks * launch_overhead_ms
-        if exposed_wait_ms < best_wait:
+    for g in range(1, L + 1):
+        t_comp, t_tx = 0.0, 0.0
+        for l0 in range(0, L, g):
+            c_len = min(g, L - l0)
+            t_comp += c_len * t_layer_comp_ms
+            t_tx = max(t_tx, t_comp) + c_len * t_layer_tx_ms + launch_overhead_ms
+        exposed_wait_ms = max(0.0, t_tx - t_comp)
+        if exposed_wait_ms < best_wait - 1e-12:
             best_wait = exposed_wait_ms
             best_g = g
     return best_g, round(best_wait, 4)

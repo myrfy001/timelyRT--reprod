@@ -26,8 +26,12 @@ def test_verify_docs_structured_passes_clean_and_rejects_tampered_number_or_rati
         shutil.copy2(ROOT / "README.md", td_p / "README.md")
         shutil.copy2(ROOT / "docs/reproduction_report.md", td_p / "docs/reproduction_report.md")
         shutil.copy2(ROOT / "docs/paper_audit.md", td_p / "docs/paper_audit.md")
+        shutil.copy2(ROOT / "docs/timelyrt_k500sm_paper.md", td_p / "docs/timelyrt_k500sm_paper.md")
+        shutil.copy2(ROOT / "docs/experiment_log.md", td_p / "docs/experiment_log.md")
 
         orig_report = (td_p / "docs/reproduction_report.md").read_text(encoding="utf-8")
+        orig_paper = (td_p / "docs/timelyrt_k500sm_paper.md").read_text(encoding="utf-8")
+        orig_log = (td_p / "docs/experiment_log.md").read_text(encoding="utf-8")
 
         # Negative Control 1: Tamper with one SGLang 8B cell number (401.4 -> 412.6)
         tampered_num = orig_report.replace("401.4", "412.6", 1)
@@ -38,12 +42,51 @@ def test_verify_docs_structured_passes_clean_and_rejects_tampered_number_or_rati
             f"Negative control 1 failed to catch tampered cell number: ok={ok1}, errs={errs1}"
         )
 
-        # Negative Control 2: Tamper with the first stated 3-decimal speedup ratio in Cold/Warm table
+        # Negative Control 2: Tamper with the first stated 3-decimal speedup ratio in 8B Cold/Warm table
         import re as _re
         tampered_ratio, n_sub = _re.subn(r"1\.\d{3}×", "1.500×", orig_report, count=1)
         assert n_sub == 1 and tampered_ratio != orig_report
         (td_p / "docs/reproduction_report.md").write_text(tampered_ratio, encoding="utf-8")
         ok2, errs2 = verify_docs(sc, docs_root=td_p)
         assert not ok2 and any("Speedup ratio mismatch" in e for e in errs2), (
-            f"Negative control 2 failed to catch tampered speedup ratio: ok={ok2}, errs={errs2}"
+            f"Negative control 2 failed to catch tampered 8B speedup ratio: ok={ok2}, errs={errs2}"
+        )
+
+        # Negative Control 3 (FV-Round 4): Tamper a Qwen3-0.6B Cold-Unique vLLM ratio
+        lines = orig_report.splitlines(keepends=True)
+        tampered_06_lines = []
+        hit_06 = False
+        for ln in lines:
+            if not hit_06 and "Qwen3-0.6B" in ln and "Cold-Unique" in ln:
+                new_ln, cnt = _re.subn(r"1\.\d{3}×", "1.999×", ln, count=1)
+                assert cnt == 1, f"Expected 3-decimal vLLM ratio in 0.6B Cold-Unique row: {ln}"
+                tampered_06_lines.append(new_ln)
+                hit_06 = True
+            else:
+                tampered_06_lines.append(ln)
+        assert hit_06
+        (td_p / "docs/reproduction_report.md").write_text("".join(tampered_06_lines), encoding="utf-8")
+        ok3, errs3 = verify_docs(sc, docs_root=td_p)
+        assert not ok3 and any("0.6B Cold vs vLLM" in e and "Speedup ratio mismatch" in e for e in errs3), (
+            f"Negative control 3 failed to catch tampered 0.6B ratio: ok={ok3}, errs={errs3}"
+        )
+        (td_p / "docs/reproduction_report.md").write_text(orig_report, encoding="utf-8")
+
+        # Negative Control 4 (FV-Round 4): Inject forbidden stale claim into docs/timelyrt_k500sm_paper.md
+        (td_p / "docs/timelyrt_k500sm_paper.md").write_text(
+            orig_paper + "\nStale regression test: 1,384 GB/s.\n", encoding="utf-8"
+        )
+        ok4, errs4 = verify_docs(sc, docs_root=td_p)
+        assert not ok4 and any("[docs/timelyrt_k500sm_paper.md]" in e and "forbidden stale claim" in e for e in errs4), (
+            f"Negative control 4 failed to catch stale claim in paper.md: ok={ok4}, errs={errs4}"
+        )
+        (td_p / "docs/timelyrt_k500sm_paper.md").write_text(orig_paper, encoding="utf-8")
+
+        # Negative Control 5 (FV-Round 4): Inject non-existent backtick path into docs/experiment_log.md
+        (td_p / "docs/experiment_log.md").write_text(
+            orig_log + "\nBroken path test: `src/timelyrt/does_not_exist_fv4.py`.\n", encoding="utf-8"
+        )
+        ok5, errs5 = verify_docs(sc, docs_root=td_p)
+        assert not ok5 and any("[docs/experiment_log.md]" in e and "non-existent file path" in e for e in errs5), (
+            f"Negative control 5 failed to catch dead path in experiment_log.md: ok={ok5}, errs={errs5}"
         )

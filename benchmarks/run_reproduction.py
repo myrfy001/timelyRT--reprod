@@ -473,11 +473,23 @@ def verify_docs(scorecard: dict[str, Any], *, docs_root: Path = ROOT) -> Tuple[b
         (r"\b964,?207\b", "stale pre-prewarm Fig. 13c C=56 fallback alloc count (prewarmed fb=0 is 709,394)"),
     ]
     paper_audit = (docs_root / "docs/paper_audit.md").read_text(encoding="utf-8")
-    for doc_name, txt in [
+    paper_md_path = docs_root / "docs/timelyrt_k500sm_paper.md"
+    exp_log_path = docs_root / "docs/experiment_log.md"
+    doc_scan_list = [
         ("README.md", readme),
         ("docs/reproduction_report.md", report),
         ("docs/paper_audit.md", paper_audit),
-    ]:
+    ]
+    if paper_md_path.exists():
+        doc_scan_list.append(("docs/timelyrt_k500sm_paper.md", paper_md_path.read_text(encoding="utf-8")))
+    else:
+        errors.append("[docs/timelyrt_k500sm_paper.md] Missing required paper document!")
+    if exp_log_path.exists():
+        doc_scan_list.append(("docs/experiment_log.md", exp_log_path.read_text(encoding="utf-8")))
+    else:
+        errors.append("[docs/experiment_log.md] Missing required experiment log document!")
+
+    for doc_name, txt in doc_scan_list:
         for pattern, reason in forbidden:
             if re.search(pattern, txt):
                 errors.append(f"[{doc_name}] Contains forbidden stale claim `{pattern}` ({reason})")
@@ -682,6 +694,8 @@ def verify_docs(scorecard: dict[str, Any], *, docs_root: Path = ROOT) -> Tuple[b
                     _expect_series_in_cell(lineno, "0.6B Cold TimelyRT", cells[1], tr_v)
                     _expect_series_in_cell(lineno, "0.6B Cold SGLang", cells[2], sg_v)
                     _expect_series_in_cell(lineno, "0.6B Cold vLLM", cells[3], vl_v)
+                    exp_vl_ratios = [a / b for a, b in zip(tr_v, vl_v)]
+                    _check_ratios_in_cell(lineno, "0.6B Cold vs vLLM", cells[4], exp_vl_ratios, tol=0.02)
                 elif "Qwen3-0.6B" in row_lbl and "Warm-Prefix" in row_lbl:
                     verified_3way_rows += 1
                     tr_v = [float(tr_06_raw["warm_shared_prefix"][c]["output_tput_tok_s"]) for c in ("1", "16", "32", "64")]
@@ -690,6 +704,8 @@ def verify_docs(scorecard: dict[str, Any], *, docs_root: Path = ROOT) -> Tuple[b
                     _expect_series_in_cell(lineno, "0.6B Warm TimelyRT", cells[1], tr_v)
                     _expect_series_in_cell(lineno, "0.6B Warm SGLang", cells[2], sg_v)
                     _expect_series_in_cell(lineno, "0.6B Warm vLLM", cells[3], vl_v)
+                    exp_vl_ratios = [a / b for a, b in zip(tr_v, vl_v)]
+                    _check_ratios_in_cell(lineno, "0.6B Warm vs vLLM", cells[4], exp_vl_ratios, tol=0.02)
                 elif "Stop-String" in row_lbl and "C=32" in row_lbl:
                     tr_t = float(tr_06_raw["cold_with_stop_string"]["32"]["output_tput_tok_s"])
                     sg_t = float(sgl_06_raw["cold_with_stop_string"]["32"]["output_tput_tok_s"])

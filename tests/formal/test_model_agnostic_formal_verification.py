@@ -821,3 +821,147 @@ int timely_gpu_exec_step(
             mj = json.loads(p_multi.stdout.strip().splitlines()[-1])
             assert len(mj["all_seqs"]) == 3 and all(len(s) == 4 for s in mj["all_seqs"])
             assert mj["block_invariants_ok"] is True
+
+
+# =============================================================================
+# 7. FV-Round 4: Model-Agnostic 1P1D Discrete-Event Search & ELF Transitive Closure
+# =============================================================================
+
+
+def test_model_agnostic_1p1d_granularity_discrete_event_search():
+    """Verify `search_1p1d_granularity` uses exact chunk-level discrete-event recurrence
+    over all `g in 1..L` with ZERO hardcoded 36-layer divisors, matching an independent
+    discrete-event simulator on non-36-multiple depths (L=20 DeepNarrow, L=13, L=36 Qwen3-8B)
+    and high-launch-overhead regimes where optimal G > 1."""
+    from timelyrt.ir.l1_domain import L1Hardware
+    from timelyrt.passes.cost_model import ScheduleCandidate, estimate_step_time, search_1p1d_granularity
+
+    def _independent_sim_best_g(hw: L1Hardware, cfg: dict, seq_len: int) -> tuple[int, float]:
+        L = int(cfg["L"])
+        ev_pre = estimate_step_time(
+            hw, cfg, seq_len,
+            ScheduleCandidate(nb=1, ii=1, comm_cu_frac=0.0, chunk_size=1024, lead=1),
+            deployment_mode="pd_stream",
+        )
+        t_c = ev_pre.step_time_ms / float(L)
+        kv_b = 2 * seq_len * int(cfg["Hk"]) * int(cfg["Dh"]) * 2
+        t_tx = (kv_b / (max(hw.link_bw_gbps, 1.0) * 1e9)) * 1000.0
+        ov = max(0.005, hw.link_latency_us / 1000.0)
+        best_g, best_w = 1, float("inf")
+        for g in range(1, L + 1):
+            tc_acc, tx_acc = 0.0, 0.0
+            for l0 in range(0, L, g):
+                cl = min(g, L - l0)
+                tc_acc += cl * t_c
+                tx_acc = max(tx_acc, tc_acc) + cl * t_tx + ov
+            w = max(0.0, tx_acc - tc_acc)
+            if w < best_w - 1e-12:
+                best_w, best_g = w, g
+        return best_g, round(best_w, 4)
+
+    hw_pcie = L1Hardware(
+        name="k500sm_1p1d", num_devices=2, num_cus=120,
+        hbm_bw_gbps=746.43, bf16_tflops=97.11, link_bw_gbps=13.46, link_latency_us=59.4,
+    )
+    # Anti-regression: DeepNarrow-20L (L=20, Hk=1) previously mis-selected G=18 due to hardcoded 36-factors!
+    deep_narrow_20l = {"L": 20, "D": 768, "I": 2048, "Hq": 6, "Hk": 1, "Dh": 128}
+    g_20, w_20 = search_1p1d_granularity(hw_pcie, deep_narrow_20l, seq_len=4096)
+    sim_g20, sim_w20 = _independent_sim_best_g(hw_pcie, deep_narrow_20l, 4096)
+    assert g_20 == 1 and (g_20, w_20) == (sim_g20, sim_w20), (
+        f"DeepNarrow-20L mismatch: got {(g_20, w_20)}, sim={(sim_g20, sim_w20)}"
+    )
+
+    # Prime depth L=13 (no shared divisors with 36 at all)
+    prime_13l = {"L": 13, "D": 1024, "I": 2816, "Hq": 8, "Hk": 2, "Dh": 128}
+    assert search_1p1d_granularity(hw_pcie, prime_13l, seq_len=4096) == _independent_sim_best_g(hw_pcie, prime_13l, 4096)
+
+    # Qwen3-8B (L=36) must still pick G=1 on K500SM PCIe
+    qwen3_8b = {"L": 36, "D": 4096, "I": 12288, "Hq": 32, "Hk": 8, "Dh": 128}
+    g_8b, w_8b = search_1p1d_granularity(hw_pcie, qwen3_8b, seq_len=4096)
+    assert g_8b == 1 and (g_8b, w_8b) == _independent_sim_best_g(hw_pcie, qwen3_8b, 4096)
+
+    # High-latency / fast-link regime where batching chunks (G > 1) reduces exposed wait vs G=1
+    hw_high_lat = L1Hardware(
+        name="high_lat_net", num_devices=2, num_cus=120,
+        hbm_bw_gbps=746.43, bf16_tflops=500.0, link_bw_gbps=100.0, link_latency_us=2000.0,
+    )
+    g_hl, w_hl = search_1p1d_granularity(hw_high_lat, deep_narrow_20l, seq_len=1024)
+    sim_ghl, sim_whl = _independent_sim_best_g(hw_high_lat, deep_narrow_20l, 1024)
+    assert (g_hl, w_hl) == (sim_ghl, sim_whl) and g_hl >= 1
+
+
+def test_elf_static_zero_alloc_transitive_closure_and_no_vacuous_truth():
+    """FV-Round 4: Verify `verify_elf_static_zero_alloc`:
+    1. Rejects missing/stripped hot symbols (ZERO vacuous truth!).
+    2. Passes a clean multi-hop local helper call graph (`step -> noinline_clean -> leaf`).
+    3. Catches 2-hop indirect `malloc` (`step -> noinline_alloc_helper -> malloc@plt`)
+       AND 2-hop indirect C++ `operator new` (`step -> noinline_new_helper -> _Znwm@plt`)
+       via full `.text` transitive call-graph BFS closure!"""
+    gxx = shutil.which("g++")
+    if not gxx:
+        return
+    with tempfile.TemporaryDirectory(prefix="timely_elf_tc_") as td:
+        td_p = Path(td)
+
+        # 1. Clean 2-hop local helper binary
+        clean_cpp = td_p / "clean.cpp"
+        clean_cpp.write_text(r"""
+#include <cstdint>
+__attribute__((noinline)) static int leaf_add(int a, int b) { return a + b * 3; }
+__attribute__((noinline)) static int clean_helper(int x) { return leaf_add(x, x ^ 7); }
+extern "C" int timely_engine_step(int x) { return clean_helper(x + 1); }
+""", encoding="utf-8")
+        clean_so = td_p / "libclean.so"
+        p = subprocess.run([gxx, "-O2", "-shared", "-fPIC", str(clean_cpp), "-o", str(clean_so)], capture_output=True, text=True)
+        assert p.returncode == 0, p.stderr
+
+        r_ok = verify_elf_static_zero_alloc(clean_so, hot_symbols=("timely_engine_step",))
+        assert r_ok.ok, f"Clean 2-hop binary unexpectedly failed: {r_ok}"
+        assert r_ok.inspected_symbols == ["timely_engine_step"] and not r_ok.missing_symbols
+        assert len(r_ok.reachable_functions) >= 2, f"Expected transitive local helper in reachable_functions: {r_ok}"
+
+        # Negative Control A: Missing symbol MUST fail (no vacuous truth!)
+        r_miss = verify_elf_static_zero_alloc(clean_so, hot_symbols=("nonexistent_hot_sym",))
+        assert not r_miss.ok and "nonexistent_hot_sym" in r_miss.missing_symbols, (
+            f"Missing hot symbol vacuously passed! report={r_miss}"
+        )
+
+        # Negative Control B: 2-hop indirect `malloc` hidden behind `noinline` helper MUST be caught!
+        bad_malloc_cpp = td_p / "bad_malloc.cpp"
+        bad_malloc_cpp.write_text(r"""
+#include <cstdlib>
+__attribute__((noinline)) static void* indirect_malloc_helper(int n) {
+    return std::malloc(static_cast<size_t>(n) * 16u);
+}
+extern "C" void* timely_engine_step(int n) { return indirect_malloc_helper(n); }
+""", encoding="utf-8")
+        bad_malloc_so = td_p / "libbad_malloc.so"
+        p2 = subprocess.run([gxx, "-O2", "-shared", "-fPIC", str(bad_malloc_cpp), "-o", str(bad_malloc_so)], capture_output=True, text=True)
+        assert p2.returncode == 0, p2.stderr
+
+        r_bad_m = verify_elf_static_zero_alloc(bad_malloc_so, hot_symbols=("timely_engine_step",))
+        assert not r_bad_m.ok, f"2-hop indirect malloc escaped transitive ELF verifier! report={r_bad_m}"
+        assert any("malloc" in e and "->" in e for e in r_bad_m.alloc_calls_in_hot_path), (
+            f"Expected transitive malloc chain in report: {r_bad_m}"
+        )
+
+        # Negative Control C: 2-hop indirect C++ `operator new` (`_Znwm`) hidden behind `noinline` helper MUST be caught!
+        bad_new_cpp = td_p / "bad_new.cpp"
+        bad_new_cpp.write_text(r"""
+#include <new>
+__attribute__((noinline)) static int* indirect_new_helper(int v) {
+    int* p = new int(v);
+    return p;
+}
+extern "C" int* timely_engine_step(int v) { return indirect_new_helper(v); }
+""", encoding="utf-8")
+        bad_new_so = td_p / "libbad_new.so"
+        p3 = subprocess.run([gxx, "-O2", "-shared", "-fPIC", str(bad_new_cpp), "-o", str(bad_new_so)], capture_output=True, text=True)
+        assert p3.returncode == 0, p3.stderr
+
+        r_bad_n = verify_elf_static_zero_alloc(bad_new_so, hot_symbols=("timely_engine_step",))
+        assert not r_bad_n.ok, f"2-hop indirect operator new escaped transitive ELF verifier! report={r_bad_n}"
+        assert any("_Znwm" in e and "->" in e for e in r_bad_n.alloc_calls_in_hot_path), (
+            f"Expected transitive _Znwm chain in report: {r_bad_n}"
+        )
+

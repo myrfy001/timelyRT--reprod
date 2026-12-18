@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import List, Sequence, Tuple
+from typing import Dict, List, Sequence, Set, Tuple
 import re
 import shutil
 import subprocess
@@ -21,20 +22,34 @@ class ElfZeroAllocReport:
     forbidden_libs: List[str] = field(default_factory=list)
     alloc_calls_in_hot_path: List[str] = field(default_factory=list)
     inspected_symbols: List[str] = field(default_factory=list)
+    missing_symbols: List[str] = field(default_factory=list)
+    reachable_functions: List[str] = field(default_factory=list)
     notes: List[str] = field(default_factory=list)
 
 
 _FORBIDDEN_LIBS = ("libtorch", "libc10", "vllm", "sglang")
-_ALLOC_CALLEES = (
+_ALLOC_CALLEES = frozenset({
     "malloc",
     "calloc",
     "realloc",
+    "posix_memalign",
+    "aligned_alloc",
     "_Znwm",  # operator new(size_t)
     "_Znam",  # operator new[](size_t)
+    "_ZnwmRKSt9nothrow_t",
+    "_ZnamRKSt9nothrow_t",
     "hipMalloc",
     "hipHostMalloc",
     "hipMallocAsync",
-)
+})
+
+_OBJDUMP_FN_HDR_RE = re.compile(r"^[0-9a-fA-F]+\s+<([^>]+)>:")
+_OBJDUMP_BRANCH_RE = re.compile(r"\t(?:call\w*|jmp\w*|j[a-z]{1,3})\s+.*<([^>]+)>")
+
+
+def _normalize_elf_sym(raw: str) -> str:
+    """Strip `@plt`, `@@VERSION`, and `+0x...` offset suffixes from an objdump symbol."""
+    return raw.split("@", 1)[0].split("+", 1)[0].strip()
 
 
 def verify_elf_static_zero_alloc(
@@ -42,54 +57,113 @@ def verify_elf_static_zero_alloc(
     *,
     hot_symbols: Sequence[str] = ("timely_engine_step",),
 ) -> ElfZeroAllocReport:
-    """ELF static call-graph & linkage verifier for compiled `.so` / `.o` artifacts.
+    """ELF static transitive call-graph & linkage verifier for compiled `.so` / `.o` artifacts.
 
-    1. Checks `readelf -d` / `ldd` to guarantee ZERO forbidden framework linkage
+    1. Requires `readelf` and `objdump` to be installed and EVERY symbol in `hot_symbols`
+       to be present in the binary (eliminating vacuous-truth passes on stripped or
+       misnamed binaries).
+    2. Checks `readelf -d` to guarantee ZERO forbidden framework linkage
        (`libtorch`, `libc10`, `vllm`, `sglang`).
-    2. Disassembles each steady-state hot symbol via `objdump -d` and scans direct
-       `call`/`jmp` targets to guarantee ZERO direct heap/device allocations
-       (`malloc`, `calloc`, `realloc`, `operator new`, `hipMalloc`, `hipHostMalloc`).
+    3. Parses the full `.text` disassembly call graph via `objdump -d` and performs BFS
+       transitive closure from every symbol in `hot_symbols` over all reachable local
+       functions (including `.cold` / `.part` / noinline helpers), guaranteeing ZERO direct
+       or indirect heap/device allocations (`malloc`, `calloc`, `realloc`, `operator new`,
+       `hipMalloc`, `hipHostMalloc`, `hipMallocAsync`).
     """
     bp = Path(binary_path)
-    rep = ElfZeroAllocReport(ok=True, binary_path=str(bp))
+    rep = ElfZeroAllocReport(ok=False, binary_path=str(bp))
     if not bp.exists():
-        rep.ok = False
         rep.notes.append(f"Binary not found: {bp}")
+        return rep
+    if not hot_symbols:
+        rep.notes.append("hot_symbols must be non-empty (refusing vacuous verification)")
+        return rep
+
+    readelf = shutil.which("readelf")
+    objdump = shutil.which("objdump")
+    if not readelf:
+        rep.notes.append("Required tool `readelf` not found in PATH (refusing vacuous pass)")
+    if not objdump:
+        rep.notes.append("Required tool `objdump` not found in PATH (refusing vacuous pass)")
+    if not readelf or not objdump:
         return rep
 
     # 1. Dynamic dependency check (zero libtorch/vllm/sglang)
-    readelf = shutil.which("readelf")
-    if readelf:
-        p = subprocess.run([readelf, "-d", str(bp)], capture_output=True, text=True)
-        for line in p.stdout.splitlines():
-            if "(NEEDED)" in line:
-                low = line.lower()
-                for flib in _FORBIDDEN_LIBS:
-                    if flib in low:
-                        rep.forbidden_libs.append(line.strip())
+    p_re = subprocess.run([readelf, "-d", str(bp)], capture_output=True, text=True)
+    if p_re.returncode != 0:
+        rep.notes.append(f"readelf -d failed (rc={p_re.returncode}): {p_re.stderr.strip()}")
+        return rep
+    for line in p_re.stdout.splitlines():
+        if "(NEEDED)" in line:
+            low = line.lower()
+            for flib in _FORBIDDEN_LIBS:
+                if flib in low:
+                    rep.forbidden_libs.append(line.strip())
 
-    # 2. Static disassembly check on steady-state hot symbols
-    objdump = shutil.which("objdump")
-    if objdump:
-        for sym in hot_symbols:
-            p = subprocess.run(
-                [objdump, "-d", f"--disassemble={sym}", str(bp)],
-                capture_output=True,
-                text=True,
-            )
-            if f"<{sym}>:" not in p.stdout:
-                rep.notes.append(f"Symbol '{sym}' not found in {bp.name}")
+    # 2. Full-binary `.text` disassembly & local call-graph extraction
+    p_od = subprocess.run([objdump, "-d", str(bp)], capture_output=True, text=True)
+    if p_od.returncode != 0:
+        rep.notes.append(f"objdump -d failed (rc={p_od.returncode}): {p_od.stderr.strip()}")
+        return rep
+
+    local_funcs: Set[str] = set()
+    call_graph: Dict[str, Set[str]] = {}
+    cur_fn: str | None = None
+    for line in p_od.stdout.splitlines():
+        hm = _OBJDUMP_FN_HDR_RE.match(line)
+        if hm:
+            raw_name = hm.group(1)
+            # Skip PLT stubs (e.g. `<malloc@plt>:`) so external stubs never shadow alloc detection
+            if "@plt" in raw_name:
+                cur_fn = None
                 continue
-            rep.inspected_symbols.append(sym)
-            for line in p.stdout.splitlines():
-                if "\tcall" in line or "\tjmp" in line:
-                    m = re.search(r"<([^>@+]+)", line)
-                    if m:
-                        callee = m.group(1)
-                        if callee in _ALLOC_CALLEES:
-                            rep.alloc_calls_in_hot_path.append(f"{sym} -> {callee}")
+            cur_fn = _normalize_elf_sym(raw_name)
+            local_funcs.add(cur_fn)
+            call_graph.setdefault(cur_fn, set())
+            continue
+        if cur_fn is None:
+            continue
+        bm = _OBJDUMP_BRANCH_RE.search(line)
+        if bm:
+            tgt = _normalize_elf_sym(bm.group(1))
+            if tgt and tgt != cur_fn:
+                call_graph[cur_fn].add(tgt)
 
-    rep.ok = (len(rep.forbidden_libs) == 0) and (len(rep.alloc_calls_in_hot_path) == 0)
+    # 3. Verify every requested hot symbol is actually present (no vacuous truth!)
+    for sym in hot_symbols:
+        if sym not in local_funcs:
+            rep.missing_symbols.append(sym)
+            rep.notes.append(f"Hot symbol '{sym}' not found in {bp.name}")
+        else:
+            rep.inspected_symbols.append(sym)
+
+    # 4. BFS transitive call-graph closure from all inspected hot symbols
+    visited: Set[str] = set()
+    seen_alloc_edges: Set[str] = set()
+    for root in rep.inspected_symbols:
+        q: deque[Tuple[str, Tuple[str, ...]]] = deque([(root, (root,))])
+        local_visited: Set[str] = {root}
+        visited.add(root)
+        while q:
+            u, chain = q.popleft()
+            for v in sorted(call_graph.get(u, ())):
+                if v in _ALLOC_CALLEES:
+                    edge_str = " -> ".join(chain + (v,))
+                    if edge_str not in seen_alloc_edges:
+                        seen_alloc_edges.add(edge_str)
+                        rep.alloc_calls_in_hot_path.append(edge_str)
+                elif v in local_funcs and v not in local_visited:
+                    local_visited.add(v)
+                    visited.add(v)
+                    q.append((v, chain + (v,)))
+
+    rep.reachable_functions = sorted(visited)
+    rep.ok = (
+        len(rep.missing_symbols) == 0
+        and len(rep.inspected_symbols) == len(hot_symbols)
+        and len(rep.forbidden_libs) == 0
+        and len(rep.alloc_calls_in_hot_path) == 0
+    )
     return rep
 
 
