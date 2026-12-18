@@ -412,14 +412,15 @@ public:
     }
 
     /* Prewarm FlatPlanCache at engine initialization (before steady state) using
-     * hipblasLtMatmulAlgoGetHeuristic + one warmup launch so steady-state non-graph steps
-     * hit hipblasLtMatmul 100% with ZERO librocblas fallback and ZERO host heap allocations! */
+     * hipblasLtMatmulAlgoGetHeuristic + empirical comparison against hipblasGemmEx (rocBLAS)
+     * so we ONLY choose hipblasLt when its best candidate is genuinely faster than rocBLAS! (BUG-8) */
     void prewarm_plan(
         hipStream_t stream,
         int M, int N, int K,
         const hip_bfloat16* A,
         const hip_bfloat16* B,
-        hip_bfloat16* C
+        hip_bfloat16* C,
+        hipblasHandle_t fallback_blas = nullptr
     ) {
         if (M <= 1) return;
         uint64_t key = ((uint64_t)(uint32_t)M << 40) ^ ((uint64_t)(uint32_t)N << 20) ^ (uint64_t)(uint32_t)K;
@@ -445,12 +446,37 @@ public:
         hipblasLtMatmulPreferenceDestroy(pref);
 
         const float alpha = 1.0f, beta = 0.0f;
+        hipEvent_t ev0 = nullptr, ev1 = nullptr;
+        hipEventCreate(&ev0);
+        hipEventCreate(&ev1);
+
+        // Benchmark hipblasGemmEx (rocBLAS) baseline if handle provided (BUG-8)
+        float rocblas_ms = 1e9f;
+        if (fallback_blas != nullptr) {
+            hipblasSetStream(fallback_blas, stream);
+            hipblasStatus_t wst = hipblasGemmEx(
+                fallback_blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
+                N, M, K, &alpha, B, HIP_R_16BF, K, A, HIP_R_16BF, K,
+                &beta, C, HIP_R_16BF, N, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT
+            );
+            if (wst == HIPBLAS_STATUS_SUCCESS) {
+                hipEventRecord(ev0, stream);
+                hipblasStatus_t rst = hipblasGemmEx(
+                    fallback_blas, HIPBLAS_OP_T, HIPBLAS_OP_N,
+                    N, M, K, &alpha, B, HIP_R_16BF, K, A, HIP_R_16BF, K,
+                    &beta, C, HIP_R_16BF, N, HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT
+                );
+                hipEventRecord(ev1, stream);
+                hipEventSynchronize(ev1);
+                if (rst == HIPBLAS_STATUS_SUCCESS) {
+                    hipEventElapsedTime(&rocblas_ms, ev0, ev1);
+                }
+            }
+        }
+
+        float best_ms = 1e9f;
+        int best_k = -1;
         if (st == HIPBLAS_STATUS_SUCCESS && ret_cnt > 0) {
-            hipEvent_t ev0 = nullptr, ev1 = nullptr;
-            hipEventCreate(&ev0);
-            hipEventCreate(&ev1);
-            float best_ms = 1e9f;
-            int best_k = -1;
             int lim = (ret_cnt < 16) ? ret_cnt : 16;
             for (int k = 0; k < lim; ++k) {
                 // Warmup once to load code object, then time 1 execution
@@ -475,20 +501,26 @@ public:
                     }
                 }
             }
-            hipEventDestroy(ev0);
-            hipEventDestroy(ev1);
-            if (best_k >= 0) {
-                pl.algo = heur[best_k].algo;
-                pl.use_lt = true;
-            }
         }
-        if (pl.use_lt) {
+        hipEventDestroy(ev0);
+        hipEventDestroy(ev1);
+
+        if (best_k >= 0 && best_ms < rocblas_ms) {
+            pl.algo = heur[best_k].algo;
+            pl.use_lt = true;
             insert_slot(key, pl);
         } else {
             hipblasLtMatmulDescDestroy(pl.desc);
             hipblasLtMatrixLayoutDestroy(pl.layA);
             hipblasLtMatrixLayoutDestroy(pl.layB);
             hipblasLtMatrixLayoutDestroy(pl.layC);
+            pl.desc = nullptr;
+            pl.layA = pl.layB = pl.layC = nullptr;
+            pl.use_lt = false;
+            if (fallback_blas != nullptr && rocblas_ms < 1e8f) {
+                // Record rocBLAS winner in FlatPlanCache so steady-state never re-searches
+                insert_slot(key, pl);
+            }
         }
     }
 

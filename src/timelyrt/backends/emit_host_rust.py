@@ -124,10 +124,20 @@ struct RustSingleTableHost {{
     block_tables: Vec<i32>,
     block_tables_dirty: bool,
 
-    // KV block allocator + prefix cache owned natively by Rust
+    // KV block allocator + true LRU prefix cache owned natively by Rust (R-10 & R-11 unified state machine!)
+    // Invariant: every block b in 0..num_kv is in EXACTLY ONE state:
+    //   (a) in `free_blocks` (pin_count[b]==0 && block_cache_key[b].is_none()),
+    //   (b) pinned by >=1 active request (pin_count[b]>0; may also be in prefix_cache),
+    //   (c) unpinned cached in `prefix_cache` (pin_count[b]==0 && block_cache_key[b].is_some()).
+    num_kv_blocks: usize,
     free_blocks: Vec<i32>,
     pin_count: Vec<i32>,
     prefix_cache: HashMap<(u64, u64), i32>,
+    block_cache_key: Vec<Option<(u64, u64)>>,
+    lru_stamp: Vec<u64>,
+    lru_clock: u64,
+    cache_hits: usize,
+    cache_evictions: usize,
 
     // Pre-allocated packed step metadata buffers (zero heap alloc in step loop!)
     h_tok_ids: Vec<i32>,
@@ -145,7 +155,7 @@ struct RustSingleTableHost {{
 }}
 
 impl RustSingleTableHost {{
-    fn new(model_dir: &str, max_reqs: usize, max_seq_len: usize, chunk_size: usize, lead_steps: usize) -> (Self, TimelyMemStats) {{
+    fn new(model_dir: &str, max_reqs: usize, max_seq_len: usize, chunk_size: usize, lead_steps: usize, max_kv_blocks_cap: usize) -> (Self, TimelyMemStats) {{
         let c_dir = CString::new(model_dir).expect("valid model_dir");
         let max_blocks_per_req = (max_seq_len + CFG_BLOCK_SIZE - 1) / CFG_BLOCK_SIZE;
         let lead = if lead_steps >= 1 {{ 1 }} else {{ 0 }};
@@ -164,7 +174,11 @@ impl RustSingleTableHost {{
         assert!(!eng.is_null(), "timely_engine_create failed");
         let mut ms = TimelyMemStats::default();
         unsafe {{ timely_engine_get_mem_stats(eng, &mut ms); }}
-        let num_kv = ms.num_kv_blocks as usize;
+        let num_kv = if max_kv_blocks_cap > 0 {{
+            std::cmp::min(ms.num_kv_blocks as usize, max_kv_blocks_cap)
+        }} else {{
+            ms.num_kv_blocks as usize
+        }};
         let mut free_blocks = Vec::with_capacity(num_kv);
         for i in (0..num_kv).rev() {{ free_blocks.push(i as i32); }}
 
@@ -188,9 +202,15 @@ impl RustSingleTableHost {{
             req_outputs: vec![Vec::new(); max_reqs],
             block_tables: vec![0; max_reqs * max_blocks_per_req],
             block_tables_dirty: true,
+            num_kv_blocks: num_kv,
             free_blocks,
             pin_count: vec![0; num_kv],
             prefix_cache: HashMap::with_capacity(num_kv),
+            block_cache_key: vec![None; num_kv],
+            lru_stamp: vec![0; num_kv],
+            lru_clock: 0,
+            cache_hits: 0,
+            cache_evictions: 0,
             h_tok_ids: vec![0; chunk_size],
             h_positions: vec![0; chunk_size],
             h_slots: vec![0; chunk_size],
@@ -210,7 +230,43 @@ impl RustSingleTableHost {{
             self.pin_count[b as usize] = 1;
             return b;
         }}
+        // R-10: True LRU eviction of unpinned prefix_cache block (pin_count == 0 && cached)!
+        let mut best_blk: i32 = -1;
+        let mut best_stamp: u64 = u64::MAX;
+        for b in 0..self.num_kv_blocks {{
+            if self.pin_count[b] == 0 && self.block_cache_key[b].is_some() && self.lru_stamp[b] < best_stamp {{
+                best_stamp = self.lru_stamp[b];
+                best_blk = b as i32;
+            }}
+        }}
+        if best_blk >= 0 {{
+            if let Some(old_key) = self.block_cache_key[best_blk as usize].take() {{
+                self.prefix_cache.remove(&old_key);
+            }}
+            self.lru_stamp[best_blk as usize] = 0;
+            self.pin_count[best_blk as usize] = 1;
+            self.cache_evictions += 1;
+            return best_blk;
+        }}
         -1
+    }}
+
+    fn verify_block_invariants(&self) -> bool {{
+        let mut in_free = vec![false; self.num_kv_blocks];
+        for &b in &self.free_blocks {{
+            if b < 0 || (b as usize) >= self.num_kv_blocks {{ return false; }}
+            let bu = b as usize;
+            if in_free[bu] || self.pin_count[bu] != 0 || self.block_cache_key[bu].is_some() {{ return false; }}
+            in_free[bu] = true;
+        }}
+        for b in 0..self.num_kv_blocks {{
+            let cached = self.block_cache_key[b].is_some();
+            if cached {{
+                if self.prefix_cache.get(&self.block_cache_key[b].unwrap()) != Some(&(b as i32)) {{ return false; }}
+            }}
+            if !in_free[b] && self.pin_count[b] == 0 && !cached {{ return false; }}
+        }}
+        true
     }}
 
     fn submit(&mut self, prompt: &[i32], max_new: usize) -> usize {{
@@ -234,6 +290,9 @@ impl RustSingleTableHost {{
                     let bh = hash_block_16(ph, &prompt[bi * CFG_BLOCK_SIZE..(bi + 1) * CFG_BLOCK_SIZE]);
                     if let Some(&blk) = self.prefix_cache.get(&(ph, bh)) {{
                         self.pin_count[blk as usize] += 1;
+                        self.lru_clock += 1;
+                        self.lru_stamp[blk as usize] = self.lru_clock;
+                        self.cache_hits += 1;
                         self.block_tables[r * self.max_blocks_per_req + bi] = blk;
                         self.req_num_blocks[r] = bi + 1;
                         self.req_prompt_pos[r] = (bi + 1) * CFG_BLOCK_SIZE;
@@ -274,18 +333,23 @@ impl RustSingleTableHost {{
             let mut all_decode = true;
 
             // 1. Schedule decode requests
+            let mut scheduled_in_step = vec![false; self.max_reqs];
             for r in 0..self.max_reqs {{
                 if num_tokens >= self.chunk_size {{ break; }}
                 if self.req_status[r] != 2 {{ continue; }}
                 if self.req_gen_cnt[r] >= self.req_max_new[r] {{
                     self.req_status[r] = 0;
+                    self.req_has_gpu_tok[r] = 0;
                     continue;
                 }}
                 let pos = self.req_seq_len[r];
                 let need_blk = pos / CFG_BLOCK_SIZE;
                 if need_blk >= self.req_num_blocks[r] {{
                     let blk = self.alloc_block();
-                    if blk < 0 {{ continue; }}
+                    if blk < 0 {{
+                        self.req_has_gpu_tok[r] = 0;
+                        continue;
+                    }}
                     self.block_tables[r * self.max_blocks_per_req + need_blk] = blk;
                     self.req_num_blocks[r] = need_blk + 1;
                     self.block_tables_dirty = true;
@@ -301,11 +365,17 @@ impl RustSingleTableHost {{
                 self.req_seq_len[r] = pos + 1;
                 self.req_gen_cnt[r] += 1;
                 self.req_has_gpu_tok[r] = 1;
+                scheduled_in_step[r] = true;
                 num_tokens += 1;
                 num_samples += 1;
             }}
+            for r in 0..self.max_reqs {{
+                if self.req_status[r] == 2 && !scheduled_in_step[r] {{
+                    self.req_has_gpu_tok[r] = 0;
+                }}
+            }}
 
-            // 2. Schedule chunked prefill requests
+            // 2. Schedule chunked prefill requests (R-11: NEVER cast -1i32 to usize on alloc failure!)
             for r in 0..self.max_reqs {{
                 if num_tokens >= self.chunk_size {{ break; }}
                 if self.req_status[r] != 1 {{ continue; }}
@@ -313,11 +383,13 @@ impl RustSingleTableHost {{
                 let plen = self.req_prompts[r].len();
                 let ppos = self.req_prompt_pos[r];
                 let take = std::cmp::min(plen - ppos, self.chunk_size - num_tokens);
+                let mut taken = 0usize;
                 for i in 0..take {{
                     let pos = ppos + i;
                     let need_blk = pos / CFG_BLOCK_SIZE;
                     if need_blk >= self.req_num_blocks[r] {{
                         let blk = self.alloc_block();
+                        if blk < 0 {{ break; }}
                         self.block_tables[r * self.max_blocks_per_req + need_blk] = blk;
                         self.req_num_blocks[r] = need_blk + 1;
                         self.block_tables_dirty = true;
@@ -329,10 +401,11 @@ impl RustSingleTableHost {{
                     self.h_req_idx[num_tokens] = r as i32;
                     self.h_use_prev[num_tokens] = 0;
                     num_tokens += 1;
+                    taken += 1;
                 }}
-                self.req_prompt_pos[r] += take;
-                self.req_seq_len[r] += take;
-                if self.req_prompt_pos[r] >= plen {{
+                self.req_prompt_pos[r] += taken;
+                self.req_seq_len[r] += taken;
+                if self.req_prompt_pos[r] >= plen && taken > 0 {{
                     self.h_samp_rows[num_samples] = (num_tokens - 1) as i32;
                     self.h_samp_reqs[num_samples] = r as i32;
                     num_samples += 1;
@@ -344,7 +417,12 @@ impl RustSingleTableHost {{
                     for bi in 0..full_blks {{
                         let bh = hash_block_16(ph, &self.req_prompts[r][bi * CFG_BLOCK_SIZE..(bi + 1) * CFG_BLOCK_SIZE]);
                         let blk = self.block_tables[r * self.max_blocks_per_req + bi];
-                        self.prefix_cache.entry((ph, bh)).or_insert(blk);
+                        if blk >= 0 && self.block_cache_key[blk as usize].is_none() && !self.prefix_cache.contains_key(&(ph, bh)) {{
+                            self.prefix_cache.insert((ph, bh), blk);
+                            self.block_cache_key[blk as usize] = Some((ph, bh));
+                            self.lru_clock += 1;
+                            self.lru_stamp[blk as usize] = self.lru_clock;
+                        }}
                         ph = bh;
                     }}
                 }}
@@ -430,19 +508,21 @@ impl RustSingleTableHost {{
             }}
         }}
 
-        // Release request slots
+        // Release request slots (R-10: NEVER push cached blocks back to free_blocks!)
         for &r in &slots {{
             for bi in 0..self.req_num_blocks[r] {{
                 let blk = self.block_tables[r * self.max_blocks_per_req + bi];
                 if blk >= 0 {{
-                    self.pin_count[blk as usize] -= 1;
-                    if self.pin_count[blk as usize] == 0 {{
+                    let bu = blk as usize;
+                    self.pin_count[bu] -= 1;
+                    if self.pin_count[bu] == 0 && self.block_cache_key[bu].is_none() {{
                         self.free_blocks.push(blk);
                     }}
                 }}
             }}
             self.req_num_blocks[r] = 0;
             self.req_status[r] = 0;
+            self.req_has_gpu_tok[r] = 0;
         }}
         let total_ms = t0.elapsed().as_secs_f64() * 1e3;
         let out_seqs = slots.iter().map(|&r| self.req_outputs[r].clone()).collect();
@@ -468,26 +548,64 @@ fn main() {{
     let batch_size: usize = args[2].parse().expect("batch_size");
     let max_new: usize = args[3].parse().expect("max_new_tokens");
     let lead: usize = if args.len() >= 5 {{ args[4].parse().unwrap_or({lead_default}) }} else {{ {lead_default} }};
-    let prompt_ids: Vec<i32> = if args.len() >= 6 {{
-        args[5].split(',').filter_map(|s| s.trim().parse::<i32>().ok()).collect()
-    }} else {{
-        vec![9707, 11, 358, 1079, 264]
-    }};
+    let mut prompts_parsed: Vec<Vec<i32>> = Vec::new();
+    if args.len() >= 6 {{
+        let raw_arg = if let Some(path) = args[5].strip_prefix('@') {{
+            std::fs::read_to_string(path).expect("read prompts file")
+        }} else {{
+            args[5].clone()
+        }};
+        for part in raw_arg.split(';').filter(|s| !s.trim().is_empty()) {{
+            let seq: Vec<i32> = part.split(',').filter_map(|s| s.trim().parse::<i32>().ok()).collect();
+            if !seq.is_empty() {{ prompts_parsed.push(seq); }}
+        }}
+    }}
+    if prompts_parsed.is_empty() {{
+        prompts_parsed.push(vec![9707, 11, 358, 1079, 264]);
+    }}
+    let max_kv_cap: usize = if args.len() >= 7 {{ args[6].parse().unwrap_or(0) }} else {{ 0 }};
+    let aba_mode: bool = args.len() >= 8 && args[7] == "aba";
 
     let max_reqs = std::cmp::max(batch_size, {max_reqs_default});
-    let (mut host, ms) = RustSingleTableHost::new(model_dir, max_reqs, 4096, {chunk_default}, lead);
+    let (mut host, ms) = RustSingleTableHost::new(model_dir, max_reqs, 4096, {chunk_default}, lead, max_kv_cap);
 
-    // Warmup 1 short run with distinct dummy tokens so HIP graph + hipBLASLt plans warm without prefix cache pollution
-    let dummy: Vec<i32> = (0..prompt_ids.len()).map(|i| 100 + (i as i32 % 50)).collect();
+    if aba_mode && prompts_parsed.len() >= 2 {{
+        let pa = prompts_parsed[0].clone();
+        let pb = prompts_parsed[1].clone();
+        let (sa1, _, _, _) = host.run_batch(&[pa.clone()], max_new);
+        let hits_after_a1 = host.cache_hits;
+        let (sb, _, _, _) = host.run_batch(&[pb], max_new);
+        let evicts_after_b = host.cache_evictions;
+        let (sa2, _, _, _) = host.run_batch(&[pa], max_new);
+        let hits_after_a2 = host.cache_hits;
+        let inv_ok = host.verify_block_invariants();
+        println!(
+            "{{{{\\"target\\":\\"rust_native_aba\\",\\"max_kv_cap\\":{{}},\\"hits_after_a1\\":{{}},\\"evicts_after_b\\":{{}},\\"hits_after_a2\\":{{}},\\"total_evictions\\":{{}},\\"block_invariants_ok\\":{{}},\\"a1_eq_a2\\":{{}},\\"a1_seq\\":[{{}}],\\"b_seq\\":[{{}}],\\"a2_seq\\":[{{}}]}}}}",
+            max_kv_cap, hits_after_a1, evicts_after_b, hits_after_a2, host.cache_evictions, inv_ok, sa1[0] == sa2[0],
+            sa1[0].iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","),
+            sb[0].iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","),
+            sa2[0].iter().map(|t| t.to_string()).collect::<Vec<_>>().join(",")
+        );
+        return;
+    }}
+
+    // Warmup 1 short run with distinct dummy tokens
+    let dummy: Vec<i32> = (0..prompts_parsed[0].len()).map(|i| 100 + (i as i32 % 50)).collect();
     let _ = host.run_batch(&vec![dummy; batch_size], 6);
 
-    let prompts = vec![prompt_ids; batch_size];
+    let prompts: Vec<Vec<i32>> = (0..batch_size).map(|i| prompts_parsed[i % prompts_parsed.len()].clone()).collect();
     let (seqs, total_ms, prep_us, bub_us) = host.run_batch(&prompts, max_new);
     let tput = (batch_size * max_new) as f64 / (total_ms / 1000.0);
+    let all_seqs_json: String = seqs.iter().map(|s| {{
+        format!("[{{}}]", s.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","))
+    }}).collect::<Vec<_>>().join(",");
+    let inv_ok = host.verify_block_invariants();
     println!(
-        "{{{{\\"target\\":\\"rust_native_host\\",\\"batch\\":{{}},\\"max_new\\":{{}},\\"lead\\":{{}},\\"total_ms\\":{{:.3}},\\"throughput_tok_s\\":{{:.2}},\\"cpu_prep_us\\":{{:.2}},\\"gpu_bubble_us\\":{{:.2}},\\"kv_capacity_tokens\\":{{}},\\"first_seq\\":[{{}}]}}}}",
+        "{{{{\\"target\\":\\"rust_native_host\\",\\"batch\\":{{}},\\"max_new\\":{{}},\\"lead\\":{{}},\\"total_ms\\":{{:.3}},\\"throughput_tok_s\\":{{:.2}},\\"cpu_prep_us\\":{{:.2}},\\"gpu_bubble_us\\":{{:.2}},\\"kv_capacity_tokens\\":{{}},\\"cache_hits\\":{{}},\\"cache_evictions\\":{{}},\\"block_invariants_ok\\":{{}},\\"first_seq\\":[{{}}],\\"all_seqs\\":[{{}}]}}}}",
         batch_size, max_new, lead, total_ms, tput, prep_us, bub_us, ms.kv_capacity_tokens,
-        seqs[0].iter().map(|t| t.to_string()).collect::<Vec<_>>().join(",")
+        host.cache_hits, host.cache_evictions, inv_ok,
+        seqs[0].iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","),
+        all_seqs_json
     );
 }}
 '''

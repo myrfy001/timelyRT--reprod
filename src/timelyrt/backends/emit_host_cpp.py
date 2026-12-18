@@ -390,7 +390,8 @@ inline uint64_t hash_tokens_16(uint64_t parent_hash, const int32_t* toks, int n)
 }}
 
 /* Fixed-Capacity Open-Addressing LRU Prefix Cache (STRICTLY ZERO dynamic allocations after init!)
- * Supports O(1) lookup, O(1) touch-to-MRU, O(1) insert, O(1) evict of LRU unpinned block (`pin_count == 0`). */
+ * Uses Knuth Backward-Shift Deletion (R-6): ZERO tombstones (`state` strictly in {{0, 1}}) so
+ * probe lengths NEVER degrade under churn; supports O(1) lookup, touch, insert, LRU evict, & clear! */
 struct FlatPrefixCache {{
     struct Entry {{
         uint64_t parent_hash = 0;
@@ -398,7 +399,7 @@ struct FlatPrefixCache {{
         int32_t phys_block = -1;
         int32_t lru_prev = -1;
         int32_t lru_next = -1;
-        uint8_t state = 0; // 0=empty, 1=occupied, 2=tombstone
+        uint8_t state = 0; // strictly 0=empty or 1=occupied (NO tombstones!)
     }};
     Entry* table = nullptr;
     int32_t* block_to_slot = nullptr;
@@ -449,12 +450,36 @@ struct FlatPrefixCache {{
         if (lru_tail < 0) lru_tail = idx;
     }}
 
+    /* Backward-shift deletion preserving linear-probing invariants & updating LRU/block_to_slot links */
+    void erase_slot_backward_shift(int del_idx) {{
+        int hole = del_idx;
+        int cur = (hole + 1) & mask;
+        while (table[cur].state == 1) {{
+            int home = (int)(mix(table[cur].parent_hash, table[cur].block_hash) & (uint64_t)mask);
+            if (((hole - home) & mask) < ((cur - home) & mask)) {{
+                int p = table[cur].lru_prev;
+                int n = table[cur].lru_next;
+                table[hole] = table[cur];
+                if (p >= 0) table[p].lru_next = hole; else lru_head = hole;
+                if (n >= 0) table[n].lru_prev = hole; else lru_tail = hole;
+                if (table[hole].phys_block >= 0) block_to_slot[table[hole].phys_block] = hole;
+                hole = cur;
+            }}
+            cur = (cur + 1) & mask;
+        }}
+        table[hole].state = 0;
+        table[hole].parent_hash = 0;
+        table[hole].block_hash = 0;
+        table[hole].phys_block = -1;
+        table[hole].lru_prev = table[hole].lru_next = -1;
+    }}
+
     int32_t find_and_touch(uint64_t p_hash, uint64_t b_hash) {{
         int idx = (int)(mix(p_hash, b_hash) & (uint64_t)mask);
         for (int probe = 0; probe < cap; ++probe) {{
             Entry& e = table[idx];
             if (e.state == 0) return -1;
-            if (e.state == 1 && e.parent_hash == p_hash && e.block_hash == b_hash) {{
+            if (e.parent_hash == p_hash && e.block_hash == b_hash) {{
                 if (idx != lru_head) {{
                     lru_unlink(idx);
                     lru_push_front(idx);
@@ -470,35 +495,22 @@ struct FlatPrefixCache {{
         if (phys_blk < 0 || phys_blk >= max_blocks) return false;
         if (block_to_slot[phys_blk] >= 0) return false; // already cached
         int idx = (int)(mix(p_hash, b_hash) & (uint64_t)mask);
-        int first_tomb = -1;
         for (int probe = 0; probe < cap; ++probe) {{
             Entry& e = table[idx];
-            if (e.state == 1 && e.parent_hash == p_hash && e.block_hash == b_hash) {{
-                return false; // already exists
-            }}
-            if (e.state == 2 && first_tomb < 0) first_tomb = idx;
             if (e.state == 0) {{
-                int target = (first_tomb >= 0) ? first_tomb : idx;
-                table[target].parent_hash = p_hash;
-                table[target].block_hash = b_hash;
-                table[target].phys_block = phys_blk;
-                table[target].state = 1;
-                table[target].lru_prev = table[target].lru_next = -1;
-                block_to_slot[phys_blk] = target;
-                lru_push_front(target);
+                e.parent_hash = p_hash;
+                e.block_hash = b_hash;
+                e.phys_block = phys_blk;
+                e.state = 1;
+                e.lru_prev = e.lru_next = -1;
+                block_to_slot[phys_blk] = idx;
+                lru_push_front(idx);
                 return true;
             }}
+            if (e.parent_hash == p_hash && e.block_hash == b_hash) {{
+                return false; // already exists
+            }}
             idx = (idx + 1) & mask;
-        }}
-        if (first_tomb >= 0) {{
-            table[first_tomb].parent_hash = p_hash;
-            table[first_tomb].block_hash = b_hash;
-            table[first_tomb].phys_block = phys_blk;
-            table[first_tomb].state = 1;
-            table[first_tomb].lru_prev = table[first_tomb].lru_next = -1;
-            block_to_slot[phys_blk] = first_tomb;
-            lru_push_front(first_tomb);
-            return true;
         }}
         return false;
     }}
@@ -511,9 +523,8 @@ struct FlatPrefixCache {{
             int32_t blk = table[cur].phys_block;
             if (blk >= 0 && active_pin_count[blk] == 0) {{
                 lru_unlink(cur);
-                table[cur].state = 2;
-                table[cur].phys_block = -1;
                 block_to_slot[blk] = -1;
+                erase_slot_backward_shift(cur);
                 return blk;
             }}
             cur = prev;
@@ -521,22 +532,43 @@ struct FlatPrefixCache {{
         return -1;
     }}
 
-    /* Clear all unpinned cached blocks back to free_blocks stack (for strict Cold-Start benchmarks!) */
+    /* Clear all unpinned cached blocks back to free_blocks stack (O(cap) zeroing when none pinned!) */
     int clear_unpinned(const int32_t* active_pin_count, int32_t* free_stack, int& free_top) {{
+        bool any_pinned = false;
+        for (int cur = lru_tail; cur >= 0; cur = table[cur].lru_prev) {{
+            int32_t blk = table[cur].phys_block;
+            if (blk >= 0 && active_pin_count[blk] > 0) {{
+                any_pinned = true;
+                break;
+            }}
+        }}
         int cleared = 0;
+        if (!any_pinned) {{
+            for (int cur = lru_tail; cur >= 0; cur = table[cur].lru_prev) {{
+                int32_t blk = table[cur].phys_block;
+                if (blk >= 0) {{
+                    block_to_slot[blk] = -1;
+                    free_stack[free_top++] = blk;
+                    ++cleared;
+                }}
+            }}
+            std::memset(table, 0, (size_t)cap * sizeof(Entry));
+            lru_head = lru_tail = -1;
+            return cleared;
+        }}
         int cur = lru_tail;
         while (cur >= 0) {{
-            int prev = table[cur].lru_prev;
+            int prev_idx = table[cur].lru_prev;
+            int32_t prev_blk = (prev_idx >= 0) ? table[prev_idx].phys_block : -1;
             int32_t blk = table[cur].phys_block;
             if (blk >= 0 && active_pin_count[blk] == 0) {{
                 lru_unlink(cur);
-                table[cur].state = 2;
-                table[cur].phys_block = -1;
                 block_to_slot[blk] = -1;
+                erase_slot_backward_shift(cur);
                 free_stack[free_top++] = blk;
                 ++cleared;
             }}
-            cur = prev;
+            cur = (prev_blk >= 0) ? block_to_slot[prev_blk] : -1;
         }}
         return cleared;
     }}
@@ -678,6 +710,8 @@ struct TimelyEngineHandle {{
     FlatPrefixCache prefix_cache;
     int32_t* pending_reclaim_buf[2] = {{nullptr, nullptr}};
     int pending_reclaim_cnt[2] = {{0, 0}};
+    size_t pending_reclaim_cap = 0;
+    bool slot_in_flight[2] = {{false, false}};
     int total_preemptions = 0;
     int total_prefix_evictions = 0;
     uint64_t cumulative_step_allocs = 0;
@@ -705,7 +739,11 @@ struct TimelyEngineHandle {{
     int32_t* req_last_gen_len = nullptr;
     double* req_submit_us = nullptr;
     double* req_ttft_ms = nullptr;
+    double* req_first_tok_us = nullptr;
+    double* req_last_tok_us = nullptr;
+    int32_t* req_emitted_cnt = nullptr;
     int32_t* req_prefill_slot = nullptr;
+    uint8_t* req_in_pending[2] = {{nullptr, nullptr}};
 
     // Stop-token / stop-sequence / true UTF-8 substring stop-string config (Audit #2, Fig. 13d)
     int32_t eos_token_id = -1;
@@ -727,8 +765,9 @@ struct TimelyEngineHandle {{
     int32_t cur_max_prefill_seg_toks = 0;
     int32_t cur_num_dec_toks = 0;
 
-    // Pinned host + device block tables
+    // Pinned host + device block tables (per-slot pinned staging ring prevents H2D DMA races under LEAD=1, R-9!)
     int32_t* h_block_tables = nullptr;
+    int32_t* h_block_tables_ring[2] = {{nullptr, nullptr}};
     size_t block_tables_bytes = 0;
     int32_t* d_block_tables[2] = {{nullptr, nullptr}};
     bool block_tables_dirty[2] = {{true, true}};
@@ -835,9 +874,11 @@ struct TimelyEngineHandle {{
 
     void schedule_block_reclaim(int slot, int32_t blk) {{
         if (blk < 0) return;
-        if (pending_reclaim_cnt[slot] < num_kv_blocks) {{
-            pending_reclaim_buf[slot][pending_reclaim_cnt[slot]++] = blk;
+        if ((size_t)pending_reclaim_cnt[slot] >= pending_reclaim_cap) {{
+            TIMELY_HIP_CHECK(hipStreamSynchronize(s_compute));
+            flush_reclaimed_blocks(slot);
         }}
+        pending_reclaim_buf[slot][pending_reclaim_cnt[slot]++] = blk;
     }}
 
     void flush_reclaimed_blocks(int slot) {{
@@ -853,13 +894,16 @@ struct TimelyEngineHandle {{
         pending_reclaim_cnt[slot] = 0;
     }}
 
-    /* LIFO Preemption: evict most-recently-admitted active request NOT already scheduled in current step */
+    /* LIFO Preemption: evict most-recently-admitted active unfinished request NOT in current step (R-5) */
     bool preempt_lifo_victim(int cur_req) {{
         int victim = -1;
         int64_t best_order = -1;
         for (int r = 0; r < max_reqs; ++r) {{
             if (r == cur_req || req_in_cur_step[r]) continue;
-            if ((req_status[r] == REQ_DECODE || req_status[r] == REQ_PREFILL) && req_num_blocks[r] > 0) {{
+            if ((req_status[r] == REQ_DECODE || req_status[r] == REQ_PREFILL) &&
+                req_num_blocks[r] > 0 &&
+                req_gen_cnt[r] < req_max_new[r] &&
+                !req_stopped[r]) {{
                 if (req_admit_order[r] > best_order) {{
                     best_order = req_admit_order[r];
                     victim = r;
@@ -1228,6 +1272,10 @@ struct TimelyEngineHandle {{
         block_tables_bytes = (size_t)max_reqs * max_blocks_per_req * sizeof(int32_t);
         TIMELY_HIP_CHECK(hipHostMalloc(&h_block_tables, block_tables_bytes));
         std::memset(h_block_tables, 0, block_tables_bytes);
+        TIMELY_HIP_CHECK(hipHostMalloc(&h_block_tables_ring[0], block_tables_bytes));
+        TIMELY_HIP_CHECK(hipHostMalloc(&h_block_tables_ring[1], block_tables_bytes));
+        std::memset(h_block_tables_ring[0], 0, block_tables_bytes);
+        std::memset(h_block_tables_ring[1], 0, block_tables_bytes);
         TIMELY_HIP_CHECK(hipMalloc(&d_block_tables[0], block_tables_bytes));
         TIMELY_HIP_CHECK(hipMalloc(&d_block_tables[1], block_tables_bytes));
 
@@ -1271,51 +1319,52 @@ struct TimelyEngineHandle {{
         for (int i = 0; i < num_kv_blocks; ++i) free_blocks[i] = num_kv_blocks - 1 - i;
         free_top = num_kv_blocks;
         prefix_cache.init(num_kv_blocks);
+        // R-3: Size pending_reclaim_buf to max_reqs * max_blocks_per_req (shared prefixes can retire more pins than num_kv_blocks!)
+        pending_reclaim_cap = std::max<size_t>((size_t)num_kv_blocks, (size_t)max_reqs * (size_t)max_blocks_per_req);
         for (int s = 0; s < 2; ++s) {{
-            pending_reclaim_buf[s] = (int32_t*)std::malloc((size_t)num_kv_blocks * sizeof(int32_t));
+            pending_reclaim_buf[s] = (int32_t*)std::malloc(pending_reclaim_cap * sizeof(int32_t));
             pending_reclaim_cnt[s] = 0;
         }}
         if (!weights_are_packed || !lm_head_is_packed) {{
             prewarm_gemm_plans();
-        }} else if (use_hip_graph != 0) {{
-            // Pre-capture bucketed padded Decode HIP Graphs at init -> ZERO mid-run hipGraphInstantiate stalls!
+        }}
+        // BUG-8: Independent check so non-packed fallback paths ALSO pre-capture Decode HIP Graphs!
+        if (use_hip_graph != 0) {{
             precapture_decode_graphs();
         }}
     }}
 
-    /* Round 6 Audit P0-1: Prewarm FlatPlanCache for ALL valid (eff_M, N, K) buckets during init
-     * so steady-state non-graph prefill, mixed, and preemption steps hit hipblasLtMatmul 100%
-     * with ZERO librocblas fallback and ZERO steady-state heap allocations! */
+    /* Round 6 Audit P0-1 + BUG-8: Prewarm FlatPlanCache empirically comparing hipblasLt vs hipblasGemmEx! */
     void prewarm_gemm_plans() {{
         const auto& lw0 = layers[0];
         auto prewarm_layer_m = [&](int M) {{
             if (M <= 1 || M > chunk_size) return;
             if constexpr (CFG_MERGED_QKV != 0) {{
-                blas_lt.prewarm_plan(s_compute, M, (CFG_HQ + 2 * CFG_HK) * CFG_DH, CFG_D, act_norm, lw0.qkv_w, act_qkv);
+                blas_lt.prewarm_plan(s_compute, M, (CFG_HQ + 2 * CFG_HK) * CFG_DH, CFG_D, act_norm, lw0.qkv_w, act_qkv, blas);
             }} else {{
-                blas_lt.prewarm_plan(s_compute, M, CFG_HQ * CFG_DH, CFG_D, act_norm, lw0.q_w, act_q);
-                blas_lt.prewarm_plan(s_compute, M, CFG_HK * CFG_DH, CFG_D, act_norm, lw0.k_w, act_k_raw);
+                blas_lt.prewarm_plan(s_compute, M, CFG_HQ * CFG_DH, CFG_D, act_norm, lw0.q_w, act_q, blas);
+                blas_lt.prewarm_plan(s_compute, M, CFG_HK * CFG_DH, CFG_D, act_norm, lw0.k_w, act_k_raw, blas);
             }}
-            blas_lt.prewarm_plan(s_compute, M, CFG_D, CFG_HQ * CFG_DH, act_attn_out, lw0.o_proj, act_proj_out);
+            blas_lt.prewarm_plan(s_compute, M, CFG_D, CFG_HQ * CFG_DH, act_attn_out, lw0.o_proj, act_proj_out, blas);
             if constexpr (CFG_MERGED_GATE_UP != 0) {{
-                blas_lt.prewarm_plan(s_compute, M, 2 * CFG_I, CFG_D, act_norm, lw0.gate_up_w, act_gate_up);
+                blas_lt.prewarm_plan(s_compute, M, 2 * CFG_I, CFG_D, act_norm, lw0.gate_up_w, act_gate_up, blas);
             }} else {{
-                blas_lt.prewarm_plan(s_compute, M, CFG_I, CFG_D, act_norm, lw0.gate_w, act_gate_raw);
+                blas_lt.prewarm_plan(s_compute, M, CFG_I, CFG_D, act_norm, lw0.gate_w, act_gate_raw, blas);
             }}
-            blas_lt.prewarm_plan(s_compute, M, CFG_D, CFG_I, act_silu, lw0.down_proj, act_down_out);
+            blas_lt.prewarm_plan(s_compute, M, CFG_D, CFG_I, act_silu, lw0.down_proj, act_down_out, blas);
         }};
         for (int m = 2; m <= std::min(32, chunk_size); ++m) prewarm_layer_m(m);
         for (int m = 64; m <= chunk_size; m += 64) prewarm_layer_m(m);
         if (chunk_size > 32 && (chunk_size % 64) != 0) prewarm_layer_m(chunk_size);
 
         for (int m = 2; m <= std::min(32, max_reqs); ++m) {{
-            blas_lt.prewarm_plan(s_compute, m, CFG_V, CFG_D, act_sample_h, w_lm_head, act_logits);
+            blas_lt.prewarm_plan(s_compute, m, CFG_V, CFG_D, act_sample_h, w_lm_head, act_logits, blas);
         }}
         for (int m = 48; m <= max_reqs; m += 16) {{
-            blas_lt.prewarm_plan(s_compute, m, CFG_V, CFG_D, act_sample_h, w_lm_head, act_logits);
+            blas_lt.prewarm_plan(s_compute, m, CFG_V, CFG_D, act_sample_h, w_lm_head, act_logits, blas);
         }}
         if (max_reqs > 32 && (max_reqs % 16) != 0) {{
-            blas_lt.prewarm_plan(s_compute, max_reqs, CFG_V, CFG_D, act_sample_h, w_lm_head, act_logits);
+            blas_lt.prewarm_plan(s_compute, max_reqs, CFG_V, CFG_D, act_sample_h, w_lm_head, act_logits, blas);
         }}
         TIMELY_HIP_CHECK(hipStreamSynchronize(s_compute));
     }}
@@ -1467,7 +1516,12 @@ TimelyEngineHandle* timely_engine_create(
     eng->req_utf8_len     = (int32_t*)std::calloc(mr, sizeof(int32_t));
     eng->req_submit_us    = (double*)std::calloc(mr, sizeof(double));
     eng->req_ttft_ms      = (double*)std::calloc(mr, sizeof(double));
+    eng->req_first_tok_us = (double*)std::calloc(mr, sizeof(double));
+    eng->req_last_tok_us  = (double*)std::calloc(mr, sizeof(double));
+    eng->req_emitted_cnt  = (int32_t*)std::calloc(mr, sizeof(int32_t));
     eng->req_prefill_slot = (int32_t*)std::calloc(mr, sizeof(int32_t));
+    eng->req_in_pending[0] = (uint8_t*)std::calloc(mr, sizeof(uint8_t));
+    eng->req_in_pending[1] = (uint8_t*)std::calloc(mr, sizeof(uint8_t));
     eng->batch_slot_ids   = (int32_t*)std::calloc(mr, sizeof(int32_t));
     eng->batch_gen_cnt    = (int32_t*)std::calloc(mr, sizeof(int32_t));
     eng->batch_out_reqs   = (int32_t*)std::calloc(mr, sizeof(int32_t));
@@ -1524,6 +1578,8 @@ void timely_engine_destroy(TimelyEngineHandle* eng) {{
     hipFree(eng->d_block_tables[0]);
     hipFree(eng->d_block_tables[1]);
     if (eng->h_block_tables) hipHostFree(eng->h_block_tables);
+    if (eng->h_block_tables_ring[0]) hipHostFree(eng->h_block_tables_ring[0]);
+    if (eng->h_block_tables_ring[1]) hipHostFree(eng->h_block_tables_ring[1]);
     for (int s = 0; s < eng->ring_slots; ++s) {{
         hipHostFree(eng->h_meta_ring[s]);
         hipFree(eng->d_meta_ring[s]);
@@ -1560,7 +1616,12 @@ void timely_engine_destroy(TimelyEngineHandle* eng) {{
     std::free(eng->req_last_gen_len);
     std::free(eng->req_submit_us);
     std::free(eng->req_ttft_ms);
+    std::free(eng->req_first_tok_us);
+    std::free(eng->req_last_tok_us);
+    std::free(eng->req_emitted_cnt);
     std::free(eng->req_prefill_slot);
+    std::free(eng->req_in_pending[0]);
+    std::free(eng->req_in_pending[1]);
     std::free(eng->batch_slot_ids);
     std::free(eng->batch_gen_cnt);
     std::free(eng->batch_out_reqs);
@@ -1662,9 +1723,14 @@ int32_t timely_engine_submit(
     int32_t prompt_len,
     int32_t max_new_tokens
 ) {{
-    if (!eng || prompt_len <= 0 || prompt_len > eng->max_seq_len) return -1;
+    // R-2: Strict bounds & single-request KV capacity precheck
+    if (!eng || !prompt_ids || prompt_len <= 0 || max_new_tokens < 0) return -1;
+    int64_t total_len = (int64_t)prompt_len + (int64_t)max_new_tokens;
+    if (total_len > (int64_t)eng->max_seq_len) return -1;
+    int64_t req_max_blks = (total_len + CFG_BLOCK_SIZE - 1) / CFG_BLOCK_SIZE;
+    if (req_max_blks > (int64_t)eng->num_kv_blocks || req_max_blks > (int64_t)eng->max_blocks_per_req) return -1;
     for (int r = 0; r < eng->max_reqs; ++r) {{
-        if (eng->req_status[r] == REQ_EMPTY) {{
+        if (eng->req_status[r] == REQ_EMPTY && !eng->req_in_pending[0][r] && !eng->req_in_pending[1][r]) {{
             eng->req_status[r] = REQ_PREFILL;
             int32_t* pbuf = eng->req_prompt_buf + (size_t)r * eng->max_seq_len;
             std::memcpy(pbuf, prompt_ids, (size_t)prompt_len * sizeof(int32_t));
@@ -1682,6 +1748,9 @@ int32_t timely_engine_submit(
             eng->req_utf8_len[r] = 0;
             eng->req_submit_us[r] = now_us();
             eng->req_ttft_ms[r] = 0.0;
+            eng->req_first_tok_us[r] = 0.0;
+            eng->req_last_tok_us[r] = 0.0;
+            eng->req_emitted_cnt[r] = 0;
             eng->req_prefill_slot[r] = 0;
 
             // Fixed-capacity open-addressing Prefix Cache lookup on full 16-token blocks
@@ -1797,7 +1866,7 @@ int32_t timely_engine_step(
     // Schedule active decode requests (1 token each, GPU token handoff when LEAD=1!)
     for (int r = 0; r < eng->max_reqs && num_tokens < eng->chunk_size; ++r) {{
         if (eng->req_status[r] != REQ_DECODE) continue;
-        if (eng->req_gen_cnt[r] >= eng->req_max_new[r]) {{
+        if (eng->req_stopped[r] || eng->req_gen_cnt[r] >= eng->req_max_new[r]) {{
             if (eng->lead_steps == 0) {{
                 eng->release_req_blocks_immediate(r);
             }} else {{
@@ -1806,6 +1875,7 @@ int32_t timely_engine_step(
                 }}
                 eng->req_num_blocks[r] = 0;
             }}
+            eng->req_has_gpu_tok[r] = 0;
             eng->req_status[r] = REQ_EMPTY;
             continue;
         }}
@@ -1815,13 +1885,17 @@ int32_t timely_engine_step(
                 eng->schedule_block_reclaim(slot, eng->h_block_tables[(size_t)r * eng->max_blocks_per_req + bi]);
             }}
             eng->req_num_blocks[r] = 0;
+            eng->req_has_gpu_tok[r] = 0;
             eng->req_status[r] = REQ_EMPTY;
             continue;
         }}
         int need_blk = pos / CFG_BLOCK_SIZE;
         if (need_blk >= eng->req_num_blocks[r]) {{
             int32_t blk = eng->alloc_kv_block(r, evict_delta, preempt_delta);
-            if (blk < 0) continue;
+            if (blk < 0) {{
+                eng->req_has_gpu_tok[r] = 0; // R-4: skipped decode MUST NOT read stale GPU token next step!
+                continue;
+            }}
             eng->h_block_tables[(size_t)r * eng->max_blocks_per_req + need_blk] = blk;
             eng->req_num_blocks[r] = need_blk + 1;
             eng->mark_bt_dirty();
@@ -1844,6 +1918,12 @@ int32_t timely_engine_step(
         ++num_samples;
         ++active_reqs;
     }}
+    // R-4: Any active decode request left unscheduled (OOM or chunk cap) loses in-slot GPU token residency!
+    for (int r = 0; r < eng->max_reqs; ++r) {{
+        if (eng->req_status[r] == REQ_DECODE && !eng->req_in_cur_step[r]) {{
+            eng->req_has_gpu_tok[r] = 0;
+        }}
+    }}
 
     // Record decode token count & clear prefill segment table for Matrix-Core FlashAttention-2
     eng->cur_num_dec_toks = num_tokens;
@@ -1853,6 +1933,8 @@ int32_t timely_engine_step(
 
     // Fill remaining chunk budget with tile-aligned chunked prefill tokens (watermark-gated!)
     for (int r = 0; r < eng->max_reqs && num_tokens < eng->chunk_size; ++r) {{
+        // R-8: Never overflow MAX_PREFILL_SEGS or advance req_prompt_pos without recording a segment!
+        if (eng->cur_num_prefill_segs >= PackedStepMeta::MAX_PREFILL_SEGS) break;
         if (eng->req_status[r] != REQ_PREFILL) continue;
         if (eng->req_prefill_slot[r] == 0) {{
             if (has_waiting_preempted) continue;
@@ -1938,16 +2020,23 @@ int32_t timely_engine_step(
         uint64_t a_hip1 = a_hip0;
         if (eng->lead_steps >= 1 && eng->pending_slot[prev_slot].valid) {{
             TIMELY_HIP_CHECK(hipEventSynchronize(eng->ev_step_end[prev_slot]));
+            eng->slot_in_flight[prev_slot] = false;
             a_hip1 = g_step_allocs_local;
             double t_end = now_us();
             auto& ps = eng->pending_slot[prev_slot];
             for (int i = 0; i < ps.num_samples && emitted < max_out; ++i) {{
                 int32_t r = ps.req_ids[i];
+                eng->req_in_pending[prev_slot][r] = 0;
+                // R-1: Discard speculative extra in-flight token if request already stopped on prior step!
+                if (eng->req_stopped[r]) continue;
                 int32_t tok = eng->h_sampled_compact[prev_slot][i];
                 eng->req_last_tok[r] = tok;
                 if (ps.is_first_tok[i] && eng->req_ttft_ms[r] == 0.0) {{
                     eng->req_ttft_ms[r] = (t_end - eng->req_submit_us[r]) / 1000.0;
+                    eng->req_first_tok_us[r] = t_end;
                 }}
+                eng->req_last_tok_us[r] = t_end;
+                eng->req_emitted_cnt[r]++;
                 if (eng->req_prompt_len[r] < eng->max_seq_len) {{
                     eng->req_prompt_buf[(size_t)r * eng->max_seq_len + eng->req_prompt_len[r]++] = tok;
                 }}
@@ -2004,8 +2093,9 @@ int32_t timely_engine_step(
         eng->meta_layout.total_bytes(), hipMemcpyHostToDevice, h2d_stream
     ));
     if (eng->block_tables_dirty[slot]) {{
+        std::memcpy(eng->h_block_tables_ring[slot], eng->h_block_tables, eng->block_tables_bytes);
         TIMELY_HIP_CHECK(hipMemcpyAsync(
-            eng->d_block_tables[slot], eng->h_block_tables,
+            eng->d_block_tables[slot], eng->h_block_tables_ring[slot],
             eng->block_tables_bytes, hipMemcpyHostToDevice, h2d_stream
         ));
         eng->block_tables_dirty[slot] = false;
@@ -2063,9 +2153,13 @@ int32_t timely_engine_step(
     }}
 
     TIMELY_HIP_CHECK(hipEventRecord(eng->ev_step_end[slot], eng->s_compute));
+    eng->slot_in_flight[slot] = true;
 
     eng->pending_slot[slot].num_samples = num_samples;
-    for (int i = 0; i < num_samples; ++i) eng->pending_slot[slot].req_ids[i] = h_samp_reqs[i];
+    for (int i = 0; i < num_samples; ++i) {{
+        eng->pending_slot[slot].req_ids[i] = h_samp_reqs[i];
+        eng->req_in_pending[slot][h_samp_reqs[i]] = 1;
+    }}
     eng->pending_slot[slot].valid = true;
     eng->slot_has_prev_bubble[slot] = (eng->step_counter >= 1);
 
@@ -2075,6 +2169,7 @@ int32_t timely_engine_step(
 
     if (eng->lead_steps == 0) {{
         TIMELY_HIP_CHECK(hipEventSynchronize(eng->ev_step_end[slot]));
+        eng->slot_in_flight[slot] = false;
         double t_end = now_us();
         float ms_step = 0.0f;
         TIMELY_HIP_CHECK(hipEventElapsedTime(&ms_step, eng->ev_step_start[slot], eng->ev_step_end[slot]));
@@ -2090,15 +2185,21 @@ int32_t timely_engine_step(
 
         for (int i = 0; i < num_samples && emitted < max_out; ++i) {{
             int32_t r = h_samp_reqs[i];
+            eng->req_in_pending[slot][r] = 0;
             int32_t tok = eng->h_sampled_compact[slot][i];
             eng->req_last_tok[r] = tok;
             if (eng->pending_slot[slot].is_first_tok[i] && eng->req_ttft_ms[r] == 0.0) {{
                 eng->req_ttft_ms[r] = (t_end - eng->req_submit_us[r]) / 1000.0;
+                eng->req_first_tok_us[r] = t_end;
             }}
+            eng->req_last_tok_us[r] = t_end;
+            eng->req_emitted_cnt[r]++;
             if (eng->req_prompt_len[r] < eng->max_seq_len) {{
                 eng->req_prompt_buf[(size_t)r * eng->max_seq_len + eng->req_prompt_len[r]++] = tok;
             }}
             if (eng->check_stop_hit(r, tok)) {{
+                // R-1: MUST set req_stopped[r] = 1 in LEAD=0 so batch tail is padded with -1!
+                eng->req_stopped[r] = 1;
                 eng->req_gen_cnt[r] = eng->req_max_new[r];
             }}
             out_req_ids[emitted] = r;
@@ -2111,6 +2212,7 @@ int32_t timely_engine_step(
         // LEAD=1: Step `slot` is ALREADY queued on s_compute. Sync ONLY `prev_slot` and emit its tokens!
         if (eng->pending_slot[prev_slot].valid) {{
             TIMELY_HIP_CHECK(hipEventSynchronize(eng->ev_step_end[prev_slot]));
+            eng->slot_in_flight[prev_slot] = false;
             double t_prev_end = now_us();
             float ms_step = 0.0f;
             TIMELY_HIP_CHECK(hipEventElapsedTime(&ms_step, eng->ev_step_start[prev_slot], eng->ev_step_end[prev_slot]));
@@ -2128,12 +2230,18 @@ int32_t timely_engine_step(
             auto& ps = eng->pending_slot[prev_slot];
             for (int i = 0; i < ps.num_samples && emitted < max_out; ++i) {{
                 int32_t r = ps.req_ids[i];
+                eng->req_in_pending[prev_slot][r] = 0;
+                // R-1: Discard speculative extra in-flight token if request already stopped!
+                if (eng->req_stopped[r]) continue;
                 int32_t tok = eng->h_sampled_compact[prev_slot][i];
                 eng->req_last_tok[r] = tok;
                 if (ps.is_first_tok[i] && eng->req_ttft_ms[r] == 0.0) {{
                     // Exact prefill completion time (ev_step_end[prev_slot] just completed!)
                     eng->req_ttft_ms[r] = (t_prev_end - eng->req_submit_us[r]) / 1000.0;
+                    eng->req_first_tok_us[r] = t_prev_end;
                 }}
+                eng->req_last_tok_us[r] = t_prev_end;
+                eng->req_emitted_cnt[r]++;
                 if (eng->req_prompt_len[r] < eng->max_seq_len) {{
                     eng->req_prompt_buf[(size_t)r * eng->max_seq_len + eng->req_prompt_len[r]++] = tok;
                 }}
@@ -2204,12 +2312,25 @@ int32_t timely_gpu_exec_step(
 ) {{
     if (!eng) return -1;
     if (drain_only) {{
-        if (prev_num_samples > 0) {{
+        // R-9: Sync prev_slot whenever in-flight (even when prev_num_samples == 0 during chunked prefill!)
+        if (eng->slot_in_flight[prev_slot] || prev_num_samples > 0) {{
             TIMELY_HIP_CHECK(hipEventSynchronize(eng->ev_step_end[prev_slot]));
-            std::memcpy(out_sampled_compact, eng->h_sampled_compact[prev_slot], (size_t)prev_num_samples * sizeof(int32_t));
+            eng->slot_in_flight[prev_slot] = false;
+            if (prev_num_samples > 0 && out_sampled_compact) {{
+                std::memcpy(out_sampled_compact, eng->h_sampled_compact[prev_slot], (size_t)prev_num_samples * sizeof(int32_t));
+            }}
+        }}
+        if (eng->slot_in_flight[slot]) {{
+            TIMELY_HIP_CHECK(hipEventSynchronize(eng->ev_step_end[slot]));
+            eng->slot_in_flight[slot] = false;
         }}
         eng->has_prev_step = false; // clean boundary between separate batches!
         return prev_num_samples;
+    }}
+    // R-9: Guarantee `slot` staging buffers are NOT in-flight before host overwrites h_meta_ring[slot] / h_block_tables_ring[slot]!
+    if (eng->slot_in_flight[slot]) {{
+        TIMELY_HIP_CHECK(hipEventSynchronize(eng->ev_step_end[slot]));
+        eng->slot_in_flight[slot] = false;
     }}
     // Copy host-packed metadata into pinned ring slot (pad to pre-captured Decode HIP Graph bucket if applicable)
     int pre_graph_b = -1;
@@ -2281,8 +2402,9 @@ int32_t timely_gpu_exec_step(
         eng->mark_bt_dirty();
     }}
     if (eng->block_tables_dirty[slot]) {{
+        std::memcpy(eng->h_block_tables_ring[slot], eng->h_block_tables, eng->block_tables_bytes);
         TIMELY_HIP_CHECK(hipMemcpyAsync(
-            eng->d_block_tables[slot], eng->h_block_tables, eng->block_tables_bytes, hipMemcpyHostToDevice, h2d_stream
+            eng->d_block_tables[slot], eng->h_block_tables_ring[slot], eng->block_tables_bytes, hipMemcpyHostToDevice, h2d_stream
         ));
         eng->block_tables_dirty[slot] = false;
     }}
@@ -2317,6 +2439,7 @@ int32_t timely_gpu_exec_step(
         }}
     }}
     TIMELY_HIP_CHECK(hipEventRecord(eng->ev_step_end[slot], eng->s_compute));
+    eng->slot_in_flight[slot] = true;
     if (captured_now) {{
         eng->has_prev_step = false;
     }}
@@ -2325,6 +2448,7 @@ int32_t timely_gpu_exec_step(
     int emitted = 0;
     if (eng->lead_steps == 0) {{
         TIMELY_HIP_CHECK(hipEventSynchronize(eng->ev_step_end[slot]));
+        eng->slot_in_flight[slot] = false;
         float ms_s = 0.0f;
         TIMELY_HIP_CHECK(hipEventElapsedTime(&ms_s, eng->ev_step_start[slot], eng->ev_step_end[slot]));
         gpu_step_us = ms_s * 1000.0;
@@ -2340,8 +2464,10 @@ int32_t timely_gpu_exec_step(
             emitted = num_samples;
         }}
     }} else {{
-        if (prev_num_samples > 0) {{
+        // R-9: Sync prev_slot whenever it was launched (even if prev_num_samples == 0 on long chunked prefill!)
+        if (eng->slot_in_flight[prev_slot] || prev_num_samples > 0) {{
             TIMELY_HIP_CHECK(hipEventSynchronize(eng->ev_step_end[prev_slot]));
+            eng->slot_in_flight[prev_slot] = false;
             float ms_s = 0.0f;
             TIMELY_HIP_CHECK(hipEventElapsedTime(&ms_s, eng->ev_step_start[prev_slot], eng->ev_step_end[prev_slot]));
             gpu_step_us = ms_s * 1000.0;
@@ -2352,8 +2478,10 @@ int32_t timely_gpu_exec_step(
             }}
             std::swap(eng->ev_prev_end, eng->ev_step_end[prev_slot]);
             eng->has_prev_step = true;
-            std::memcpy(out_sampled_compact, eng->h_sampled_compact[prev_slot], (size_t)prev_num_samples * sizeof(int32_t));
-            emitted = prev_num_samples;
+            if (prev_num_samples > 0 && out_sampled_compact) {{
+                std::memcpy(out_sampled_compact, eng->h_sampled_compact[prev_slot], (size_t)prev_num_samples * sizeof(int32_t));
+                emitted = prev_num_samples;
+            }}
         }}
     }}
     eng->step_counter++;
@@ -2375,17 +2503,49 @@ int32_t timely_engine_generate_batch(
     double* out_avg_cpu_prep_us,
     double* out_avg_gpu_bubble_us
 ) {{
-    if (!eng || num_reqs <= 0 || num_reqs > eng->max_reqs) return -1;
+    if (!eng || !flat_prompts || !prompt_offsets || num_reqs <= 0 || num_reqs > eng->max_reqs || max_new_tokens < 0) return -1;
+    // R-7: Atomic precheck of free request slots before mutating any state!
+    int free_slots = 0;
+    for (int r = 0; r < eng->max_reqs; ++r) {{
+        if (eng->req_status[r] == REQ_EMPTY && !eng->req_in_pending[0][r] && !eng->req_in_pending[1][r]) ++free_slots;
+    }}
+    if (free_slots < num_reqs) return -2;
+
     eng->has_prev_step = false; // Do not count inter-batch idle time as intra-batch GPU bubble!
     double t0 = now_us();
 
     for (int i = 0; i < num_reqs; ++i) {{
         int s = prompt_offsets[i];
         int e = prompt_offsets[i + 1];
-        int slot_id = timely_engine_submit(eng, flat_prompts + s, e - s, max_new_tokens);
-        if (slot_id < 0) return -2;
+        int slot_id = (e > s) ? timely_engine_submit(eng, flat_prompts + s, e - s, max_new_tokens) : -1;
+        if (slot_id < 0) {{
+            // R-7: Full rollback of all previously submitted slots & pinned KV blocks!
+            for (int j = 0; j < i; ++j) {{
+                int rb = eng->batch_slot_ids[j];
+                if (rb >= 0) {{
+                    eng->release_req_blocks_immediate(rb);
+                    eng->req_status[rb] = REQ_EMPTY;
+                    eng->req_stopped[rb] = 0;
+                    eng->req_has_gpu_tok[rb] = 0;
+                }}
+            }}
+            return -2;
+        }}
         eng->batch_slot_ids[i] = slot_id;
         eng->batch_gen_cnt[i] = 0;
+    }}
+    if (max_new_tokens == 0) {{
+        for (int i = 0; i < num_reqs; ++i) {{
+            int r = eng->batch_slot_ids[i];
+            eng->release_req_blocks_immediate(r);
+            eng->req_status[r] = REQ_EMPTY;
+        }}
+        if (out_ttft_ms) *out_ttft_ms = 0.0;
+        if (out_tpot_ms) *out_tpot_ms = 0.0;
+        if (out_total_ms) *out_total_ms = (now_us() - t0) / 1000.0;
+        if (out_avg_cpu_prep_us) *out_avg_cpu_prep_us = 0.0;
+        if (out_avg_gpu_bubble_us) *out_avg_gpu_bubble_us = 0.0;
+        return 0;
     }}
 
     double sum_prep = 0.0, sum_bub = 0.0;
@@ -2439,30 +2599,51 @@ int32_t timely_engine_generate_batch(
 
     // Reclaim completed request slots cleanly back to REQ_EMPTY and sync pipeline
     TIMELY_HIP_CHECK(hipStreamSynchronize(eng->s_compute));
+    eng->slot_in_flight[0] = false;
+    eng->slot_in_flight[1] = false;
     eng->pending_slot[0].valid = false;
     eng->pending_slot[1].valid = false;
+    std::memset(eng->req_in_pending[0], 0, (size_t)eng->max_reqs);
+    std::memset(eng->req_in_pending[1], 0, (size_t)eng->max_reqs);
+
+    // R-2: Verify ALL requests genuinely reached max_new_tokens or stopped (never silently return 0 if incomplete!)
+    bool all_completed = (total_done_reqs == num_reqs);
+    double total_ms = (now_us() - t0) / 1000.0;
+    double ttft_sum = 0.0;
+    double tpot_sum = 0.0;
+    int tpot_cnt = 0;
     for (int i = 0; i < num_reqs; ++i) {{
         int r = eng->batch_slot_ids[i];
-        if (r >= 0 && eng->req_status[r] != REQ_EMPTY) {{
-            eng->release_req_blocks_immediate(r);
-            eng->req_status[r] = REQ_EMPTY;
+        if (r >= 0) {{
+            ttft_sum += eng->req_ttft_ms[r];
+            // R-9: Exact per-request TPOT from real first-token to last-token completion timestamps!
+            if (eng->req_emitted_cnt[r] > 1) {{
+                double req_tpot = ((eng->req_last_tok_us[r] - eng->req_first_tok_us[r]) / 1000.0) /
+                                  (double)(eng->req_emitted_cnt[r] - 1);
+                tpot_sum += std::max(0.0, req_tpot);
+                ++tpot_cnt;
+            }}
+            if (eng->req_status[r] != REQ_EMPTY) {{
+                eng->release_req_blocks_immediate(r);
+                eng->req_status[r] = REQ_EMPTY;
+            }}
+            eng->req_stopped[r] = 0;
+            eng->req_has_gpu_tok[r] = 0;
         }}
     }}
     eng->flush_reclaimed_blocks(0);
     eng->flush_reclaimed_blocks(1);
 
-    double total_ms = (now_us() - t0) / 1000.0;
-    double ttft_sum = 0.0;
-    for (int i = 0; i < num_reqs; ++i) ttft_sum += eng->req_ttft_ms[eng->batch_slot_ids[i]];
     double avg_ttft = ttft_sum / num_reqs;
-    double avg_tpot = (max_new_tokens > 1) ? std::max(0.0, (total_ms - avg_ttft) / (max_new_tokens - 1)) : total_ms;
+    double avg_tpot = (tpot_cnt > 0) ? (tpot_sum / tpot_cnt)
+                    : ((max_new_tokens > 1) ? std::max(0.0, (total_ms - avg_ttft) / (max_new_tokens - 1)) : 0.0);
 
     if (out_ttft_ms) *out_ttft_ms = avg_ttft;
     if (out_tpot_ms) *out_tpot_ms = avg_tpot;
     if (out_total_ms) *out_total_ms = total_ms;
     if (out_avg_cpu_prep_us) *out_avg_cpu_prep_us = (prep_cnt > 0) ? (sum_prep / prep_cnt) : 0.0;
     if (out_avg_gpu_bubble_us) *out_avg_gpu_bubble_us = (bub_cnt > 0) ? (sum_bub / bub_cnt) : 0.0;
-    return 0;
+    return all_completed ? 0 : -3;
 }}
 
 }} // extern "C"

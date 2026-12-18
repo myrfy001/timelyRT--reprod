@@ -329,6 +329,9 @@ class TimelyPythonNativeHostEngine:
         self.req_has_gpu_tok = [0] * max_reqs
         self.req_num_blocks = [0] * max_reqs
         self.req_outputs: List[List[int]] = [[] for _ in range(max_reqs)]
+        self.req_submit_t = [0.0] * max_reqs
+        self.req_first_tok_t = [0.0] * max_reqs
+        self.req_last_tok_t = [0.0] * max_reqs
 
         self.free_blocks = list(range(self.num_kv_blocks - 1, -1, -1))
         self.block_tables = (ctypes.c_int32 * (max_reqs * self.max_blocks_per_req))()
@@ -349,6 +352,8 @@ class TimelyPythonNativeHostEngine:
         t0 = time.perf_counter()
         slots: List[int] = []
         for p in prompts:
+            if not p or len(p) + max_new_tokens > self.max_blocks_per_req * self.BLOCK_SIZE:
+                raise ValueError(f"Invalid prompt length {{len(p)}} + max_new={{max_new_tokens}}")
             r = next(i for i in range(self.max_reqs) if self.req_status[i] == 0)
             self.req_status[r] = 1
             self.req_prompts[r] = list(p)
@@ -360,6 +365,9 @@ class TimelyPythonNativeHostEngine:
             self.req_has_gpu_tok[r] = 0
             self.req_num_blocks[r] = 0
             self.req_outputs[r] = []
+            self.req_submit_t[r] = t0
+            self.req_first_tok_t[r] = 0.0
+            self.req_last_tok_t[r] = 0.0
             slots.append(r)
 
         sum_prep_us = 0.0
@@ -387,10 +395,14 @@ class TimelyPythonNativeHostEngine:
                     continue
                 if self.req_gen_cnt[r] >= self.req_max_new[r]:
                     self.req_status[r] = 0
+                    self.req_has_gpu_tok[r] = 0
                     continue
                 pos = self.req_seq_len[r]
                 need_blk = pos // self.BLOCK_SIZE
                 if need_blk >= self.req_num_blocks[r]:
+                    if not self.free_blocks:
+                        self.req_has_gpu_tok[r] = 0
+                        continue
                     blk = self.free_blocks.pop()
                     self.block_tables[r * self.max_blocks_per_req + need_blk] = blk
                     self.req_num_blocks[r] = need_blk + 1
@@ -418,10 +430,13 @@ class TimelyPythonNativeHostEngine:
                 p = self.req_prompts[r]
                 ppos = self.req_prompt_pos[r]
                 take = min(len(p) - ppos, self.chunk_size - num_tokens)
+                taken = 0
                 for i in range(take):
                     pos = ppos + i
                     need_blk = pos // self.BLOCK_SIZE
                     if need_blk >= self.req_num_blocks[r]:
+                        if not self.free_blocks:
+                            break
                         blk = self.free_blocks.pop()
                         self.block_tables[r * self.max_blocks_per_req + need_blk] = blk
                         self.req_num_blocks[r] = need_blk + 1
@@ -433,8 +448,9 @@ class TimelyPythonNativeHostEngine:
                     self._req_idx[num_tokens] = r
                     self._use_prev[num_tokens] = 0
                     num_tokens += 1
-                self.req_prompt_pos[r] += take
-                self.req_seq_len[r] += take
+                    taken += 1
+                self.req_prompt_pos[r] += taken
+                self.req_seq_len[r] += taken
                 if self.req_prompt_pos[r] >= len(p):
                     self._samp_rows[num_samples] = num_tokens - 1
                     self._samp_reqs[num_samples] = r
@@ -453,9 +469,13 @@ class TimelyPythonNativeHostEngine:
                         None, 0, self._out_compact, pcnt, 1,
                         ctypes.byref(gpu_step_us), ctypes.byref(gpu_bub_us),
                     )
+                    t_done = time.perf_counter()
                     for i, r in enumerate(self.pending_reqs[prev_slot]):
                         tok = int(self._out_compact[i])
                         self.req_last_tok[r] = tok
+                        if not self.req_outputs[r]:
+                            self.req_first_tok_t[r] = t_done
+                        self.req_last_tok_t[r] = t_done
                         self.req_outputs[r].append(tok)
                         if len(self.req_outputs[r]) >= self.req_max_new[r]:
                             done += 1
@@ -475,6 +495,7 @@ class TimelyPythonNativeHostEngine:
                 self.block_tables, dirty, self._out_compact, pcnt, 0,
                 ctypes.byref(gpu_step_us), ctypes.byref(gpu_bub_us),
             ))
+            t_step_end = time.perf_counter()
             if gpu_bub_us.value >= 0.0:
                 sum_bub_us += gpu_bub_us.value
                 bub_cnt += 1
@@ -484,6 +505,9 @@ class TimelyPythonNativeHostEngine:
                     r = int(self._samp_reqs[i])
                     tok = int(self._out_compact[i])
                     self.req_last_tok[r] = tok
+                    if not self.req_outputs[r]:
+                        self.req_first_tok_t[r] = t_step_end
+                    self.req_last_tok_t[r] = t_step_end
                     self.req_outputs[r].append(tok)
                     if len(self.req_outputs[r]) >= self.req_max_new[r]:
                         done += 1
@@ -492,6 +516,9 @@ class TimelyPythonNativeHostEngine:
                     r = self.pending_reqs[prev_slot][i]
                     tok = int(self._out_compact[i])
                     self.req_last_tok[r] = tok
+                    if not self.req_outputs[r]:
+                        self.req_first_tok_t[r] = t_step_end
+                    self.req_last_tok_t[r] = t_step_end
                     self.req_outputs[r].append(tok)
                     if len(self.req_outputs[r]) >= self.req_max_new[r]:
                         done += 1
@@ -506,10 +533,18 @@ class TimelyPythonNativeHostEngine:
             self.req_status[r] = 0
 
         total_ms = (time.perf_counter() - t0) * 1e3
+        ttfts = [(self.req_first_tok_t[r] - self.req_submit_t[r]) * 1e3 for r in slots if self.req_first_tok_t[r] > 0.0]
+        tpots = [
+            ((self.req_last_tok_t[r] - self.req_first_tok_t[r]) * 1e3) / (len(self.req_outputs[r]) - 1)
+            for r in slots
+            if len(self.req_outputs[r]) > 1 and self.req_first_tok_t[r] > 0.0
+        ]
+        avg_ttft = (sum(ttfts) / len(ttfts)) if ttfts else 0.0
+        avg_tpot = (sum(tpots) / len(tpots)) if tpots else (total_ms / max(1, max_new_tokens))
         return BatchResult(
             tokens=[self.req_outputs[r] for r in slots],
-            ttft_ms=0.0,
-            tpot_ms=total_ms / max(1, max_new_tokens),
+            ttft_ms=avg_ttft,
+            tpot_ms=avg_tpot,
             total_ms=total_ms,
             avg_cpu_prep_us=(sum_prep_us / prep_cnt) if prep_cnt else 0.0,
             avg_gpu_bubble_us=(sum_bub_us / bub_cnt) if bub_cnt else 0.0,
