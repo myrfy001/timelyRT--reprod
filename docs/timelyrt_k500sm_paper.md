@@ -48,7 +48,7 @@
 | 节点与设备 | 实测 TDP 功耗上限 | 物理 PCIe 链路（`sysfs`） | 承担实验角色 |
 |---|---|---|---|
 | `node11-cf HCU 0` | **300 W** | `16.0 GT/s PCIe x16` (Gen4 x16) | 全部单卡 TimelyRT、SGLang `0.5.18`、Fig. 13c、Hybrid 27B、异构 `1P1D` Prefill 节点 |
-| `node12-cf HCU 0` | **300 W** | `16.0 GT/s PCIe x16` (Gen4 x16) | 全部单卡 `vLLM 0.18.1 (vllm_hcu)` 对等基线（同 300 W 功耗域；严禁触碰同机生产卡 `HCU 1..3`） |
+| `node12-cf HCU 0` | **300 W** | `16.0 GT/s PCIe x16` (Gen4 x16) | 全部单卡 `vLLM 0.18.1 (vllm_hcu)` 对等基线（同 300 W 功耗域，独占使用 `HCU 0`） |
 | `node11-cf HCU 2 + HCU 3` | **双卡对称 100 W** | `16.0 GT/s PCIe x16` (跨 Root/NUMA P2P) | 全部 `TP=2`、`MoE EP=2` 及 **Fig. 12 对称 100 W `Colocated TP=2` vs `1P1D`** 正面对照 |
 | `node11-cf HCU 0 → HCU 2` | **异构 300 W → 100 W** | `16.0 GT/s PCIe x16` (P2P 可达) | `1P1D` 异构功耗补充评估（`logs/results/1p1d_streaming_k500sm.json`） |
 

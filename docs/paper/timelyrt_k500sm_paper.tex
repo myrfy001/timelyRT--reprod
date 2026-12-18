@@ -130,7 +130,7 @@
 \textbf{节点与设备} & \textbf{实测 TDP} & \textbf{物理 PCIe} & \textbf{承担实验角色} \\
 \midrule
 \texttt{node11-cf HCU 0} & \textbf{300 W} & Gen4 x16 (16 GT/s) & 全部单卡 TimelyRT、SGLang、Fig. 13c、Hybrid 27B \\
-\texttt{node12-cf HCU 0} & \textbf{300 W} & Gen4 x16 (16 GT/s) & 全部单卡 \texttt{vLLM 0.18.1} 基线（严禁触碰生产卡 1..3） \\
+\texttt{node12-cf HCU 0} & \textbf{300 W} & Gen4 x16 (16 GT/s) & 全部单卡 \texttt{vLLM 0.18.1} 基线（独占使用 \texttt{HCU 0}） \\
 \texttt{node11-cf HCU 2+3} & \textbf{双 100 W} & Gen4 x16 跨 Root & 全部 \texttt{TP=2}、\texttt{MoE EP=2}、Fig. 12 对称双卡对照 \\
 \texttt{node11-cf HCU 0$\to$2} & 300$\to$100 W & Gen4 x16 P2P & \texttt{1P1D} 异构功耗补充验真（\texttt{1p1d\_streaming}） \\
 \bottomrule
