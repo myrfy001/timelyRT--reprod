@@ -24,6 +24,7 @@ import importlib.util
 import json
 import os
 import random
+import socket
 import sys
 import time
 from pathlib import Path
@@ -81,7 +82,8 @@ def summarize(completed: list[dict], wall_s: float) -> dict:
         "p95_ttft_ms": round(ttfts[min(len(ttfts) - 1, int(len(ttfts) * 0.95))], 2),
         "p50_tpot_ms": round(tpots[len(tpots) // 2], 2),
         "p95_tpot_ms": round(tpots[min(len(tpots) - 1, int(len(tpots) * 0.95))], 2),
-        "token_prefixes_16": [r.get("toks16", []) for r in completed_sorted],
+        "token_prefixes_16": [r.get("toks_full", [])[:16] for r in completed_sorted],
+        "full_token_seqs": [r.get("toks_full", []) for r in completed_sorted],
     }
 
 
@@ -97,8 +99,9 @@ def _run_timelyrt_trace(eng, trace: list[dict]) -> tuple[list[dict], float]:
             sid = eng.submit(r["prompt_ids"], r["out_len"])
             if sid < 0:
                 break
+            # III-3 Fix: Strictly anchor TTFT start to client scheduled arrival time `t0 + r["arr_s"]`!
             active[sid] = {
-                "idx": r["idx"], "submit_t": time.perf_counter(), "first_t": None,
+                "idx": r["idx"], "arr_abs_t": t0 + r["arr_s"], "first_t": None,
                 "toks": 0, "max_new": r["out_len"], "tok_ids": [],
             }
             next_i += 1
@@ -117,15 +120,14 @@ def _run_timelyrt_trace(eng, trace: list[dict]) -> tuple[list[dict], float]:
             if st["first_t"] is None:
                 st["first_t"] = now_t
             st["toks"] += 1
-            if len(st["tok_ids"]) < 16:
-                st["tok_ids"].append(int(tok))
+            st["tok_ids"].append(int(tok))
             if st["toks"] >= st["max_new"]:
-                ttft_ms = (st["first_t"] - st["submit_t"]) * 1000.0
+                ttft_ms = max(0.0, (st["first_t"] - st["arr_abs_t"]) * 1000.0)
                 dec_ms = max(0.0, (now_t - st["first_t"]) * 1000.0)
                 tpot_ms = dec_ms / max(1, st["toks"] - 1)
                 done.append({
                     "idx": st["idx"], "ttft_ms": ttft_ms, "tpot_ms": tpot_ms,
-                    "gen_toks": st["toks"], "toks16": st["tok_ids"],
+                    "gen_toks": st["toks"], "toks_full": st["tok_ids"],
                 })
                 del active[sid]
     return done, time.perf_counter() - t0
@@ -164,7 +166,10 @@ def run_timelyrt() -> None:
 
     results = {
         "engine": "TimelyRT (C++20/HIP, 41.6 GiB cap)",
-        "gpu": f"node11-cf HCU {os.environ['HIP_VISIBLE_DEVICES']}",
+        "gpu": f"{socket.gethostname()} HCU {os.environ['HIP_VISIBLE_DEVICES']}",
+        "ttft_anchor": "client_scheduled_arrival_t0_plus_arr_s",
+        "max_num_batched_tokens": 1024,
+        "detokenize": False,
         "symmetric_warmup": "16-req mixed-length (64..384 in, 20 out) @ 8.0 req/s",
         "rates": {},
     }
@@ -199,10 +204,10 @@ async def _run_sglang_trace(llm, trace: list[dict]) -> tuple[list[dict], float]:
     t0 = time.perf_counter()
 
     async def run_one(r: dict) -> dict:
-        delay = r["arr_s"] - (time.perf_counter() - t0)
+        arr_abs_t = t0 + r["arr_s"]
+        delay = arr_abs_t - time.perf_counter()
         if delay > 0:
             await asyncio.sleep(delay)
-        sub_t = time.perf_counter()
         first_t = None
         gen_toks = 0
         out_ids: list[int] = []
@@ -213,15 +218,15 @@ async def _run_sglang_trace(llm, trace: list[dict]) -> tuple[list[dict], float]:
                 first_t = time.perf_counter()
             gen_toks = int(chunk["meta_info"]["completion_tokens"])
             if "output_ids" in chunk and chunk["output_ids"]:
-                out_ids = [int(x) for x in chunk["output_ids"][:16]]
+                out_ids = [int(x) for x in chunk["output_ids"]]
         end_t = time.perf_counter()
         first_t = first_t or end_t
         return {
             "idx": r["idx"],
-            "ttft_ms": (first_t - sub_t) * 1000.0,
+            "ttft_ms": max(0.0, (first_t - arr_abs_t) * 1000.0),
             "tpot_ms": max(0.0, (end_t - first_t) * 1000.0) / max(1, gen_toks - 1),
             "gen_toks": gen_toks,
-            "toks16": out_ids,
+            "toks_full": out_ids,
         }
 
     done = await asyncio.gather(*(run_one(r) for r in trace))
@@ -234,7 +239,8 @@ async def _run_sglang_async() -> None:
 
     llm = sgl.Engine(
         model_path=MODEL_8B, dtype="bfloat16", attention_backend="triton",
-        mem_fraction_static=0.65, disable_radix_cache=True, log_level="error",
+        mem_fraction_static=0.65, disable_radix_cache=True,
+        chunked_prefill_size=1024, skip_tokenizer_init=True, log_level="error",
     )
     # Symmetric multi-concurrency warmup trace (IDENTICAL to TimelyRT & vLLM, eliminates cold Triton JIT!)
     warm_trace = build_symmetric_warmup_trace()
@@ -242,7 +248,10 @@ async def _run_sglang_async() -> None:
 
     results = {
         "engine": "SGLang 0.5.18 (Triton, 41.6 GiB cap)",
-        "gpu": f"node11-cf HCU {os.environ['HIP_VISIBLE_DEVICES']}",
+        "gpu": f"{socket.gethostname()} HCU {os.environ['HIP_VISIBLE_DEVICES']}",
+        "ttft_anchor": "client_scheduled_arrival_t0_plus_arr_s",
+        "max_num_batched_tokens": 1024,
+        "detokenize": False,
         "symmetric_warmup": "16-req mixed-length (64..384 in, 20 out) @ 8.0 req/s",
         "rates": {},
     }
@@ -263,29 +272,29 @@ async def _run_vllm_trace(engine, trace: list[dict], tag: str) -> tuple[list[dic
     t0 = time.perf_counter()
 
     async def run_one(r: dict) -> dict:
-        delay = r["arr_s"] - (time.perf_counter() - t0)
+        arr_abs_t = t0 + r["arr_s"]
+        delay = arr_abs_t - time.perf_counter()
         if delay > 0:
             await asyncio.sleep(delay)
-        sub_t = time.perf_counter()
         first_t = None
         gen_toks = 0
         out_ids: list[int] = []
-        sp = SamplingParams(temperature=0.0, max_tokens=r["out_len"], ignore_eos=True)
+        sp = SamplingParams(temperature=0.0, max_tokens=r["out_len"], ignore_eos=True, detokenize=False)
         async for out in engine.generate({"prompt_token_ids": r["prompt_ids"]}, sp, f"{tag}_{r['idx']}"):
             if first_t is None and out.outputs and len(out.outputs[0].token_ids) > 0:
                 first_t = time.perf_counter()
             if out.outputs:
                 tids = out.outputs[0].token_ids
                 gen_toks = len(tids)
-                out_ids = [int(x) for x in tids[:16]]
+                out_ids = [int(x) for x in tids]
         end_t = time.perf_counter()
         first_t = first_t or end_t
         return {
             "idx": r["idx"],
-            "ttft_ms": (first_t - sub_t) * 1000.0,
+            "ttft_ms": max(0.0, (first_t - arr_abs_t) * 1000.0),
             "tpot_ms": max(0.0, (end_t - first_t) * 1000.0) / max(1, gen_toks - 1),
             "gen_toks": gen_toks,
-            "toks16": out_ids,
+            "toks_full": out_ids,
         }
 
     done = await asyncio.gather(*(run_one(r) for r in trace))
@@ -299,6 +308,7 @@ async def _run_vllm_async() -> None:
     engine_args = AsyncEngineArgs(
         model=MODEL_8B, dtype="bfloat16", gpu_memory_utilization=0.65,
         enable_prefix_caching=False, max_model_len=2048,
+        max_num_batched_tokens=1024,
     )
     engine = AsyncLLMEngine.from_engine_args(engine_args)
     # Symmetric multi-concurrency warmup trace (IDENTICAL to TimelyRT & SGLang!)
@@ -307,7 +317,10 @@ async def _run_vllm_async() -> None:
 
     results = {
         "engine": "vLLM 0.18.1 (vllm_hcu, 41.6 GiB cap)",
-        "gpu": f"node12-cf HCU {os.environ['HIP_VISIBLE_DEVICES']}",
+        "gpu": f"{socket.gethostname()} HCU {os.environ['HIP_VISIBLE_DEVICES']}",
+        "ttft_anchor": "client_scheduled_arrival_t0_plus_arr_s",
+        "max_num_batched_tokens": 1024,
+        "detokenize": False,
         "symmetric_warmup": "16-req mixed-length (64..384 in, 20 out) @ 8.0 req/s",
         "rates": {},
     }
@@ -326,7 +339,11 @@ def run_compare_parity() -> None:
     sg = json.loads((RES / "online_poisson_sglang_8b.json").read_text(encoding="utf-8"))
     vl = json.loads((RES / "online_poisson_vllm_8b.json").read_text(encoding="utf-8"))
 
-    summary = {"rates": {}}
+    summary = {
+        "nodes": {"timelyrt": tr.get("gpu"), "sglang": sg.get("gpu"), "vllm": vl.get("gpu")},
+        "ttft_anchor": tr.get("ttft_anchor", "client_scheduled_arrival_t0_plus_arr_s"),
+        "rates": {},
+    }
     tot_reqs = 0
     tr_sg_exact_tok0 = 0
     tr_vl_exact_tok0 = 0
@@ -334,11 +351,21 @@ def run_compare_parity() -> None:
     tr_sg_tok_match = 0
     tr_vl_tok_match = 0
     tot_toks = 0
+    tr_sg_full_tok_match = 0
+    tr_vl_full_tok_match = 0
+    sg_vl_full_tok_match = 0
+    tot_full_toks = 0
+    tr_sg_full_req_exact = 0
+    tr_vl_full_req_exact = 0
+    sg_vl_full_req_exact = 0
 
     for rate in ("2.0", "4.0", "8.0"):
         p_tr = tr["rates"][rate].get("token_prefixes_16", [])
         p_sg = sg["rates"][rate].get("token_prefixes_16", [])
         p_vl = vl["rates"][rate].get("token_prefixes_16", [])
+        f_tr = tr["rates"][rate].get("full_token_seqs", p_tr)
+        f_sg = sg["rates"][rate].get("full_token_seqs", p_sg)
+        f_vl = vl["rates"][rate].get("full_token_seqs", p_vl)
         n = min(len(p_tr), len(p_sg), len(p_vl))
         for i in range(n):
             tot_reqs += 1
@@ -356,6 +383,22 @@ def run_compare_parity() -> None:
                     tr_sg_tok_match += 1
                 if a[k] == c[k]:
                     tr_vl_tok_match += 1
+            fa, fb, fc = f_tr[i], f_sg[i], f_vl[i]
+            fm = min(len(fa), len(fb), len(fc))
+            tot_full_toks += fm
+            if fa and fa == fb:
+                tr_sg_full_req_exact += 1
+            if fa and fa == fc:
+                tr_vl_full_req_exact += 1
+            if fb and fb == fc:
+                sg_vl_full_req_exact += 1
+            for k in range(fm):
+                if fa[k] == fb[k]:
+                    tr_sg_full_tok_match += 1
+                if fa[k] == fc[k]:
+                    tr_vl_full_tok_match += 1
+                if fb[k] == fc[k]:
+                    sg_vl_full_tok_match += 1
         summary["rates"][rate] = {
             "timelyrt_p95_ttft_ms": tr["rates"][rate]["p95_ttft_ms"],
             "sglang_p95_ttft_ms": sg["rates"][rate]["p95_ttft_ms"],
@@ -373,11 +416,18 @@ def run_compare_parity() -> None:
 
     summary["greedy_parity_across_72_requests"] = {
         "total_requests": tot_reqs,
+        "total_full_tokens_compared": tot_full_toks,
         "first_token_match_timely_vs_sglang_pct": round(100.0 * tr_sg_exact_tok0 / max(1, tot_reqs), 2),
         "first_token_match_timely_vs_vllm_pct": round(100.0 * tr_vl_exact_tok0 / max(1, tot_reqs), 2),
         "first_token_match_sglang_vs_vllm_pct": round(100.0 * sg_vl_exact_tok0 / max(1, tot_reqs), 2),
         "prefix16_token_match_timely_vs_sglang_pct": round(100.0 * tr_sg_tok_match / max(1, tot_toks), 2),
         "prefix16_token_match_timely_vs_vllm_pct": round(100.0 * tr_vl_tok_match / max(1, tot_toks), 2),
+        "full_seq_token_match_timely_vs_sglang_pct": round(100.0 * tr_sg_full_tok_match / max(1, tot_full_toks), 2),
+        "full_seq_token_match_timely_vs_vllm_pct": round(100.0 * tr_vl_full_tok_match / max(1, tot_full_toks), 2),
+        "full_seq_token_match_sglang_vs_vllm_pct": round(100.0 * sg_vl_full_tok_match / max(1, tot_full_toks), 2),
+        "full_seq_exact_req_timely_vs_sglang_pct": round(100.0 * tr_sg_full_req_exact / max(1, tot_reqs), 2),
+        "full_seq_exact_req_timely_vs_vllm_pct": round(100.0 * tr_vl_full_req_exact / max(1, tot_reqs), 2),
+        "full_seq_exact_req_sglang_vs_vllm_pct": round(100.0 * sg_vl_full_req_exact / max(1, tot_reqs), 2),
     }
     print(json.dumps(summary, indent=2))
     (RES / "online_poisson_3way_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")

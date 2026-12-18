@@ -128,6 +128,12 @@ def run_1p1d_sym(dev_p: int, dev_d: int) -> dict:
         ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
         ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_int),
     ]
+    lib.timely_1p1d_bench_mixed_matched.argtypes = [
+        ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+    ]
 
     h = lib.timely_1p1d_create(MODEL_8B.encode("utf-8"), dev_p, dev_d)
     p2p_ok = bool(lib.timely_1p1d_p2p_capable(h))
@@ -196,6 +202,39 @@ def run_1p1d_sym(dev_p: int, dev_d: int) -> dict:
             f"8K TTFT = {apre.value+await_ms.value:.2f} ms (wait={await_ms.value:.2f}ms)"
         )
 
+    # 2b. R-14 Matched-Traffic Trace (EXACT SAME 48 decode steps + 2 x 8K prefills at steps 4 & 28 as Colocated TP=2!)
+    matched_modes = {}
+    for tag, sg1 in (("bulk_g36", 0), ("stream_g1", 1)):
+        ip50, imean, ip95, imax = ctypes.c_double(), ctypes.c_double(), ctypes.c_double(), ctypes.c_double()
+        mp50, mmean, mp95, mmax = ctypes.c_double(), ctypes.c_double(), ctypes.c_double(), ctypes.c_double()
+        apre, await_ms = ctypes.c_double(), ctypes.c_double()
+        lib.timely_1p1d_bench_mixed_matched(
+            h, 32, 512, 8192, sg1,
+            ctypes.byref(ip50), ctypes.byref(imean), ctypes.byref(ip95), ctypes.byref(imax),
+            ctypes.byref(mp50), ctypes.byref(mmean), ctypes.byref(mp95), ctypes.byref(mmax),
+            ctypes.byref(apre), ctypes.byref(await_ms),
+        )
+        matched_modes[tag] = {
+            "trace": "48_decode_steps_plus_2x8k_at_step4_and_step28",
+            "isolated_b32_p50_tpot_ms": round(ip50.value, 2),
+            "isolated_b32_mean_tpot_ms": round(imean.value, 2),
+            "isolated_b32_p95_tpot_ms": round(ip95.value, 2),
+            "isolated_b32_max_tpot_ms": round(imax.value, 2),
+            "mixed_b32_p50_tpot_ms": round(mp50.value, 2),
+            "mixed_b32_mean_tpot_ms": round(mmean.value, 2),
+            "mixed_b32_p95_tpot_ms": round(mp95.value, 2),
+            "mixed_b32_max_tpot_ms": round(mmax.value, 2),
+            "p95_delta_pct": round((mp95.value / max(0.01, ip95.value) - 1.0) * 100.0, 2),
+            "prefill_8k_compute_ms": round(apre.value, 2),
+            "prefill_8k_kv_wait_ms": round(await_ms.value, 2),
+            "prefill_8k_ttft_ms": round(apre.value + await_ms.value, 2),
+        }
+        print(
+            f"  [1P1D Matched-Trace {tag:9s}] B=32 Decode TPOT p50/mean/p95/max = "
+            f"{mp50.value:.2f} / {mmean.value:.2f} / {mp95.value:.2f} / {mmax.value:.2f} ms "
+            f"| 8K TTFT = {apre.value+await_ms.value:.2f} ms (wait={await_ms.value:.2f}ms)"
+        )
+
     # 3. Non-16-Multiple Head-First KV Tail-Page Parity (S=37, S=250: verifies kh=1..Hk-1 on tail page!)
     non16_parity = {}
     for S_odd in (37, 250):
@@ -248,6 +287,7 @@ def run_1p1d_sym(dev_p: int, dev_d: int) -> dict:
         "p2p_capable": p2p_ok,
         "prompts_sweep": prompts_sweep,
         "mixed_b32_8k": modes,
+        "matched_trace_b32_2x8k": matched_modes,
         "non16_headfirst_parity": non16_parity,
     }
 

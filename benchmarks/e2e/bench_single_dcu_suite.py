@@ -72,6 +72,7 @@ def bench_table4_distinct_builds(model_dir: str) -> dict:
     """Table 4: Compile 4 DISTINCT branch-free `.so` engines (no runtime fusion_mode branch!)."""
     out = {}
     ref_b1 = None
+    ref_b32 = None
     dummy1 = make_unique_prompts(1, 64, salt=901)
     dummy32 = make_unique_prompts(32, 64, salt=902)
     test1 = make_unique_prompts(1, 64, salt=101)
@@ -101,12 +102,20 @@ def bench_table4_distinct_builds(model_dir: str) -> dict:
         exact = (r1.tokens[0] == ref_b1)
         eng.clear_prefix_cache()
         r32 = eng.generate_batch(test32, 32)
+        if ref_b32 is None:
+            ref_b32 = r32.tokens
+        b32_first_match = sum(1 for a, b in zip(r32.tokens, ref_b32) if a and b and a[0] == b[0])
+        b32_tok_match = sum(sum(1 for x, y in zip(a, b) if x == y) for a, b in zip(r32.tokens, ref_b32))
+        b32_seq_exact = sum(1 for a, b in zip(r32.tokens, ref_b32) if a == b)
         allocs = eng.step_alloc_count()
         eng.close()
         launches = int(res.summary["fusion_stats"]["fused_custom_launches"])
         out[pol] = {
             "custom_launches": launches,
             "exact_token_parity": exact,
+            "b32_first_tok_match_pct": round(100.0 * b32_first_match / 32.0, 2),
+            "b32_token_match_pct": round(100.0 * b32_tok_match / (32.0 * 32.0), 2),
+            "b32_exact_seq_of_32": b32_seq_exact,
             "step_heap_allocs": allocs,
             "phys_working_mem_mib": round(ms.phys_working_mem_bytes / 1024**2, 2),
             "logical_working_mem_mib": round(ms.working_mem_bytes / 1024**2, 2),
@@ -114,7 +123,9 @@ def bench_table4_distinct_builds(model_dir: str) -> dict:
             "b32_tpot_ms": round(r32.tpot_ms, 2),
             "b32_tput_tok_s": round(32 * 32 / (r32.total_ms / 1000.0), 1),
         }
-        print(f"[Table 4 Distinct Build] {pol:13s}: launches={launches:3d} parity={exact} allocs={allocs} "
+        print(f"[Table 4 Distinct Build] {pol:13s}: launches={launches:3d} b1_exact={exact} "
+              f"b32_tok0={out[pol]['b32_first_tok_match_pct']:.1f}% b32_tok={out[pol]['b32_token_match_pct']:.1f}% "
+              f"({b32_seq_exact}/32 exact) allocs={allocs} "
               f"work={out[pol]['logical_working_mem_mib']:5.1f}MiB | B=1 {r1.tpot_ms:.2f}ms | B=32 {r32.tpot_ms:.2f}ms")
     return out
 

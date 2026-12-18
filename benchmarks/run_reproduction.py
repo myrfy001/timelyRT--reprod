@@ -391,11 +391,43 @@ def build_scorecard() -> dict[str, Any]:
     return scorecard
 
 
-def verify_docs(scorecard: dict[str, Any]) -> Tuple[bool, List[str]]:
-    """Enforce JSON-to-doc consistency across README.md and docs/reproduction_report.md."""
+def _parse_markdown_tables(md_text: str) -> List[Tuple[int, List[str], List[Tuple[int, List[str]]]]]:
+    """Structurally parse all GFM tables into `(header_lineno, headers, [(lineno, cells), ...])`."""
+    tables = []
+    lines = md_text.splitlines()
+    i = 0
+    while i < len(lines):
+        if lines[i].lstrip().startswith("|") and i + 1 < len(lines) and re.match(r"^\s*\|[\s:|-]+\|\s*$", lines[i + 1]):
+            headers = [c.strip() for c in re.split(r"(?<!\\)\|", lines[i].strip().strip("|"))]
+            hdr_line = i + 1
+            rows: List[Tuple[int, List[str]]] = []
+            j = i + 2
+            while j < len(lines) and lines[j].lstrip().startswith("|"):
+                cells = [c.strip() for c in re.split(r"(?<!\\)\|", lines[j].strip().strip("|"))]
+                rows.append((j + 1, cells))
+                j += 1
+            tables.append((hdr_line, headers, rows))
+            i = j
+        else:
+            i += 1
+    return tables
+
+
+def _extract_nums(cell: str) -> List[float]:
+    cleaned = cell.replace("**", "").replace("`", "")
+    return [float(m.replace(",", "")) for m in re.findall(r"(?<![A-Za-z_])\d[\d,]*(?:\.\d+)?", cleaned)]
+
+
+def _extract_ratios(cell: str) -> List[float]:
+    cleaned = cell.replace("**", "").replace("`", "")
+    return [float(m) for m in re.findall(r"(\d+(?:\.\d+)?)\s*[×x](?![A-Za-z0-9_])", cleaned)]
+
+
+def verify_docs(scorecard: dict[str, Any], *, docs_root: Path = ROOT) -> Tuple[bool, List[str]]:
+    """Enforce structured JSON-to-doc table consistency & ratio recomputation (III-6)."""
     errors: List[str] = []
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    report = (ROOT / "docs/reproduction_report.md").read_text(encoding="utf-8")
+    readme = (docs_root / "README.md").read_text(encoding="utf-8")
+    report = (docs_root / "docs/reproduction_report.md").read_text(encoding="utf-8")
 
     # 1. Forbidden stale Round 1, Round 2, & Round 3 numbers that must NEVER reappear!
     forbidden = [
@@ -437,7 +469,7 @@ def verify_docs(scorecard: dict[str, Any]) -> Tuple[bool, List[str]]:
         (r"\b5,?175\.21\b", "stale cold-tuned Fig. 12 Colocated TP=2 chunked_512 8K TTFT (warmed is 4,859.30 ms)"),
         (r"\b964,?207\b", "stale pre-prewarm Fig. 13c C=56 fallback alloc count (prewarmed fb=0 is 709,394)"),
     ]
-    paper_audit = (ROOT / "docs/paper_audit.md").read_text(encoding="utf-8")
+    paper_audit = (docs_root / "docs/paper_audit.md").read_text(encoding="utf-8")
     for doc_name, txt in [
         ("README.md", readme),
         ("docs/reproduction_report.md", report),
@@ -575,6 +607,130 @@ def verify_docs(scorecard: dict[str, Any]) -> Tuple[bool, List[str]]:
     for needle, desc in required_readme:
         if not _has_num(readme, needle):
             errors.append(f"[README.md] Missing JSON-verified value `{needle}` ({desc})")
+
+    # 3. III-6 Structured Markdown Table Verification + Automatic Speedup-Ratio Recomputation!
+    tr_suite = _load("single_dcu_timelyrt_suite.json") or {}
+    sgl_8b_raw = (_load("sglang_baseline_8b.json") or {}).get("qwen3_8b", {})
+    vllm_8b_raw = (_load("vllm_baseline_8b.json") or {}).get("qwen3_8b", {})
+    sgl_06_raw = (_load("sglang_baseline_0.6b.json") or {}).get("qwen3_06b", {})
+    vllm_06_raw = (_load("vllm_baseline_0.6b.json") or {}).get("qwen3_06b", {})
+    tr_8b_raw = tr_suite.get("fig9_qwen3_8b_regimes", {})
+    tr_06_raw = tr_suite.get("fig13d_qwen3_06b_regimes", {})
+
+    def _expect_series_in_cell(lineno: int, label: str, cell: str, expected_vals: List[float], tol: float = 0.15) -> None:
+        nums = _extract_nums(cell)
+        if len(nums) < len(expected_vals):
+            errors.append(f"[docs/reproduction_report.md:{lineno}] Table cell '{label}' missing numbers: got {nums}, expected {expected_vals}")
+            return
+        for got, exp in zip(nums[: len(expected_vals)], expected_vals):
+            if abs(got - exp) > tol:
+                errors.append(
+                    f"[docs/reproduction_report.md:{lineno}] Table cell '{label}' numeric mismatch: "
+                    f"doc={got} != JSON={exp} (cell={cell!r})"
+                )
+
+    def _check_ratios_in_cell(lineno: int, label: str, cell: str, expected_ratios: List[float], tol: float = 0.03) -> None:
+        got_ratios = _extract_ratios(cell)
+        if len(got_ratios) < len(expected_ratios):
+            errors.append(f"[docs/reproduction_report.md:{lineno}] Ratio cell '{label}' missing multipliers: got {got_ratios}, expected {expected_ratios}")
+            return
+        for got, exp in zip(got_ratios[: len(expected_ratios)], expected_ratios):
+            if abs(got - exp) > tol:
+                errors.append(
+                    f"[docs/reproduction_report.md:{lineno}] Speedup ratio mismatch in '{label}': "
+                    f"doc={got:.3f}x != recomputed={exp:.3f}x (cell={cell!r})"
+                )
+
+    parsed_tables = _parse_markdown_tables(report)
+    verified_3way_rows = 0
+    for _hdr_line, headers, rows in parsed_tables:
+        hdr_join = " | ".join(headers).lower()
+        # 3a. Single-DCU 3-way throughput table (§4.3)
+        if "workload" in hdr_join and "timelyrt" in hdr_join and "sglang" in hdr_join and "vllm" in hdr_join:
+            for lineno, cells in rows:
+                if len(cells) < 5:
+                    continue
+                row_lbl = cells[0]
+                if "Qwen3-8B" in row_lbl and "Cold-Unique" in row_lbl:
+                    verified_3way_rows += 1
+                    tr_v = [float(tr_8b_raw["cold_unique"][c]["output_tput_tok_s"]) for c in ("1", "8", "32", "64")]
+                    sg_v = [float(sgl_8b_raw["cold_unique"][c]["output_tput_tok_s"]) for c in ("1", "8", "32", "64")]
+                    vl_v = [float(vllm_8b_raw["cold_unique"][c]["output_tput_tok_s"]) for c in ("1", "8", "32", "64")]
+                    _expect_series_in_cell(lineno, "8B Cold TimelyRT", cells[1], tr_v)
+                    _expect_series_in_cell(lineno, "8B Cold SGLang", cells[2], sg_v)
+                    _expect_series_in_cell(lineno, "8B Cold vLLM", cells[3], vl_v)
+                    exp_vl_ratios = [a / b for a, b in zip(tr_v, vl_v)]
+                    _check_ratios_in_cell(lineno, "8B Cold vs vLLM", cells[4], exp_vl_ratios, tol=0.02)
+                elif "Qwen3-8B" in row_lbl and "Warm-Prefix" in row_lbl:
+                    verified_3way_rows += 1
+                    tr_v = [float(tr_8b_raw["warm_shared_prefix"][c]["output_tput_tok_s"]) for c in ("1", "8", "32", "64")]
+                    sg_v = [float(sgl_8b_raw["warm_shared_prefix"][c]["output_tput_tok_s"]) for c in ("1", "8", "32", "64")]
+                    vl_v = [float(vllm_8b_raw["warm_shared_prefix"][c]["output_tput_tok_s"]) for c in ("1", "8", "32", "64")]
+                    _expect_series_in_cell(lineno, "8B Warm TimelyRT", cells[1], tr_v)
+                    _expect_series_in_cell(lineno, "8B Warm SGLang", cells[2], sg_v)
+                    _expect_series_in_cell(lineno, "8B Warm vLLM", cells[3], vl_v)
+                    exp_vl_ratios = [a / b for a, b in zip(tr_v, vl_v)]
+                    _check_ratios_in_cell(lineno, "8B Warm vs vLLM", cells[4], exp_vl_ratios, tol=0.02)
+                elif "Qwen3-0.6B" in row_lbl and "Cold-Unique" in row_lbl:
+                    verified_3way_rows += 1
+                    tr_v = [float(tr_06_raw["cold_unique"][c]["output_tput_tok_s"]) for c in ("1", "16", "32", "64")]
+                    sg_v = [float(sgl_06_raw["cold_unique"][c]["output_tput_tok_s"]) for c in ("1", "16", "32", "64")]
+                    vl_v = [float(vllm_06_raw["cold_unique"][c]["output_tput_tok_s"]) for c in ("1", "16", "32", "64")]
+                    _expect_series_in_cell(lineno, "0.6B Cold TimelyRT", cells[1], tr_v)
+                    _expect_series_in_cell(lineno, "0.6B Cold SGLang", cells[2], sg_v)
+                    _expect_series_in_cell(lineno, "0.6B Cold vLLM", cells[3], vl_v)
+                elif "Qwen3-0.6B" in row_lbl and "Warm-Prefix" in row_lbl:
+                    verified_3way_rows += 1
+                    tr_v = [float(tr_06_raw["warm_shared_prefix"][c]["output_tput_tok_s"]) for c in ("1", "16", "32", "64")]
+                    sg_v = [float(sgl_06_raw["warm_shared_prefix"][c]["output_tput_tok_s"]) for c in ("1", "16", "32", "64")]
+                    vl_v = [float(vllm_06_raw["warm_shared_prefix"][c]["output_tput_tok_s"]) for c in ("1", "16", "32", "64")]
+                    _expect_series_in_cell(lineno, "0.6B Warm TimelyRT", cells[1], tr_v)
+                    _expect_series_in_cell(lineno, "0.6B Warm SGLang", cells[2], sg_v)
+                    _expect_series_in_cell(lineno, "0.6B Warm vLLM", cells[3], vl_v)
+                elif "Stop-String" in row_lbl and "C=32" in row_lbl:
+                    tr_t = float(tr_06_raw["cold_with_stop_string"]["32"]["output_tput_tok_s"])
+                    sg_t = float(sgl_06_raw["cold_with_stop_string"]["32"]["output_tput_tok_s"])
+                    vl_t = float(vllm_06_raw["cold_with_stop_string"]["32"]["output_tput_tok_s"])
+                    _expect_series_in_cell(lineno, "0.6B Stop C=32 TimelyRT", cells[1], [tr_t])
+                    _expect_series_in_cell(lineno, "0.6B Stop C=32 SGLang", cells[2], [sg_t])
+                    _expect_series_in_cell(lineno, "0.6B Stop C=32 vLLM", cells[3], [vl_t])
+                    _check_ratios_in_cell(lineno, "0.6B Stop C=32 ratios", cells[4], [tr_t / vl_t, tr_t / sg_t], tol=0.03)
+                elif "Stop-String" in row_lbl and "C=64" in row_lbl:
+                    tr_t = float(tr_06_raw["cold_with_stop_string"]["64"]["output_tput_tok_s"])
+                    sg_t = float(sgl_06_raw["cold_with_stop_string"]["64"]["output_tput_tok_s"])
+                    vl_t = float(vllm_06_raw["cold_with_stop_string"]["64"]["output_tput_tok_s"])
+                    _expect_series_in_cell(lineno, "0.6B Stop C=64 TimelyRT", cells[1], [tr_t])
+                    _expect_series_in_cell(lineno, "0.6B Stop C=64 SGLang", cells[2], [sg_t])
+                    _expect_series_in_cell(lineno, "0.6B Stop C=64 vLLM", cells[3], [vl_t])
+                    _check_ratios_in_cell(lineno, "0.6B Stop C=64 ratios", cells[4], [tr_t / vl_t, tr_t / sg_t], tol=0.03)
+
+        # 3b. Online Poisson 3-way table (§4.4)
+        if "arrival rate" in hdr_join and "timelyrt" in hdr_join and "sglang" in hdr_join and "vllm" in hdr_join:
+            for lineno, cells in rows:
+                if len(cells) < 5:
+                    continue
+                for r_key in ("2.0", "4.0", "8.0"):
+                    if f"{r_key} req/s" in cells[0]:
+                        for lbl, cidx, eng_d in (
+                            (f"Poisson {r_key} TimelyRT", 1, p3["timelyrt"][r_key]),
+                            (f"Poisson {r_key} SGLang", 3, p3["sglang"][r_key]),
+                            (f"Poisson {r_key} vLLM", 4, p3["vllm"][r_key]),
+                        ):
+                            _expect_series_in_cell(
+                                lineno,
+                                lbl,
+                                cells[cidx],
+                                [
+                                    float(eng_d["output_tput_tok_s"]),
+                                    float(eng_d["p50_ttft_ms"]),
+                                    float(eng_d["p95_ttft_ms"]),
+                                    float(eng_d["p95_tpot_ms"]),
+                                ],
+                                tol=0.15,
+                            )
+
+    if verified_3way_rows < 4:
+        errors.append(f"[docs/reproduction_report.md] Structured table parser found only {verified_3way_rows}/4 core 3-way throughput rows!")
 
     return (len(errors) == 0), errors
 

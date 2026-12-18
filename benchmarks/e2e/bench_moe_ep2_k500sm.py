@@ -50,6 +50,8 @@ def main() -> None:
     lib.timely_moe_create.restype = ctypes.c_void_p
     lib.timely_moe_create.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]
     lib.timely_moe_destroy.argtypes = [ctypes.c_void_p]
+    lib.timely_moe_weights_gib_per_rank.restype = ctypes.c_double
+    lib.timely_moe_weights_gib_per_rank.argtypes = [ctypes.c_void_p]
     lib.timely_moe_verify_parity.argtypes = [
         ctypes.c_void_p, ctypes.c_int,
         ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
@@ -62,6 +64,8 @@ def main() -> None:
 
     print("\n=== Executing Compiler-Generated Complete Full-Top8 EP=2 MoE on HCU 2 + HCU 3 (104/16 CU-masked) ===")
     h = lib.timely_moe_create(2, 3, 16)
+    weights_gib_rank = round(float(lib.timely_moe_weights_gib_per_rank(h)), 2)
+    print(f"[MoE EP=2 Memory] Exact BF16 structural weights per rank: {weights_gib_rank:.2f} GiB/rank (12 slabs x 64 local experts x 3 projections + attn/router)")
 
     # 1. MANDATORY Independent Full-128-Expert CPU Reference Verification (local + remote Top-8!)
     ds, db, dn = ctypes.c_double(), ctypes.c_double(), ctypes.c_double()
@@ -99,7 +103,8 @@ def main() -> None:
 
     res = {
         "model": "Qwen3-30B-A3B_EP2_FullTop8_Exact",
-        "weights_source": "structural_random_bf16_12_slabs_2.25GiB_per_rank",
+        "weights_source": f"structural_random_bf16_12_slabs_{weights_gib_rank:.2f}GiB_per_rank",
+        "weights_gib_per_rank": weights_gib_rank,
         "routing": "shuffled_non_adjacent_zipf_full_top8_all_128_experts",
         "cu_mask_isolation": "s_comp + s_exp[0..3] = 104 CUs, s_comm = 16 CUs",
         "numerical_parity_verified": {

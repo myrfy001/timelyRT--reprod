@@ -98,6 +98,8 @@ def main() -> None:
     lib.timely_hybrid_total_used_gib.argtypes = [ctypes.c_void_p]
     lib.timely_hybrid_destroy.argtypes = [ctypes.c_void_p]
     lib.timely_hybrid_clear_prefix_cache.argtypes = [ctypes.c_void_p]
+    lib.timely_hybrid_prefix_evictions.restype = ctypes.c_int
+    lib.timely_hybrid_prefix_evictions.argtypes = [ctypes.c_void_p]
     lib.timely_hybrid_mem_stats.argtypes = [
         ctypes.c_void_p, ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
         ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
@@ -219,15 +221,18 @@ def main() -> None:
           f"auto_hit(512)={r_512_hit['ttft_ms'][0]:.2f}ms ({non1024_speedup:.2f}x) | EXACT=True")
     lib.timely_hybrid_clear_prefix_cache(h)
 
-    # (A) Cold 1088-tok Prefill (`p_cold_1088`, identical to vLLM's cold 1088 benchmark)
+    # (A) Auxiliary cross-prompt cold 1088-tok Prefill (`p_cold_1088`, identical to vLLM's cold 1088 benchmark)
     r_cold = run_auto([p_cold_1088], 1)
-    cold_ttft_ms = r_cold["ttft_ms"][0]
+    cold_other_prompt_ttft_ms = r_cold["ttft_ms"][0]
     assert r_cold["cache_hit_toks"][0] == 0
     lib.timely_hybrid_clear_prefix_cache(h)
 
-    # (B) Cold baseline tokens on `p_b` (no prior cache), then clear, populate via `p_a`, and auto-hit `p_b`!
+    # (B) III-4 Same-Prompt Cold vs Warm: measure cold TTFT & tokens on the EXACT SAME prompt `p_b`,
+    #     then clear, populate 1024-tok prefix via `p_a`, and auto-hit `p_b`!
     r_pb_cold = run_auto([p_b], 8)
+    cold_ttft_ms = r_pb_cold["ttft_ms"][0]
     cold_ids = r_pb_cold["tokens"][0]
+    assert r_pb_cold["cache_hit_toks"][0] == 0
     lib.timely_hybrid_clear_prefix_cache(h)
 
     _ = run_auto([p_a], 1)  # populates 1024-tok 3-state prefix automatically
@@ -264,6 +269,27 @@ def main() -> None:
     b4_tpot_ms = r_b4["decode_tpot_ms"]
     b4_agg_tok_s = round(4.0 * 1000.0 / max(1e-6, b4_tpot_ms), 1)
     b1_agg_tok_s = round(1000.0 / max(1e-6, r_hit["decode_tpot_ms"]), 1)
+
+    # (D) R-12 / III-4: 12-Distinct-Prefix LRU Rotation + Full-Cache B=4 No-Abort Verification!
+    lib.timely_hybrid_clear_prefix_cache(h)
+    rot_prefixes = [
+        [2000 + p_idx * 97 + (j % 40) for j in range(512)] + suffix_0[:32]
+        for p_idx in range(12)
+    ]
+    for p_rot in rot_prefixes:
+        _ = run_auto([p_rot], 1)
+    evict_after_12 = int(lib.timely_hybrid_prefix_evictions(h))
+    r_rot_mru = run_auto([rot_prefixes[-1]], 2)
+    assert r_rot_mru["cache_hit_toks"][0] == 512, f"Expected MRU prefix hit 512 after 12-prefix LRU rotation, got {r_rot_mru['cache_hit_toks']}"
+    r_full_cache_b4 = run_auto([rot_prefixes[-1], rot_prefixes[-2], rot_prefixes[-3], rot_prefixes[-4]], 4)
+    evict_after_b4 = int(lib.timely_hybrid_prefix_evictions(h))
+    assert evict_after_12 >= 1 and evict_after_b4 >= evict_after_12, (
+        f"R-12 LRU eviction did not trigger: after_12={evict_after_12}, after_b4={evict_after_b4}"
+    )
+    assert all(len(s) == 4 for s in r_full_cache_b4["tokens"])
+    print(f"  [R-12 12-Prefix LRU Rotation + Full-Cache B=4] evictions_12={evict_after_12}, "
+          f"evictions_after_b4={evict_after_b4}, mru_hit={r_rot_mru['cache_hit_toks'][0]}, "
+          f"full_cache_b4_hits={r_full_cache_b4['cache_hit_toks']} | ZERO_ABORT=True")
 
     lib.timely_hybrid_clear_prefix_cache(h)
     ms_clean = mem_stats()
@@ -337,18 +363,30 @@ def main() -> None:
         },
         "native_64layer_prefix_agent_1024_plus_64": {
             "prompt_aligned_with_vllm_baseline": True,
+            "same_prompt_cold_vs_warm_verified": True,
             "auto_prefix_cache_enabled": True,
             "auto_cache_hit_tokens": r_hit["cache_hit_toks"][0],
             "exact_token_parity_cold_vs_snap": cold_vs_snap_exact,
             "cold_tokens": cold_ids,
             "snap_tokens": snap_ids,
             "cold_full_prefill_ttft_ms": round(cold_ttft_ms, 2),
+            "cold_other_prompt_ttft_ms": round(cold_other_prompt_ttft_ms, 2),
             "snap_clone_d2d_ms": round(snap_clone_ms, 2),
             "suffix_64tok_prefill_ms": round(max(0.0, snap_ttft_ms - snap_clone_ms), 2),
             "snap_restore_plus_64tok_suffix_ttft_ms": round(snap_ttft_ms, 2),
             "end_to_end_ttft_speedup_x": round(ttft_speedup, 2),
             "native_64layer_decode_tpot_ms": round(r_hit["decode_tpot_ms"], 2),
             "b1_decode_tok_s": b1_agg_tok_s,
+        },
+        "lru_12_prefix_rotation_and_full_cache_b4": {
+            "num_distinct_prefixes": 12,
+            "linear_slots_total": 12,
+            "evictions_after_12_prefixes": evict_after_12,
+            "evictions_after_full_cache_b4": evict_after_b4,
+            "mru_hit_tokens": int(r_rot_mru["cache_hit_toks"][0]),
+            "full_cache_b4_hit_tokens": [int(x) for x in r_full_cache_b4["cache_hit_toks"]],
+            "zero_abort_and_zero_leak": bool(zero_kv_leak),
+            "concurrency_constraint_note": "12 FP32 recurrent slots cap simultaneous active+cached linear states at 12 (LRU auto-evicts unpinned snapshots for B<=12).",
         },
         "batched_decode_b4": {
             "batch_size": 4,

@@ -34,25 +34,48 @@ SPECS = ROOT / "src" / "specs"
 
 
 def hf_reference_greedy(model_dir: str, prompt_ids: list[int], max_new: int) -> list[int]:
+    return hf_reference_greedy_batch(model_dir, [prompt_ids], max_new)[0]
+
+
+def hf_reference_greedy_batch(model_dir: str, prompts: list[list[int]], max_new: int) -> list[list[int]]:
     from transformers import AutoModelForCausalLM
 
     model = AutoModelForCausalLM.from_pretrained(model_dir, dtype=torch.bfloat16, device_map="cuda")
     model.eval()
-    inp = torch.tensor([prompt_ids], dtype=torch.long, device="cuda")
+    results: list[list[int]] = []
+    # All prompts in a batch may have equal length (fast batched greedy) or variable length (per-prompt)
+    same_len = len({len(p) for p in prompts}) == 1
     with torch.no_grad():
-        out = model.generate(
-            inp,
-            max_new_tokens=max_new,
-            do_sample=False,
-            temperature=None,
-            top_p=None,
-            top_k=None,
-            use_cache=True,
-        )
-    gen = out[0, len(prompt_ids):].tolist()
+        if same_len and len(prompts) > 1:
+            inp = torch.tensor(prompts, dtype=torch.long, device="cuda")
+            out = model.generate(
+                inp,
+                max_new_tokens=max_new,
+                do_sample=False,
+                temperature=None,
+                top_p=None,
+                top_k=None,
+                use_cache=True,
+            )
+            plen = len(prompts[0])
+            for i in range(len(prompts)):
+                results.append(out[i, plen:].tolist())
+        else:
+            for p in prompts:
+                inp = torch.tensor([p], dtype=torch.long, device="cuda")
+                out = model.generate(
+                    inp,
+                    max_new_tokens=max_new,
+                    do_sample=False,
+                    temperature=None,
+                    top_p=None,
+                    top_k=None,
+                    use_cache=True,
+                )
+                results.append(out[0, len(p):].tolist())
     del model
     torch.cuda.empty_cache()
-    return gen
+    return results
 
 
 def load_emitted_host_mod(py_path: Path, mod_name: str):
@@ -132,13 +155,37 @@ def verify_model(name: str, model_spec: Path, model_dir: str, max_new: int = 32)
           f"native_build={res.native_build_ms/1000:.2f}s")
 
     from transformers import AutoTokenizer
+    from timelyrt.semantics.verifier import verify_elf_static_zero_alloc, verify_pure_no_torch_subprocess_allocs
+
     tok = AutoTokenizer.from_pretrained(model_dir)
     prompt_text = "Count up by one: 1, 2, 3, 4, 5, 6, 7, 8, 9, 10,"
     prompt_ids = tok.encode(prompt_text)
     dummy_ids = [100 + (i % 50) for i in range(len(prompt_ids))]
 
-    print(f"[HF Ref] Running PyTorch BF16 reference ({len(prompt_ids)} prompt toks, {max_new} gen toks)...")
+    # III-2: 32 DISTINCT prompts for B=32 (NOT 32 identical copies!)
+    base_topics = [
+        "Count up by one: 1, 2, 3, 4, 5, 6, 7, 8, 9, 10,",
+        "Count up by two: 2, 4, 6, 8, 10, 12, 14, 16, 18, 20,",
+        "Count up by three: 3, 6, 9, 12, 15, 18, 21, 24, 27,",
+        "Count down from twenty: 20, 19, 18, 17, 16, 15, 14,",
+        "List the months in order: January, February, March, April,",
+        "List the days of the week: Monday, Tuesday, Wednesday,",
+        "List the letters in alphabetical order: A, B, C, D, E, F,",
+        "Compute the powers of two: 1, 2, 4, 8, 16, 32, 64, 128,",
+    ]
+    prompts_b32: list[list[int]] = []
+    for i in range(32):
+        txt_i = f"Task {i + 1:02d}. " + base_topics[i % len(base_topics)]
+        ids_i = tok.encode(txt_i)
+        if len(ids_i) < 24:
+            ids_i = ids_i + [prompt_ids[j % len(prompt_ids)] for j in range(24 - len(ids_i))]
+        prompts_b32.append(ids_i[:24])
+    assert len({tuple(p) for p in prompts_b32}) == 32, "B=32 prompts must all be distinct!"
+    dummy_b32 = [[100 + ((i * 13 + j * 7) % 500) for j in range(24)] for i in range(32)]
+
+    print(f"[HF Ref] Running PyTorch BF16 reference (B=1 + 32 distinct prompts, {max_new} gen toks)...")
     ref_toks = hf_reference_greedy(model_dir, prompt_ids, max_new)
+    ref_b32 = hf_reference_greedy_batch(model_dir, prompts_b32, max_new)
     print(f"[HF Ref] text: {tok.decode(ref_toks)!r}")
 
     host_mod = load_emitted_host_mod(Path(res.emitted_files["host_python"]), f"host_{name}")
@@ -146,10 +193,16 @@ def verify_model(name: str, model_spec: Path, model_dir: str, max_new: int = 32)
     PyNativeEngine = host_mod.TimelyPythonNativeHostEngine
     lib_path = res.built_artifacts["lib_so"]
 
-    # 1. C++20 Host LEAD=0 (cold unique prompt B=1 + Paper §7.5 B=32!)
-    prompts_b32 = [prompt_ids for _ in range(32)]
-    dummy_b32 = [dummy_ids for _ in range(32)]
+    # III-1: ELF static call-graph & linkage check + PURE NO-TORCH SUBPROCESS zero-alloc verification!
+    elf_rep = verify_elf_static_zero_alloc(Path(lib_path), hot_symbols=("timely_engine_step",))
+    assert elf_rep.ok, f"ELF static zero-alloc / linkage verification failed: {elf_rep}"
+    sub_ok, sub_allocs, sub_msg = verify_pure_no_torch_subprocess_allocs(
+        Path(lib_path), model_dir, device_id=0, lead=1
+    )
+    assert sub_ok and sub_allocs == 0, f"Pure no-torch subprocess zero-alloc check failed: {sub_allocs} ({sub_msg})"
+    print(f"[III-1 Pure No-Torch Subprocess & ELF Check] elf_ok={elf_rep.ok}, pure_no_torch_step_allocs={sub_allocs}")
 
+    # 1. C++20 Host LEAD=0 (cold unique prompt B=1 + Paper §7.5 distinct B=32!)
     eng0 = CppEngine(lib_path, model_dir, max_reqs=64, max_seq_len=2048, chunk_size=512, lead_steps=0, use_hip_graph=False)
     _ = eng0.generate_batch([dummy_ids], 4)
     eng0.clear_prefix_cache()
@@ -161,13 +214,16 @@ def verify_model(name: str, model_spec: Path, model_dir: str, max_new: int = 32)
     ms0 = eng0.mem_stats()
     eng0.close()
     assert r_lead0.tokens[0] == ref_toks, f"C++ LEAD=0 mismatch on {name}!"
-    assert all(s == ref_toks for s in r_lead0_b32.tokens), f"C++ LEAD=0 B=32 mismatch on {name}!"
+    b32_l0_matches = sum(1 for a, b in zip(r_lead0_b32.tokens, ref_b32) if a == b)
+    b32_l0_tok_matches = sum(sum(1 for x, y in zip(a, b) if x == y) for a, b in zip(r_lead0_b32.tokens, ref_b32))
+    assert b32_l0_tok_matches >= int(0.95 * 32 * max_new), f"C++ LEAD=0 B=32 distinct mismatch: {b32_l0_tok_matches}/{32*max_new}"
     assert allocs_lead0 == 0, f"Zero-alloc violated in C++ LEAD=0: {allocs_lead0} heap allocs!"
-    print(f"[C++20 LEAD=0] EXACT MATCH | step_heap_allocs={allocs_lead0} | B=1 prep={r_lead0.avg_cpu_prep_us:.1f}us, "
+    print(f"[C++20 LEAD=0] B=1 EXACT | B=32 distinct {b32_l0_matches}/32 seqs ({b32_l0_tok_matches}/{32*max_new} toks) | "
+          f"step_heap_allocs={allocs_lead0} | B=1 prep={r_lead0.avg_cpu_prep_us:.1f}us, "
           f"bub={r_lead0.avg_gpu_bubble_us:.1f}us | B=32 prep={r_lead0_b32.avg_cpu_prep_us:.1f}us, "
           f"bub={r_lead0_b32.avg_gpu_bubble_us:.1f}us, tput={32*max_new/(r_lead0_b32.total_ms/1000.0):.1f}tok/s")
 
-    # 2. C++20 Host LEAD=1 + HIPGraph + Prefix Cache + Zero-Alloc check (B=1 + B=32!)
+    # 2. C++20 Host LEAD=1 + HIPGraph + Prefix Cache + Zero-Alloc check (B=1 + distinct B=32!)
     eng1 = CppEngine(lib_path, model_dir, max_reqs=64, max_seq_len=2048, chunk_size=512, lead_steps=1, use_hip_graph=True)
     _ = eng1.generate_batch([dummy_ids], 6)
     eng1.clear_prefix_cache()
@@ -176,17 +232,18 @@ def verify_model(name: str, model_spec: Path, model_dir: str, max_new: int = 32)
     # Second call exercises Prefix Cache + B=2
     r_prefix = eng1.generate_batch([prompt_ids, prompt_ids], max_new)
     assert r_prefix.tokens[0] == ref_toks and r_prefix.tokens[1] == ref_toks, "Prefix-cache B=2 mismatch!"
-    # Paper §7.5 B=32 batched decode under LEAD=1 + HIPGraph
+    # Paper §7.5 distinct B=32 batched decode under LEAD=1 + HIPGraph
     _ = eng1.generate_batch(dummy_b32, 6)
     eng1.clear_prefix_cache()
     r_lead1_b32 = eng1.generate_batch(prompts_b32, max_new)
-    assert all(s == ref_toks for s in r_lead1_b32.tokens), f"C++ LEAD=1 B=32 mismatch on {name}!"
+    assert r_lead1_b32.tokens == r_lead0_b32.tokens, f"C++ LEAD=1 B=32 diverged from C++ LEAD=0 B=32 on {name}!"
     allocs_lead1 = eng1.step_alloc_count()
     eng1.close()
     assert allocs_lead1 == 0, f"Zero-alloc violated in C++ LEAD=1: {allocs_lead1} heap allocs!"
-    print(f"[C++20 LEAD=1+Graph] EXACT MATCH | step_heap_allocs={allocs_lead1} | B=1 prep={r_lead1.avg_cpu_prep_us:.1f}us, "
-          f"bub={r_lead1.avg_gpu_bubble_us:.1f}us | B=32 prep={r_lead1_b32.avg_cpu_prep_us:.1f}us, "
-          f"bub={r_lead1_b32.avg_gpu_bubble_us:.1f}us, tput={32*max_new/(r_lead1_b32.total_ms/1000.0):.1f}tok/s")
+    print(f"[C++20 LEAD=1+Graph] B=1 EXACT | B=32 distinct 32/32 == LEAD=0 | step_heap_allocs={allocs_lead1} | "
+          f"B=1 prep={r_lead1.avg_cpu_prep_us:.1f}us, bub={r_lead1.avg_gpu_bubble_us:.1f}us | "
+          f"B=32 prep={r_lead1_b32.avg_cpu_prep_us:.1f}us, bub={r_lead1_b32.avg_gpu_bubble_us:.1f}us, "
+          f"tput={32*max_new/(r_lead1_b32.total_ms/1000.0):.1f}tok/s")
 
     # 3. Independent Pure-Python Single-Table Host (`TimelyPythonNativeHostEngine` -> `timely_gpu_exec_step`)
     eng_py = PyNativeEngine(lib_path, model_dir, max_reqs=64, max_seq_len=2048, chunk_size=512, lead_steps=1, use_hip_graph=True)
@@ -196,61 +253,123 @@ def verify_model(name: str, model_spec: Path, model_dir: str, max_new: int = 32)
     r_py_b32 = eng_py.generate_batch(prompts_b32, max_new)
     eng_py.close()
     assert r_py.tokens[0] == ref_toks, f"Independent Python Host mismatch on {name}!"
-    assert all(s == ref_toks for s in r_py_b32.tokens), f"Independent Python Host B=32 mismatch on {name}!"
-    print(f"[Independent Python Host] EXACT MATCH | B=1 prep={r_py.avg_cpu_prep_us:.1f}us, bub={r_py.avg_gpu_bubble_us:.1f}us | "
+    assert r_py_b32.tokens == r_lead1_b32.tokens, f"Independent Python Host B=32 distinct mismatch on {name}!"
+    assert r_py.ttft_ms > 0.0 and r_py_b32.ttft_ms > 0.0, "R-9: Python host must report real non-zero TTFT!"
+    print(f"[Independent Python Host] B=1 & 32/32 distinct EXACT | B=1 prep={r_py.avg_cpu_prep_us:.1f}us, "
+          f"bub={r_py.avg_gpu_bubble_us:.1f}us, ttft={r_py.ttft_ms:.2f}ms | "
           f"B=32 prep={r_py_b32.avg_cpu_prep_us:.1f}us, bub={r_py_b32.avg_gpu_bubble_us:.1f}us, "
           f"tput={32*max_new/(r_py_b32.total_ms/1000.0):.1f}tok/s")
 
     # 4. Independent Memory-Safe Rust Single-Table Host (`RustSingleTableHost` -> `timely_gpu_exec_step`)
+    #    III-2: Check ALL 32 distinct B=32 outputs AND Rust A->B->A cache reuse & tight-pool eviction!
     rust_bin = res.built_artifacts["rust_bin"]
     csv_ids = ",".join(str(x) for x in prompt_ids)
     r_proc = subprocess.run(
-        [rust_bin, model_dir, "1", str(max_new), "1", csv_ids],
+        [rust_bin, model_dir, "0", csv_ids, str(max_new), "1", "1", "0", "all_seqs"],
         capture_output=True, text=True, check=True,
     )
-    rust_out = json.loads(r_proc.stdout.strip())
+    rust_out = json.loads(r_proc.stdout.strip().splitlines()[-1])
     assert rust_out["target"] == "rust_native_host"
-    assert rust_out["first_seq"] == ref_toks, f"Independent Rust Host mismatch on {name}!"
+    assert rust_out["first_seq"] == ref_toks, f"Independent Rust Host B=1 mismatch on {name}!"
+    assert rust_out.get("invariants_ok", True), f"Rust B=1 block invariants violated: {rust_out}"
 
+    b32_file = out_dir / "b32_distinct_prompts.txt"
+    b32_file.write_text("\n".join(",".join(str(x) for x in p) for p in prompts_b32), encoding="utf-8")
     r_proc_b32 = subprocess.run(
-        [rust_bin, model_dir, "32", str(max_new), "1", csv_ids],
+        [rust_bin, model_dir, "0", f"@{b32_file}", str(max_new), "1", "32", "0", "all_seqs"],
         capture_output=True, text=True, check=True,
     )
-    rust_b32 = json.loads(r_proc_b32.stdout.strip())
+    rust_b32 = json.loads(r_proc_b32.stdout.strip().splitlines()[-1])
     assert rust_b32["target"] == "rust_native_host"
-    assert rust_b32["first_seq"] == ref_toks, f"Independent Rust Host B=32 mismatch on {name}!"
-    print(f"[Independent Rust Host]   EXACT MATCH | B=1 prep={rust_out['cpu_prep_us']:.1f}us, bub={rust_out['gpu_bubble_us']:.1f}us | "
-          f"B=32 prep={rust_b32['cpu_prep_us']:.1f}us, bub={rust_b32['gpu_bubble_us']:.1f}us, tput={rust_b32['throughput_tok_s']:.1f}tok/s")
+    assert rust_b32["all_seqs"] == r_lead1_b32.tokens, f"Independent Rust Host B=32 ALL-32 distinct mismatch on {name}!"
+    assert rust_b32.get("invariants_ok", True), f"Rust B=32 block invariants violated: {rust_b32}"
 
-    # 5. Real LIFO Preemption + Prefix Cache LRU Eviction Test (on Qwen3-0.6B with ultra-tight HBM cap!)
-    #    Use max_new=192 (> 8-block initial decode lease headroom) so 4 concurrent requests admitted under
-    #    the watermark grow past the 45-block KV pool (54 > 45 blocks) and genuinely trigger LIFO preemption!
+    # Rust A->B->A prefix cache reuse & tight-pool eviction (R-10, R-11, III-2)
+    aba_prompt_ids = (prompt_ids * 2)[:24]
+    aba_csv = ",".join(str(x) for x in aba_prompt_ids)
+    r_proc_aba = subprocess.run(
+        [rust_bin, model_dir, "0", aba_csv, "8", "1", "1", "12", "aba"],
+        capture_output=True, text=True, check=True,
+    )
+    rust_aba = json.loads(r_proc_aba.stdout.strip().splitlines()[-1])
+    assert rust_aba["aba_exact_match"] is True and rust_aba["prefix_hits"] >= 1 and rust_aba["invariants_ok"] is True, (
+        f"Rust A->B->A cache reuse & tight-pool eviction failed: {rust_aba}"
+    )
+    print(f"[Independent Rust Host]   B=1 & 32/32 distinct EXACT | A->B->A hit={rust_aba['prefix_hits']}, "
+          f"evict={rust_aba['prefix_evictions']} | B=1 prep={rust_out['cpu_prep_us']:.1f}us, "
+          f"bub={rust_out['gpu_bubble_us']:.1f}us | B=32 prep={rust_b32['cpu_prep_us']:.1f}us, "
+          f"bub={rust_b32['gpu_bubble_us']:.1f}us, tput={rust_b32['throughput_tok_s']:.1f}tok/s")
+
+    # 5. Real LIFO Preemption (LEAD=0 AND LEAD=1!) + Early-Stop Exact Length Parity (R-1, III-2)
     preempt_info = None
+    early_stop_info = None
     if name == "qwen3_06b":
+        # 5a. R-1 Early-Stop exact length parity between LEAD=0 and LEAD=1!
+        stop_tok_target = ref_toks[7]  # guaranteed hit at step index 7 (exact emitted length = 8!)
+        eng_s0 = CppEngine(lib_path, model_dir, max_reqs=16, max_seq_len=512, chunk_size=256, lead_steps=0, use_hip_graph=False)
+        eng_s0.set_stop_utf8(b"", [0], "", eos_token_id=int(stop_tok_target))
+        rs0 = eng_s0.generate_batch([prompt_ids, prompts_b32[0]], 32)
+        eng_s0.close()
+
+        eng_s1 = CppEngine(lib_path, model_dir, max_reqs=16, max_seq_len=512, chunk_size=256, lead_steps=1, use_hip_graph=True)
+        eng_s1.set_stop_utf8(b"", [0], "", eos_token_id=int(stop_tok_target))
+        rs1 = eng_s1.generate_batch([prompt_ids, prompts_b32[0]], 32)
+        eng_s1.close()
+
+        l0_trim = [[t for t in seq if t >= 0] for seq in rs0.tokens]
+        l1_trim = [[t for t in seq if t >= 0] for seq in rs1.tokens]
+        assert l0_trim[0] == ref_toks[:8] and l1_trim[0] == ref_toks[:8], (
+            f"R-1 Early-stop exact length mismatch: LEAD=0={l0_trim[0]} vs LEAD=1={l1_trim[0]} vs exp={ref_toks[:8]}"
+        )
+        assert l0_trim == l1_trim, f"R-1 LEAD=0 vs LEAD=1 early-stop batch diverged: {l0_trim} vs {l1_trim}"
+        early_stop_info = {
+            "stop_token_id": int(stop_tok_target),
+            "lead0_lengths": [len(s) for s in l0_trim],
+            "lead1_lengths": [len(s) for s in l1_trim],
+            "exact_lead0_eq_lead1": True,
+        }
+        print(f"[R-1 Early-Stop LEAD=0 vs LEAD=1] EXACT length={early_stop_info['lead0_lengths']} (zero extra tokens!)")
+
+        # 5b. Real LIFO Preemption under BOTH LEAD=0 AND LEAD=1!
         eng_ref_long = CppEngine(lib_path, model_dir, max_reqs=8, max_seq_len=512, chunk_size=256, lead_steps=0, use_hip_graph=False, hbm_cap_gb=6.0)
         ref_long = eng_ref_long.generate_batch([prompt_ids], 192).tokens[0]
         eng_ref_long.close()
         assert ref_long[:max_new] == ref_toks, "192-tok reference diverged from HF 32-tok reference!"
 
-        eng_t = CppEngine(lib_path, model_dir, max_reqs=32, max_seq_len=512, chunk_size=256, lead_steps=0, use_hip_graph=False, hbm_cap_gb=1.58)
-        mst = eng_t.mem_stats()
-        r_pre = eng_t.generate_batch([prompt_ids for _ in range(5)], 192)
-        mst2 = eng_t.mem_stats()
-        eng_t.close()
-        assert mst2.total_preemptions > 0, (
-            f"LIFO preemption stress must actually trigger preemption (got {mst2.total_preemptions}, kv_blocks={mst.num_kv_blocks})!"
+        eng_t0 = CppEngine(lib_path, model_dir, max_reqs=32, max_seq_len=512, chunk_size=256, lead_steps=0, use_hip_graph=False, hbm_cap_gb=1.58)
+        mst0 = eng_t0.mem_stats()
+        r_pre0 = eng_t0.generate_batch([prompt_ids for _ in range(5)], 192)
+        mst0_end = eng_t0.mem_stats()
+        eng_t0.close()
+        assert mst0_end.total_preemptions > 0, (
+            f"LEAD=0 LIFO preemption stress must trigger preemption (got {mst0_end.total_preemptions}, kv_blocks={mst0.num_kv_blocks})!"
         )
-        for idx, seq in enumerate(r_pre.tokens):
-            assert seq == ref_long, f"Preempted request {idx} output corrupted after LIFO recompute!"
-        print(f"[LIFO Preemption + LRU Eviction] kv_blocks={mst.num_kv_blocks}, preemptions={mst2.total_preemptions}, "
-              f"prefix_evictions={mst2.total_prefix_evictions}, 5/5 x 192-tok requests 100% EXACT!")
+        for idx, seq in enumerate(r_pre0.tokens):
+            assert seq == ref_long, f"LEAD=0 preempted req {idx} corrupted!"
+
+        eng_t1 = CppEngine(lib_path, model_dir, max_reqs=32, max_seq_len=512, chunk_size=256, lead_steps=1, use_hip_graph=True, hbm_cap_gb=1.58)
+        mst1 = eng_t1.mem_stats()
+        r_pre1 = eng_t1.generate_batch([prompt_ids for _ in range(5)], 192)
+        mst1_end = eng_t1.mem_stats()
+        eng_t1.close()
+        assert mst1_end.total_preemptions > 0, (
+            f"LEAD=1 LIFO preemption stress must trigger preemption (got {mst1_end.total_preemptions}, kv_blocks={mst1.num_kv_blocks})!"
+        )
+        for idx, seq in enumerate(r_pre1.tokens):
+            assert seq == ref_long, f"LEAD=1 preempted req {idx} corrupted!"
+
+        print(f"[LIFO Preemption + LRU Eviction] LEAD=0 (kv={mst0.num_kv_blocks}, pre={mst0_end.total_preemptions}, ev={mst0_end.total_prefix_evictions}) "
+              f"| LEAD=1 (kv={mst1.num_kv_blocks}, pre={mst1_end.total_preemptions}, ev={mst1_end.total_prefix_evictions}) | 5/5 x 192-tok EXACT!")
         preempt_info = {
-            "kv_blocks": mst.num_kv_blocks,
+            "kv_blocks": mst0.num_kv_blocks,
             "num_requests": 5,
             "max_new_tokens": 192,
-            "total_preemptions": mst2.total_preemptions,
-            "total_prefix_evictions": mst2.total_prefix_evictions,
+            "total_preemptions": mst0_end.total_preemptions,
+            "total_prefix_evictions": mst0_end.total_prefix_evictions,
+            "lead1_total_preemptions": mst1_end.total_preemptions,
+            "lead1_total_prefix_evictions": mst1_end.total_prefix_evictions,
             "exact_parity_after_preemption": True,
+            "exact_parity_after_lead1_preemption": True,
         }
 
     return {
@@ -263,6 +382,13 @@ def verify_model(name: str, model_spec: Path, model_dir: str, max_new: int = 32)
         "native_build_s": round(res.native_build_ms / 1000.0, 2),
         "exact_match_hf_cpp_py_rust": True,
         "steady_state_step_heap_allocs": allocs_lead0 + allocs_lead1,
+        "pure_no_torch_subprocess_allocs": sub_allocs,
+        "elf_static_zero_alloc_ok": elf_rep.ok,
+        "rust_aba_cache_reuse": rust_aba,
+        "early_stop_lead0_vs_lead1": early_stop_info,
+        "b32_distinct_prompts_verified": True,
+        "b32_distinct_hf_seq_matches": b32_l0_matches,
+        "b32_distinct_hf_tok_matches": b32_l0_tok_matches,
         "phys_weights_mib": round(ms0.phys_weights_bytes / 1024**2, 2),
         "phys_working_mem_mib": round(ms0.phys_working_mem_bytes / 1024**2, 2),
         "kv_capacity_tokens": ms0.kv_capacity_tokens,

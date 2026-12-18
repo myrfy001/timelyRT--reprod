@@ -39,17 +39,23 @@ def _load_cls(py_path: str, name: str):
 
 def sweep_single_dcu(model_spec: Path, model_dir: str, tag: str, batch_size: int) -> dict:
     out_dir = ROOT / f"generated/fig14b_{tag}"
+    # C-6: Prove initial-hint independence by running auto_search=True from a deliberately poor hint (chunk=256, lead=0)!
+    poor_flow = out_dir / "_poor_hint_flow.py"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    poor_flow.write_text("import timely\nCHUNK_SIZE = 256\n@timely.flow(lead=0)\ndef f(reqs): return reqs\n", encoding="utf-8")
     comp = compile_specs(
-        [model_spec, SPECS / "flows/continuous_batch.py", SPECS / "hardware/k500sm_1x.py"],
+        [model_spec, poor_flow, SPECS / "hardware/k500sm_1x.py"],
         module_name=f"fig14b_{tag}",
         out_dir=out_dir,
         targets=("cpp", "python"),
         kernel_targets=("hip",),
+        auto_search=True,
         build_native=True,
     )
     assert comp.ok, comp.errors
     plan = comp.summary["schedule_plan"]
     chosen_key = f"lead{plan['lead']}_cs{plan['chunk_size']}"
+    assert plan["lead"] == 1 and plan["chunk_size"] != 256, f"C-6 auto_search did not escape poor hint: {plan}"
     EngineCls = _load_cls(comp.emitted_files["host_python"], f"mod_{tag}")
 
     prompts = [[1000 + ((i * 17 + j * 31) % 30000) for j in range(256)] for i in range(batch_size)]
@@ -246,6 +252,7 @@ def main() -> None:
         out_dir=ROOT / "generated/fig14b_p1d1_8b",
         targets=("cpp",),
         kernel_targets=("hip",),
+        auto_search=True,
         build_native=False,
     )
     assert comp_pd.ok, comp_pd.errors
