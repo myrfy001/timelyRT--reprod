@@ -495,7 +495,7 @@ def verify_docs(scorecard: dict[str, Any], *, docs_root: Path = ROOT) -> Tuple[b
                 errors.append(f"[{doc_name}] Contains forbidden stale claim `{pattern}` ({reason})")
 
         # Round 3 Audit P0-2: verify EVERY referenced repo file path exists on disk!
-        path_pat = re.compile(r"`((?:src|benchmarks|tests|logs/results|docs)/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+)`")
+        path_pat = re.compile(r"`((?:src|benchmarks|tests|logs/results|docs|scripts)/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+)`")
         for m in path_pat.finditer(txt):
             rel = m.group(1)
             if "*" in rel or "{" in rel:

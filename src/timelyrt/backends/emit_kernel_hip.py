@@ -43,7 +43,9 @@ def emit_hip_kernels(kernel_ir: L3KernelIR) -> str:
         ("q_norm" not in r.fused_ops and "rope" in r.fused_ops and "k_store" in r.fused_ops)
         for r in kernel_ir.regions
     )
-    has_unfused_qk_rope = any(
+    qkv_merged = "qkv_proj" in merged_names
+    gate_up_merged = "gate_up_proj" in merged_names
+    has_unfused_qk_rope = (not qkv_merged) or any(
         r.kernel_name in ("q_norm", "k_norm", "rope", "k_store", "v_store")
         or (len(r.fused_ops) == 1 and r.fused_ops[0] in ("q_norm", "k_norm", "rope", "k_store", "v_store"))
         or ("q_norm" in r.fused_ops and "k_store" not in r.fused_ops)
@@ -61,8 +63,6 @@ def emit_hip_kernels(kernel_ir: L3KernelIR) -> str:
     has_gelu = ("op:gelu_mul" in rset) or ("gelu_mul" in rset)
     has_hybrid = ("op:conv1d_ring" in rset) or ("conv1d_ring" in rset)
     has_moe = ("op:moe_permute" in rset) or ("moe_permute" in rset)
-    qkv_merged = "qkv_proj" in merged_names
-    gate_up_merged = "gate_up_proj" in merged_names
 
     parts: List[str] = []
 
@@ -694,7 +694,8 @@ __global__ void timely_unfused_silu_mul_sep_bf16(
 ''')
 
     if has_gelu:
-        parts.append('''/* L3 Region: Vectorized Fused GeLU(gate) * up (emitted when user writes timely.gelu_mul!) */
+        if gate_up_merged or has_moe or has_hybrid:
+            parts.append('''/* L3 Region: Vectorized Fused GeLU(gate) * up (emitted when user writes timely.gelu_mul!) */
 __global__ void timely_fused_gelu_mul_bf16(
     const hip_bfloat16* __restrict__ gate_up,
     hip_bfloat16* __restrict__ out,
@@ -704,6 +705,32 @@ __global__ void timely_fused_gelu_mul_bf16(
     if (tok >= num_tokens) return;
     const bf16x8* g = reinterpret_cast<const bf16x8*>(gate_up + (int64_t)tok * (2 * inter_size));
     const bf16x8* u = reinterpret_cast<const bf16x8*>(gate_up + (int64_t)tok * (2 * inter_size) + inter_size);
+    bf16x8* y = reinterpret_cast<bf16x8*>(out + (int64_t)tok * inter_size);
+    int n8 = inter_size / 8;
+    for (int i = threadIdx.x; i < n8; i += blockDim.x) {
+        bf16x8 vg = g[i], vu = u[i], vo;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            float gv = bf16_to_f32(vg.v[k]), uv = bf16_to_f32(vu.v[k]);
+            float gelu = 0.5f * gv * (1.0f + tanhf(0.7978845608f * (gv + 0.044715f * gv * gv * gv)));
+            vo.v[k] = f32_to_bf16(gelu * uv);
+        }
+        y[i] = vo;
+    }
+}
+''')
+        else:
+            parts.append('''/* L3 Region: Vectorized GeLU(gate) * up (separate gate_proj & up_proj buffers for unmerged GEMMs) */
+__global__ void timely_unfused_gelu_mul_sep_bf16(
+    const hip_bfloat16* __restrict__ gate_buf,
+    const hip_bfloat16* __restrict__ up_buf,
+    hip_bfloat16* __restrict__ out,
+    int num_tokens, int inter_size
+) {
+    int tok = blockIdx.x;
+    if (tok >= num_tokens) return;
+    const bf16x8* g = reinterpret_cast<const bf16x8*>(gate_buf + (int64_t)tok * inter_size);
+    const bf16x8* u = reinterpret_cast<const bf16x8*>(up_buf + (int64_t)tok * inter_size);
     bf16x8* y = reinterpret_cast<bf16x8*>(out + (int64_t)tok * inter_size);
     int n8 = inter_size / 8;
     for (int i = threadIdx.x; i < n8; i += blockDim.x) {

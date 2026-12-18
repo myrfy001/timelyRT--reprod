@@ -1567,5 +1567,139 @@ def sh_linear_layer(h: Tile["N,D"], w, RecState, ConvState, *, l, r, pos):
         assert not tv_sh_th.ok and any("DimensionLoweringError" in e for e in tv_sh_th.errors), tv_sh_th
 
 
+def test_fv12_dual_latent_mla_reordered_gemms_and_noncommutative_act_mul() -> None:
+    """FV-Round 12:
+    1. Dual-latent MLA (`MLASynth-13L`, `q_lat != kv_lat`) must NOT mis-merge 2-way `(k_proj, v_proj)`
+       into 3-way `qkv_proj`; passes `compile_specs` + EUF `T_L1 === T_emitted` (both normal and swapped K/V stores).
+    2. Out-of-order statement sequences (`k_proj; q_proj; v_proj` and `up_proj; gate_proj; silu_mul(g, u)`)
+       canonicalize to physical `[Q, K, V]` / `[gate, up]` order and pass EUF.
+    3. Non-commutative `silu_mul(u, g)`, `silu_mul(g, g)`, and `gelu_mul(u, g)` keep `gate_proj` and
+       `up_proj` separate, emit `timely_unfused_{silu,gelu}_mul_sep_bf16` in exact operand order,
+       pass EUF, and produce strictly distinct emitted C++ SHA-256 hashes from canonical `(g, u)`.
+    """
+    import hashlib
+
+    dual_latent_mla = """
+import timely
+from timely import Tile, dense, paged, singleton
+
+MODEL_NAME = "MLASynth-13L"
+L, D, I, V, Hq, Hk, Dh = 13, 1024, 2048, 32768, 8, 4, 128
+R, S = 32, 2048
+K = timely.State((L, R, S, Hk, Dh), (dense, singleton, paged(16), dense, dense))
+V_cache = timely.State((L, R, S, Hk, Dh), (dense, singleton, paged(16), dense, dense))
+
+@timely.func
+def mla_dual_latent_layer(h: Tile["N,D"], w, K, V_cache, *, l, r, pos):
+    h_n = timely.rms_norm(h, w.in_norm)
+    q_lat = timely.rms_norm(timely.linear(h_n, w.q_down_proj), w.q_latent_norm)
+    q = timely.linear(q_lat, w.q_proj)
+    kv_lat = timely.rms_norm(timely.linear(h_n, w.kv_down_proj), w.kv_latent_norm)
+    k = timely.linear(kv_lat, w.k_proj)
+    v = timely.linear(kv_lat, w.v_proj)
+    q, k = timely.rope(q, k, pos)
+    timely.store(K[l, r, pos:pos+N], k)
+    timely.store(V_cache[l, r, pos:pos+N], v)
+    a = timely.attn(q, timely.load(K[l, r, :pos+N]), timely.load(V_cache[l, r, :pos+N]))
+    h_mid = timely.residual_add(h, timely.linear(a, w.o_proj))
+    h2 = timely.rms_norm(h_mid, w.post_norm)
+    g = timely.linear(h2, w.gate_proj)
+    u = timely.linear(h2, w.up_proj)
+    return timely.residual_add(h_mid, timely.linear(timely.silu_mul(g, u), w.down_proj))
+"""
+
+    base_dense = """
+import timely
+from timely import Tile, dense, paged, singleton
+
+MODEL_NAME = "OrderCheck-7L"
+L, D, I, V, Hq, Hk, Dh = 7, 1024, 2048, 32768, 8, 4, 128
+R, S = 32, 2048
+K = timely.State((L, R, S, Hk, Dh), (dense, singleton, paged(16), dense, dense))
+V_cache = timely.State((L, R, S, Hk, Dh), (dense, singleton, paged(16), dense, dense))
+
+@timely.func
+def check_layer(h: Tile["N,D"], w, K, V_cache, *, l, r, pos):
+    h_n = timely.rms_norm(h, w.in_norm)
+    {QKV_BLOCK}
+    q, k = timely.rope(q, k, pos)
+    timely.store(K[l, r, pos:pos+N], k)
+    timely.store(V_cache[l, r, pos:pos+N], v)
+    a = timely.attn(q, timely.load(K[l, r, :pos+N]), timely.load(V_cache[l, r, :pos+N]))
+    h_mid = timely.residual_add(h, timely.linear(a, w.o_proj))
+    h2 = timely.rms_norm(h_mid, w.post_norm)
+    {FFN_BLOCK}
+    return timely.residual_add(h_mid, timely.linear(act, w.down_proj))
+"""
+
+    std_qkv = "q = timely.linear(h_n, w.q_proj)\n    k = timely.linear(h_n, w.k_proj)\n    v = timely.linear(h_n, w.v_proj)"
+    rev_qkv = "k = timely.linear(h_n, w.k_proj)\n    q = timely.linear(h_n, w.q_proj)\n    v = timely.linear(h_n, w.v_proj)"
+    std_silu = "g = timely.linear(h2, w.gate_proj)\n    u = timely.linear(h2, w.up_proj)\n    act = timely.silu_mul(g, u)"
+    rev_stmt_silu = "u = timely.linear(h2, w.up_proj)\n    g = timely.linear(h2, w.gate_proj)\n    act = timely.silu_mul(g, u)"
+    swap_silu = "g = timely.linear(h2, w.gate_proj)\n    u = timely.linear(h2, w.up_proj)\n    act = timely.silu_mul(u, g)"
+    same_silu = "g = timely.linear(h2, w.gate_proj)\n    u = timely.linear(h2, w.up_proj)\n    act = timely.silu_mul(g, g)"
+    std_gelu = "g = timely.linear(h2, w.gate_proj)\n    u = timely.linear(h2, w.up_proj)\n    act = timely.gelu_mul(g, u)"
+    swap_gelu = "g = timely.linear(h2, w.gate_proj)\n    u = timely.linear(h2, w.up_proj)\n    act = timely.gelu_mul(u, g)"
+
+    cb_flow = Path("src/specs/flows/continuous_batch.py")
+    hw_1x = Path("src/specs/hardware/k500sm_1x.py")
+
+    def _compile_src(td_p: Path, name: str, src: str):
+        sf = td_p / f"{name}.py"
+        sf.write_text(src, encoding="utf-8")
+        res = compile_specs([sf, cb_flow, hw_1x], td_p / f"out_{name}", module_name=name, validate_ir=True)
+        assert res.ok, f"{name} failed: {res.errors}"
+        cpp = Path(res.emitted_files["host_cpp"]).read_text(encoding="utf-8")
+        hip = Path(res.emitted_files["kernel_hip"]).read_text(encoding="utf-8")
+        return res, cpp, hip, hashlib.sha256(cpp.encode("utf-8")).hexdigest()
+
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+
+        # 1a. Dual-latent MLA (q_lat != kv_lat)
+        _, mla_cpp, mla_hip, _ = _compile_src(td_p, "mla_dual", dual_latent_mla)
+        assert "CFG_MERGED_QKV = 0;" in mla_cpp
+        assert "lw.q_w, act_q_raw" in mla_cpp and "lw.k_w, act_k_raw" in mla_cpp and "lw.v_w, act_v_raw" in mla_cpp
+        assert "timely_unfused_rope_inplace_bf16" in mla_hip and "timely_unfused_kv_store_bf16" in mla_hip
+
+        # 1b. Dual-latent MLA with swapped K/V store (`K<-v`, `V_cache<-k`) must also compile & pass EUF!
+        mla_swap_kv = dual_latent_mla.replace(
+            "timely.store(K[l, r, pos:pos+N], k)\n    timely.store(V_cache[l, r, pos:pos+N], v)",
+            "timely.store(K[l, r, pos:pos+N], v)\n    timely.store(V_cache[l, r, pos:pos+N], k)",
+        )
+        _, mla_sw_cpp, _, _ = _compile_src(td_p, "mla_dual_swap_kv", mla_swap_kv)
+        assert "d_slots, v_layer, k_layer" in mla_sw_cpp
+
+        # 2a. Out-of-order QKV statements canonicalize cleanly into merged qkv_proj
+        _, _, _, sha_std = _compile_src(td_p, "std_qkv_silu", base_dense.format(QKV_BLOCK=std_qkv, FFN_BLOCK=std_silu))
+        _, rev_qkv_cpp, _, _ = _compile_src(td_p, "rev_qkv", base_dense.format(QKV_BLOCK=rev_qkv, FFN_BLOCK=std_silu))
+        assert "CFG_MERGED_QKV = 1;" in rev_qkv_cpp and "lw.qkv_w, act_qkv" in rev_qkv_cpp
+
+        # 2b. Reversed statement order `u=up_proj; g=gate_proj; silu_mul(g, u)` canonicalizes into merged gate_up_proj
+        _, rev_gu_cpp, _, _ = _compile_src(td_p, "rev_gu", base_dense.format(QKV_BLOCK=std_qkv, FFN_BLOCK=rev_stmt_silu))
+        assert "CFG_MERGED_GATE_UP = 1;" in rev_gu_cpp
+
+        # 3a. Non-commutative `silu_mul(u, g)` and `silu_mul(g, g)` stay separate & distinct from `(g, u)`
+        _, sw_silu_cpp, sw_silu_hip, sha_sw_silu = _compile_src(td_p, "swap_silu", base_dense.format(QKV_BLOCK=std_qkv, FFN_BLOCK=swap_silu))
+        assert "CFG_MERGED_GATE_UP = 0;" in sw_silu_cpp
+        assert "timely_unfused_silu_mul_sep_bf16" in sw_silu_cpp and "timely_unfused_silu_mul_sep_bf16" in sw_silu_hip
+        assert "act_up_raw, act_gate_raw, act_silu" in sw_silu_cpp
+        assert sha_sw_silu != sha_std, "silu_mul(u, g) must emit distinct C++ from silu_mul(g, u)!"
+
+        _, same_silu_cpp, _, sha_same_silu = _compile_src(td_p, "same_silu", base_dense.format(QKV_BLOCK=std_qkv, FFN_BLOCK=same_silu))
+        assert "CFG_MERGED_GATE_UP = 0;" in same_silu_cpp
+        assert "act_gate_raw, act_gate_raw, act_silu" in same_silu_cpp
+        assert sha_same_silu != sha_std
+
+        # 3b. Non-commutative `gelu_mul(u, g)` stays separate & emits `timely_unfused_gelu_mul_sep_bf16`
+        _, _, _, sha_std_gelu = _compile_src(td_p, "std_gelu", base_dense.format(QKV_BLOCK=std_qkv, FFN_BLOCK=std_gelu))
+        _, sw_gelu_cpp, sw_gelu_hip, sha_sw_gelu = _compile_src(td_p, "swap_gelu", base_dense.format(QKV_BLOCK=std_qkv, FFN_BLOCK=swap_gelu))
+        assert "CFG_MERGED_GATE_UP = 0;" in sw_gelu_cpp
+        assert "timely_unfused_gelu_mul_sep_bf16" in sw_gelu_cpp and "timely_unfused_gelu_mul_sep_bf16" in sw_gelu_hip
+        assert "act_up_raw, act_gate_raw, act_silu" in sw_gelu_cpp
+        assert sha_sw_gelu != sha_std_gelu, "gelu_mul(u, g) must emit distinct C++ from gelu_mul(g, u)!"
+
+
+
 
 

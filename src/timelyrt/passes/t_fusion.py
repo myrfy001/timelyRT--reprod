@@ -21,7 +21,20 @@ from timelyrt.ir.l2_unified import L2LayerBlock, L2Module, L2OpNode
 
 
 def _merge_shared_input_gemms(ops: List[L2OpNode]) -> Tuple[List[L2OpNode], int]:
-    """Merge same-phase GEMMs sharing an input & merge_group into one wider GEMM."""
+    """Merge same-phase GEMMs sharing an input & merge_group into one wider GEMM.
+
+    FV-Round 12 SSA-Faithfulness Rules:
+      - `mgroup == "qkv"`: merge ONLY when all 3 projections (`q_proj`, `k_proj`, `v_proj`)
+        share the exact same input, and ALWAYS reorder into canonical physical `[Q, K, V]`
+        order (`("q_proj", "k_proj", "v_proj")`) so out-of-order statements never misalign
+        weights and dual-latent MLA (`q_proj(q_lat)` vs `k_proj/v_proj(kv_lat)`) never
+        mis-merges 2-way `(k_proj, v_proj)` into a 3-way `qkv_proj`.
+      - `mgroup == "gate_up"`: merge ONLY when both `gate_proj` and `up_proj` share the exact
+        same input AND every downstream consumer of their outputs is `silu_mul`/`gelu_mul`
+        reading them in strict canonical order `(gate_out, up_out)` (non-commutative swaps
+        like `silu_mul(u, g)`, `gelu_mul(u, g)`, or same-source `silu_mul(g, g)` stay unfused
+        in separate buffers).
+    """
     out: List[L2OpNode] = []
     merged_count = 0
     i = 0
@@ -41,8 +54,37 @@ def _merge_shared_input_gemms(ops: List[L2OpNode]) -> Tuple[List[L2OpNode], int]
             ):
                 group.append(ops[j])
                 j += 1
-            if len(group) > 1:
-                outs = tuple(o for g in group for o in g.outputs)
+
+            can_merge = False
+            canonical_group = group
+            if mgroup == "qkv":
+                names = {g.op_name for g in group}
+                if len(group) == 3 and names == {"q_proj", "k_proj", "v_proj"}:
+                    by_name = {g.op_name: g for g in group}
+                    canonical_group = [by_name["q_proj"], by_name["k_proj"], by_name["v_proj"]]
+                    can_merge = True
+            elif mgroup == "gate_up":
+                names = {g.op_name for g in group}
+                if len(group) == 2 and names == {"gate_proj", "up_proj"}:
+                    by_name = {g.op_name: g for g in group}
+                    canonical_group = [by_name["gate_proj"], by_name["up_proj"]]
+                    g_out = canonical_group[0].outputs[0] if canonical_group[0].outputs else ""
+                    u_out = canonical_group[1].outputs[0] if canonical_group[1].outputs else ""
+                    gu_set = {g_out, u_out}
+                    consumers = [
+                        c for c in ops[j:]
+                        if any(inp in gu_set for inp in c.inputs)
+                    ]
+                    if not consumers or all(
+                        c.op_name in ("silu_mul", "gelu_mul") and tuple(c.inputs) == (g_out, u_out)
+                        for c in consumers
+                    ):
+                        can_merge = True
+            elif len(group) > 1:
+                can_merge = True
+
+            if can_merge:
+                outs = tuple(o for g in canonical_group for o in g.outputs)
                 merged_name = f"{mgroup}_proj"
                 out.append(
                     L2OpNode(
@@ -55,12 +97,12 @@ def _merge_shared_input_gemms(ops: List[L2OpNode]) -> Tuple[List[L2OpNode], int]
                         launch_time=op.launch_time,
                         phase_order=op.phase_order,
                         attrs={
-                            "merged_from": [g.op_name for g in group],
+                            "merged_from": [g.op_name for g in canonical_group],
                             "merge_group": mgroup,
                         },
                     )
                 )
-                merged_count += len(group) - 1
+                merged_count += len(canonical_group) - 1
                 i = j
                 continue
         out.append(op)

@@ -90,3 +90,12 @@ def test_verify_docs_structured_passes_clean_and_rejects_tampered_number_or_rati
         assert not ok5 and any("[docs/experiment_log.md]" in e and "non-existent file path" in e for e in errs5), (
             f"Negative control 5 failed to catch dead path in experiment_log.md: ok={ok5}, errs={errs5}"
         )
+
+        # Negative Control 6 (FV-Round 12): Inject non-existent `scripts/` backtick path into docs/experiment_log.md
+        (td_p / "docs/experiment_log.md").write_text(
+            orig_log + "\nBroken scripts path test: `scripts/nonexistent_fv12.py`.\n", encoding="utf-8"
+        )
+        ok6, errs6 = verify_docs(sc, docs_root=td_p)
+        assert not ok6 and any(
+            "[docs/experiment_log.md]" in e and "scripts/nonexistent_fv12.py" in e for e in errs6
+        ), f"Negative control 6 failed to catch dead scripts/ path: ok={ok6}, errs={errs6}"

@@ -480,7 +480,7 @@ def _emit_layer_forward_cpp(ir_info: Dict[str, Any]) -> Tuple[str, List[str], Li
             next_is_silu = (
                 (idx + 1 < len(ops))
                 and (ops[idx + 1].get("op_name") == "silu_mul")
-                and set(ops[idx + 1].get("inputs", [])) == set(outs)
+                and list(ops[idx + 1].get("inputs", [])) == list(outs)
             )
             if gate_up_merged and next_is_silu:
                 skip_next_silu = True
@@ -528,10 +528,17 @@ def _emit_layer_forward_cpp(ir_info: Dict[str, Any]) -> Tuple[str, List[str], Li
                 ssa_buf[outs[0]] = "act_silu"
 
         elif name == "gelu_mul":
-            src_b = _buf_of(ins[0], "act_gate_up") if ins else "act_gate_up"
-            lines.append("            // L3 Fused GeLU(gate) * up (lowered from user timely.gelu_mul AST!)")
-            lines.append("            hipLaunchKernelGGL(timely_fused_gelu_mul_bf16, dim3(num_tokens), dim3(BLOCK_THREADS), 0, s_compute,")
-            lines.append(f"                {src_b}, act_silu, num_tokens, CFG_I);")
+            if gate_up_merged and (not ins or _buf_of(ins[0], "act_gate_up") == "act_gate_up"):
+                src_b = _buf_of(ins[0], "act_gate_up") if ins else "act_gate_up"
+                lines.append("            // L3 Fused GeLU(gate) * up (lowered from user timely.gelu_mul AST!)")
+                lines.append("            hipLaunchKernelGGL(timely_fused_gelu_mul_bf16, dim3(num_tokens), dim3(BLOCK_THREADS), 0, s_compute,")
+                lines.append(f"                {src_b}, act_silu, num_tokens, CFG_I);")
+            else:
+                g_b = _buf_of(ins[0], "act_gate_raw") if len(ins) > 0 else "act_gate_raw"
+                u_b = _buf_of(ins[1], "act_up_raw") if len(ins) > 1 else "act_up_raw"
+                lines.append("            // L3 Unfused GeLU(gate) * up (separate gate/up buffers)")
+                lines.append("            hipLaunchKernelGGL(timely_unfused_gelu_mul_sep_bf16, dim3(num_tokens), dim3(BLOCK_THREADS), 0, s_compute,")
+                lines.append(f"                {g_b}, {u_b}, act_silu, num_tokens, CFG_I);")
             if outs:
                 ssa_buf[outs[0]] = "act_silu"
 
@@ -615,14 +622,24 @@ def _emit_layer_forward_cpp(ir_info: Dict[str, Any]) -> Tuple[str, List[str], Li
                         sym_role[souts[1]] = "k"
                 elif sname == "k_store":
                     src_sym = sins[0] if sins else ""
-                    k_b = _buf_of(src_sym, "act_k_tmp")
-                    lines.append("            hipLaunchKernelGGL(timely_unfused_kv_store_bf16, dim3(num_tokens, CFG_HK), dim3(WF_SIZE), 0, s_compute,")
-                    lines.append(f"                {k_b}, {v_src_buf}, d_slots, k_layer, v_layer, num_tokens, {v_head_off}, {v_stride}, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, 1);")
+                    if sym_role.get(src_sym) == "v":
+                        v_b = _buf_of(src_sym, v_src_buf)
+                        lines.append("            hipLaunchKernelGGL(timely_unfused_kv_store_bf16, dim3(num_tokens, CFG_HK), dim3(WF_SIZE), 0, s_compute,")
+                        lines.append(f"                act_k_tmp, {v_b}, d_slots, v_layer, k_layer, num_tokens, {v_head_off}, {v_stride}, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, 0);")
+                    else:
+                        k_b = _buf_of(src_sym, "act_k_tmp")
+                        lines.append("            hipLaunchKernelGGL(timely_unfused_kv_store_bf16, dim3(num_tokens, CFG_HK), dim3(WF_SIZE), 0, s_compute,")
+                        lines.append(f"                {k_b}, {v_src_buf}, d_slots, k_layer, v_layer, num_tokens, {v_head_off}, {v_stride}, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, 1);")
                 elif sname == "v_store":
                     src_sym = sins[0] if sins else ""
-                    v_b = _buf_of(src_sym, v_src_buf)
-                    lines.append("            hipLaunchKernelGGL(timely_unfused_kv_store_bf16, dim3(num_tokens, CFG_HK), dim3(WF_SIZE), 0, s_compute,")
-                    lines.append(f"                act_k_tmp, {v_b}, d_slots, k_layer, v_layer, num_tokens, {v_head_off}, {v_stride}, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, 0);")
+                    if sym_role.get(src_sym) == "k":
+                        k_b = _buf_of(src_sym, "act_k_tmp")
+                        lines.append("            hipLaunchKernelGGL(timely_unfused_kv_store_bf16, dim3(num_tokens, CFG_HK), dim3(WF_SIZE), 0, s_compute,")
+                        lines.append(f"                {k_b}, {v_src_buf}, d_slots, v_layer, k_layer, num_tokens, {v_head_off}, {v_stride}, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, 1);")
+                    else:
+                        v_b = _buf_of(src_sym, v_src_buf)
+                        lines.append("            hipLaunchKernelGGL(timely_unfused_kv_store_bf16, dim3(num_tokens, CFG_HK), dim3(WF_SIZE), 0, s_compute,")
+                        lines.append(f"                act_k_tmp, {v_b}, d_slots, k_layer, v_layer, num_tokens, {v_head_off}, {v_stride}, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, 0);")
                 elif sname == "q_norm":
                     src = _buf_of(sins[0], q_src_buf) if sins else q_src_buf
                     lines.append("            hipLaunchKernelGGL(timely_unfused_head_norm_bf16, dim3(num_tokens, CFG_HQ), dim3(WF_SIZE), 0, s_compute,")
