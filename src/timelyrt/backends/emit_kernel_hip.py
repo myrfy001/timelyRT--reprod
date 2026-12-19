@@ -10,8 +10,9 @@ the fused/unfused HIP C++ kernels required by the lowered user AST & `timeof` po
 
 from __future__ import annotations
 
-from typing import List, Set
+from typing import List, Optional, Set
 
+from timelyrt.ir.l3_host import L3HostIR
 from timelyrt.ir.l3_kernel import L3KernelIR
 
 
@@ -28,31 +29,51 @@ def _region_set(kernel_ir: L3KernelIR) -> Set[str]:
     return names
 
 
-def emit_hip_kernels(kernel_ir: L3KernelIR) -> str:
+def emit_hip_kernels(kernel_ir: L3KernelIR, host_ir: Optional[L3HostIR] = None) -> str:
     wf = kernel_ir.wavefront_size
     blk = 256 if wf == 64 else 128
     rset = _region_set(kernel_ir)
     merged_names = {m["name"] for m in kernel_ir.merged_gemms}
     region_summary = ", ".join(r.kernel_name for r in kernel_ir.regions)
 
+    is_multi_dcu = bool(host_ir is not None and host_ir.deployment_mode in ("tp_overlap", "pd_stream"))
+    multi_ops = [op for blk_ir in host_ir.layer_blocks for op in blk_ir.get("ops", [])] if host_ir is not None else []
+    multi_atoms = ({op["op_name"] for op in multi_ops} | {f for op in multi_ops for f in op.get("fused_ops", [])})
+    multi_has_qknorm = ("q_norm" in multi_atoms) or ("k_norm" in multi_atoms) or (not multi_ops)
+
     has_fused_qk_rope_kv = any(
         ("q_norm" in r.fused_ops and "rope" in r.fused_ops and "k_store" in r.fused_ops)
         for r in kernel_ir.regions
-    )
+    ) or (is_multi_dcu and multi_has_qknorm)
     has_fused_rope_kv_no_qknorm = any(
         ("q_norm" not in r.fused_ops and "rope" in r.fused_ops and "k_store" in r.fused_ops)
         for r in kernel_ir.regions
-    )
+    ) or (is_multi_dcu and not multi_has_qknorm)
     qkv_merged = "qkv_proj" in merged_names
     gate_up_merged = "gate_up_proj" in merged_names
-    has_unfused_qk_rope = (not qkv_merged) or any(
+    has_nonstandard_kv_store = False
+    for op in multi_ops:
+        subs = op.get("attrs", {}).get("sub_ops", [])
+        if subs:
+            st_srcs = [s.get("inputs", [""])[0] for s in subs if s.get("op_name") in ("k_store", "v_store")]
+            if st_srcs and (len(st_srcs) != 2 or len(set(st_srcs)) != 2):
+                has_nonstandard_kv_store = True
+                break
+    has_unfused_qk_rope = (not qkv_merged) or has_nonstandard_kv_store or any(
         r.kernel_name in ("q_norm", "k_norm", "rope", "k_store", "v_store")
         or (len(r.fused_ops) == 1 and r.fused_ops[0] in ("q_norm", "k_norm", "rope", "k_store", "v_store"))
         or ("q_norm" in r.fused_ops and "k_store" not in r.fused_ops)
         for r in kernel_ir.regions
     )
     has_unfused_residual = any(
-        (r.kernel_name == "residual_add" or r.fused_ops == ("residual_add",))
+        (
+            r.kernel_name == "residual_add"
+            or r.fused_ops == ("residual_add",)
+            or (
+                "residual_add" in r.fused_ops
+                and tuple(r.fused_ops) != ("residual_add", "rms_norm")
+            )
+        )
         for r in kernel_ir.regions
     )
     has_fused_res_norm = (
@@ -575,7 +596,7 @@ __global__ void timely_fused_rope_kv_store_no_qknorm_bf16(
 ''')
 
     if has_unfused_qk_rope:
-        parts.append('''/* L3 Regions: Unfused Head-RMSNorm, RoPE, and KV-Store (emitted when timeof blocks fusion!) */
+        parts.append('''/* L3 Regions: Unfused Head-RMSNorm, RoPE, and KV-Store (arbitrary even Dh > 0, zero hardcoded Dh=128!) */
 __global__ void timely_unfused_head_norm_bf16(
     const hip_bfloat16* __restrict__ src_buf,
     const hip_bfloat16* __restrict__ w,
@@ -587,13 +608,20 @@ __global__ void timely_unfused_head_norm_bf16(
     int tid = threadIdx.x;
     const hip_bfloat16* src = src_buf + (int64_t)tok * row_stride + (head_offset + h) * Dh;
     hip_bfloat16* dst = out + ((int64_t)tok * num_heads + h) * Dh;
-    if (!w) { dst[tid] = src[tid]; dst[tid + 64] = src[tid + 64]; return; }
-    float x0 = bf16_to_f32(src[tid]), x1 = bf16_to_f32(src[tid + 64]);
-    float sq = x0 * x0 + x1 * x1;
+    if (!w) {
+        for (int i = tid; i < Dh; i += blockDim.x) dst[i] = src[i];
+        return;
+    }
+    float sq = 0.0f;
+    for (int i = tid; i < Dh; i += blockDim.x) {
+        float x = bf16_to_f32(src[i]);
+        sq = fmaf(x, x, sq);
+    }
     for (int off = 32; off > 0; off >>= 1) sq += __shfl_xor(sq, off, 64);
     float inv = rsqrtf(sq * (1.0f / (float)Dh) + eps);
-    dst[tid] = f32_to_bf16(x0 * inv * bf16_to_f32(w[tid]));
-    dst[tid + 64] = f32_to_bf16(x1 * inv * bf16_to_f32(w[tid + 64]));
+    for (int i = tid; i < Dh; i += blockDim.x) {
+        dst[i] = f32_to_bf16(bf16_to_f32(src[i]) * inv * bf16_to_f32(w[i]));
+    }
 }
 
 __global__ void timely_unfused_rope_inplace_bf16(
@@ -605,12 +633,15 @@ __global__ void timely_unfused_rope_inplace_bf16(
     if (tok >= num_tokens || h >= num_heads) return;
     int tid = threadIdx.x;
     int pos = positions[tok];
+    int half = Dh / 2;
     hip_bfloat16* p = buf + ((int64_t)tok * num_heads + h) * Dh;
-    float x0 = bf16_to_f32(p[tid]), x1 = bf16_to_f32(p[tid + 64]);
-    float freq = 1.0f / powf(rope_theta, (2.0f * (float)tid) / (float)Dh);
-    float cs, sn; sincosf((float)pos * freq, &sn, &cs);
-    p[tid] = f32_to_bf16(x0 * cs - x1 * sn);
-    p[tid + 64] = f32_to_bf16(x1 * cs + x0 * sn);
+    for (int i = tid; i < half; i += blockDim.x) {
+        float x0 = bf16_to_f32(p[i]), x1 = bf16_to_f32(p[i + half]);
+        float freq = 1.0f / powf(rope_theta, (2.0f * (float)i) / (float)Dh);
+        float cs, sn; sincosf((float)pos * freq, &sn, &cs);
+        p[i] = f32_to_bf16(x0 * cs - x1 * sn);
+        p[i + half] = f32_to_bf16(x1 * cs + x0 * sn);
+    }
 }
 
 __global__ void timely_unfused_kv_store_bf16(
@@ -631,20 +662,18 @@ __global__ void timely_unfused_kv_store_bf16(
     int64_t kv_base = (((int64_t)phys_blk * Hk + kh) * block_size + blk_off) * Dh;
     if (copy_k) {
         const hip_bfloat16* ks = k_in + ((int64_t)tok * Hk + kh) * Dh;
-        k_cache_layer[kv_base + tid] = ks[tid];
-        k_cache_layer[kv_base + tid + 64] = ks[tid + 64];
+        for (int i = tid; i < Dh; i += blockDim.x) k_cache_layer[kv_base + i] = ks[i];
     } else {
         const hip_bfloat16* vs = v_in + (int64_t)tok * v_row_stride + (v_head_offset + kh) * Dh;
-        v_cache_layer[kv_base + tid] = vs[tid];
-        v_cache_layer[kv_base + tid + 64] = vs[tid + 64];
+        for (int i = tid; i < Dh; i += blockDim.x) v_cache_layer[kv_base + i] = vs[i];
     }
 }
 ''')
 
-    # --- Conditional IR-Driven MLP Activation Kernels (SiLU vs GeLU, Merged vs Separate Gate/Up!) ---
+    # --- Conditional IR-Driven MLP Activation Kernels (SiLU vs GeLU; emit both merged + separate variants so
+    # dual-branch MLPs and multi-DCU `--timeof-policy no_fusion` never miss a kernel symbol!) ---
     if has_silu or (not has_gelu):
-        if gate_up_merged or has_moe or has_hybrid:
-            parts.append('''/* L3 Region: Vectorized Fused SiLU(gate) * up (merged gate_up_proj layout) */
+        parts.append('''/* L3 Region: Vectorized Fused SiLU(gate) * up (merged gate_up_proj layout) */
 __global__ void timely_fused_silu_mul_bf16(
     const hip_bfloat16* __restrict__ gate_up,
     hip_bfloat16* __restrict__ out,
@@ -666,9 +695,8 @@ __global__ void timely_fused_silu_mul_bf16(
         y[i] = vo;
     }
 }
-''')
-        else:
-            parts.append('''/* L3 Region: Vectorized SiLU(gate) * up (separate gate_proj & up_proj buffers for unmerged GEMMs) */
+
+/* L3 Region: Vectorized SiLU(gate) * up (separate gate_proj & up_proj buffers for unmerged/swapped GEMMs) */
 __global__ void timely_unfused_silu_mul_sep_bf16(
     const hip_bfloat16* __restrict__ gate_buf,
     const hip_bfloat16* __restrict__ up_buf,
@@ -694,8 +722,7 @@ __global__ void timely_unfused_silu_mul_sep_bf16(
 ''')
 
     if has_gelu:
-        if gate_up_merged or has_moe or has_hybrid:
-            parts.append('''/* L3 Region: Vectorized Fused GeLU(gate) * up (emitted when user writes timely.gelu_mul!) */
+        parts.append('''/* L3 Region: Vectorized Fused GeLU(gate) * up (emitted when user writes timely.gelu_mul!) */
 __global__ void timely_fused_gelu_mul_bf16(
     const hip_bfloat16* __restrict__ gate_up,
     hip_bfloat16* __restrict__ out,
@@ -718,9 +745,8 @@ __global__ void timely_fused_gelu_mul_bf16(
         y[i] = vo;
     }
 }
-''')
-        else:
-            parts.append('''/* L3 Region: Vectorized GeLU(gate) * up (separate gate_proj & up_proj buffers for unmerged GEMMs) */
+
+/* L3 Region: Vectorized GeLU(gate) * up (separate gate_proj & up_proj buffers for unmerged/swapped GEMMs) */
 __global__ void timely_unfused_gelu_mul_sep_bf16(
     const hip_bfloat16* __restrict__ gate_buf,
     const hip_bfloat16* __restrict__ up_buf,

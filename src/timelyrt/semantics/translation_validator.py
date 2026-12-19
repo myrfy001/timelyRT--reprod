@@ -1126,6 +1126,182 @@ def _check_python_ast_symbol_bindings(src: str, target_name: str) -> List[str]:
 
 
 # ---------------------------------------------------------------------------
+# 4c. Static C++ <-> HIP Kernel Symbol/Arity & Unguarded Dh=128 Stride Validator
+# ---------------------------------------------------------------------------
+
+def _strip_cpp_comments(src: str) -> str:
+    s = re.sub(r"/\*.*?\*/", "", src, flags=re.S)
+    return re.sub(r"//[^\n]*", "", s)
+
+
+def _extract_balanced(src: str, open_idx: int, open_ch: str = "(", close_ch: str = ")") -> Tuple[str, int]:
+    """Return `(inside_text, close_idx)` for balanced delimiters starting at `open_idx`."""
+    depth = 0
+    in_str: Optional[str] = None
+    i = open_idx
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        if in_str is not None:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+        else:
+            if ch in ('"', "'"):
+                in_str = ch
+            elif ch == open_ch:
+                depth += 1
+            elif ch == close_ch:
+                depth -= 1
+                if depth == 0:
+                    return src[open_idx + 1 : i], i
+        i += 1
+    return "", -1
+
+
+def _split_top_level_commas(text: str) -> List[str]:
+    """Split C++ parameter/argument list on top-level commas respecting (), <>, {}, and strings."""
+    parts: List[str] = []
+    cur: List[str] = []
+    p_depth = b_depth = c_depth = a_depth = 0
+    in_str: Optional[str] = None
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_str is not None:
+            cur.append(ch)
+            if ch == "\\" and i + 1 < n:
+                cur.append(text[i + 1])
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+        else:
+            if ch in ('"', "'"):
+                in_str = ch
+                cur.append(ch)
+            elif ch == "(":
+                p_depth += 1
+                cur.append(ch)
+            elif ch == ")":
+                p_depth = max(0, p_depth - 1)
+                cur.append(ch)
+            elif ch == "[":
+                b_depth += 1
+                cur.append(ch)
+            elif ch == "]":
+                b_depth = max(0, b_depth - 1)
+                cur.append(ch)
+            elif ch == "{":
+                c_depth += 1
+                cur.append(ch)
+            elif ch == "}":
+                c_depth = max(0, c_depth - 1)
+                cur.append(ch)
+            elif ch == "," and p_depth == 0 and b_depth == 0 and c_depth == 0 and a_depth == 0:
+                seg = "".join(cur).strip()
+                if seg:
+                    parts.append(seg)
+                cur = []
+            else:
+                cur.append(ch)
+        i += 1
+    tail = "".join(cur).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _parse_hip_global_kernels(hip_clean: str) -> Dict[str, Tuple[int, int, str]]:
+    """Parse all `__global__ void K(params...) { body }` definitions -> `{K: (min_arity, max_arity, body)}`."""
+    kernels: Dict[str, Tuple[int, int, str]] = {}
+    for m in re.finditer(r"\b__global__\s+void\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", hip_clean):
+        kname = m.group(1)
+        open_p = m.end() - 1
+        param_str, close_p = _extract_balanced(hip_clean, open_p, "(", ")")
+        if close_p < 0:
+            continue
+        params = _split_top_level_commas(param_str)
+        if len(params) == 1 and params[0] == "void":
+            params = []
+        max_arity = len(params)
+        min_arity = sum(1 for p in params if "=" not in p)
+        # Find kernel body `{ ... }` if this is a definition (not a forward declaration `;`)
+        j = close_p + 1
+        while j < len(hip_clean) and hip_clean[j].isspace():
+            j += 1
+        body = ""
+        if j < len(hip_clean) and hip_clean[j] == "{":
+            body, _ = _extract_balanced(hip_clean, j, "{", "}")
+        kernels[kname] = (min_arity, max_arity, body)
+    return kernels
+
+
+def _check_cpp_hip_kernel_bindings(emitted_cpp: str, emitted_hip: str) -> List[str]:
+    """FV-Round 13: Verify every `hipLaunchKernelGGL(K, ...)` in C++ resolves to a defined
+    `__global__ void K(...)` in emitted HIP with matching parameter arity (`[CrossTargetSymbolError]`)."""
+    errs: List[str] = []
+    hip_clean = _strip_cpp_comments(emitted_hip)
+    cpp_clean = _strip_cpp_comments(emitted_cpp)
+    hip_kernels = _parse_hip_global_kernels(hip_clean)
+
+    for m in re.finditer(r"\bhipLaunchKernelGGL\s*\(", cpp_clean):
+        open_p = m.end() - 1
+        arg_str, close_p = _extract_balanced(cpp_clean, open_p, "(", ")")
+        if close_p < 0:
+            errs.append("[CrossTargetSymbolError] Malformed `hipLaunchKernelGGL(` call in emitted C++")
+            continue
+        args = _split_top_level_commas(arg_str)
+        if len(args) < 5:
+            errs.append(f"[CrossTargetSymbolError] `hipLaunchKernelGGL` has fewer than 5 launch arguments: `{arg_str[:80]}`")
+            continue
+        raw_k = args[0].strip()
+        if raw_k.startswith("HIP_KERNEL_NAME(") and raw_k.endswith(")"):
+            raw_k = raw_k[len("HIP_KERNEL_NAME("):-1].strip()
+        # Strip optional template arguments and namespace qualifier
+        raw_k = re.sub(r"<.*>$", "", raw_k).strip()
+        kname = raw_k.split("::")[-1].strip()
+        kargs = args[5:]
+        if kname not in hip_kernels:
+            errs.append(
+                f"[CrossTargetSymbolError] Emitted C++ `hipLaunchKernelGGL({kname}, ...)` references "
+                f"undefined HIP `__global__` kernel `{kname}` (not emitted in `timely_kernels.hip`)"
+            )
+            continue
+        min_a, max_a, _ = hip_kernels[kname]
+        if not (min_a <= len(kargs) <= max_a):
+            errs.append(
+                f"[CrossTargetSymbolError] Emitted C++ `hipLaunchKernelGGL({kname}, ...)` passes "
+                f"{len(kargs)} kernel args, but HIP definition expects {min_a}..{max_a}"
+            )
+    return errs
+
+
+def _check_hip_unguarded_dh128_strides(emitted_hip: str) -> List[str]:
+    """FV-Round 13: Reject any HIP `__global__` kernel body containing hardcoded `tid + 64`
+    without an explicit `Dh == 128` guard (causes OOB on Dh < 128 and truncation on Dh > 128)."""
+    errs: List[str] = []
+    hip_clean = _strip_cpp_comments(emitted_hip)
+    hip_kernels = _parse_hip_global_kernels(hip_clean)
+    for kname, (_, _, body) in hip_kernels.items():
+        if not body:
+            continue
+        if re.search(r"\btid\s*\+\s*64\b", body):
+            has_dh128_guard = bool(
+                re.search(r"\b(?:Dh|CFG_DH|HKRN_DH)\s*==\s*128\b", body)
+            )
+            if not has_dh128_guard:
+                errs.append(
+                    f"[AffineStrideError] HIP kernel `{kname}` uses unguarded hardcoded `tid + 64` "
+                    f"(assumes Dh == 128; OOB on Dh < 128 and truncated on Dh > 128)"
+                )
+    return errs
+
+
+# ---------------------------------------------------------------------------
 # 5. Unified Entry Point (Wired into compile_specs & Formal Test Suite)
 # ---------------------------------------------------------------------------
 
@@ -1375,6 +1551,13 @@ def validate_translation(
                 )
         if tname in ("python", "triton"):
             errors.extend(_check_python_ast_symbol_bindings(src, tname))
+
+    # 3b. FV-Round 13: Cross-target C++ `hipLaunchKernelGGL` <-> HIP `__global__` binding/arity
+    #     + unguarded hardcoded `tid + 64` (Dh=128) stride check across ALL architectures!
+    if emitted_hip:
+        errors.extend(_check_hip_unguarded_dh128_strides(emitted_hip))
+        if emitted_cpp:
+            errors.extend(_check_cpp_hip_kernel_bindings(emitted_cpp, emitted_hip))
 
     return TranslationValidationReport(
         ok=(len(errors) == 0),

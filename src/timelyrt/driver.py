@@ -330,7 +330,7 @@ def compile_specs(
     hip_src = ""
     tu_src = ""
     if "hip" in kernel_targets:
-        hip_src = emit_hip_kernels(kernel_ir)
+        hip_src = emit_hip_kernels(kernel_ir, host_ir=host_ir)
         if host_ir.model_arch == "qwen35_hybrid":
             hip_src = hip_src + "\n" + emit_hybrid_kernels_hip(host_ir)
         hip_file = out_path / "timely_kernels.hip"

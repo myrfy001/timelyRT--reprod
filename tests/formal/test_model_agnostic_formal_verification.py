@@ -1700,6 +1700,202 @@ def check_layer(h: Tile["N,D"], w, K, V_cache, *, l, r, pos):
         assert sha_sw_gelu != sha_std_gelu, "gelu_mul(u, g) must emit distinct C++ from gelu_mul(g, u)!"
 
 
+def test_fv13_cpp_hip_kernel_bindings_unfused_dh_and_multi_dcu_act_mul() -> None:
+    """FV-Round 13:
+    1. Multi-DCU (`TP=2`, `1P1D`) under `--timeof-policy no_fusion` and `mid_chain_k` emits ALL
+       referenced HIP kernels and passes `_check_cpp_hip_kernel_bindings` (symbol + arity).
+    2. Multi-DCU (`TP=2`, `1P1D`) with non-commutative `silu_mul(u, g)` / `silu_mul(g, g)` /
+       `gelu_mul(u, g)` preserves exact weight-slab operand order and passes C++<->HIP binding checks.
+    3. Single-DCU dual-branch MLP (one merged `gate_up_proj` + one unmerged `silu_mul(a, b)`) emits
+       both fused and `_sep_bf16` HIP kernels without aliasing or missing symbols.
+    4. Dual-latent MLA at `Dh = 64` and `Dh = 256` uses parameterized unfused kernels (ZERO `tid + 64`).
+    5. Negative controls: undefined kernel launch, arity mismatch, and unguarded `tid + 64` MUST fail!
+    """
+    import hashlib
+    from timelyrt.semantics.translation_validator import validate_translation
+
+    qwen_8b = Path("src/specs/models/qwen3_dense.py")
+    tp_flow = Path("src/specs/flows/tp_overlap.py")
+    pd_flow = Path("src/specs/flows/pd_streaming.py")
+    cb_flow = Path("src/specs/flows/continuous_batch.py")
+    hw_1x = Path("src/specs/hardware/k500sm_1x.py")
+    hw_2x = Path("src/specs/hardware/k500sm_2x_pcie.py")
+    hw_1p1d = Path("src/specs/hardware/k500sm_1p1d.py")
+
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+
+        # 1. Built-in Qwen3-8B TP=2 and 1P1D under `no_fusion` & `mid_chain_k` MUST pass C++<->HIP binding checks!
+        for mode_lbl, flow_f, hw_f in (("tp2", tp_flow, hw_2x), ("1p1d", pd_flow, hw_1p1d)):
+            for pol in ("no_fusion", "mid_chain_k"):
+                res = compile_specs(
+                    [qwen_8b, flow_f, hw_f],
+                    td_p / f"out_{mode_lbl}_{pol}",
+                    module_name=f"{mode_lbl}_{pol}",
+                    timeof_policy=pol,
+                    validate_ir=True,
+                )
+                assert res.ok, f"{mode_lbl} policy={pol} failed: {res.errors}"
+
+        # 2. Multi-DCU non-commutative `silu_mul(u, g)`, `silu_mul(g, g)`, and `gelu_mul(u, g)`
+        multi_base = """
+import timely
+from timely import Tile, dense, paged, singleton
+
+MODEL_NAME = "MultiAct-8L"
+L, D, I, V, Hq, Hk, Dh = 8, 1024, 2048, 32768, 8, 4, 128
+R, S = 32, 2048
+K = timely.State((L, R, S, Hk, Dh), (dense, singleton, paged(16), dense, dense))
+V_cache = timely.State((L, R, S, Hk, Dh), (dense, singleton, paged(16), dense, dense))
+
+@timely.func
+def multi_layer(h: Tile["N,D"], w, K, V_cache, *, l, r, pos):
+    h_n = timely.rms_norm(h, w.in_norm)
+    q = timely.linear(h_n, w.q_proj)
+    k = timely.linear(h_n, w.k_proj)
+    v = timely.linear(h_n, w.v_proj)
+    q, k = timely.rope(q, k, pos)
+    timely.store(K[l, r, pos:pos+N], k)
+    timely.store(V_cache[l, r, pos:pos+N], v)
+    a = timely.attn(q, timely.load(K[l, r, :pos+N]), timely.load(V_cache[l, r, :pos+N]))
+    h_mid = timely.residual_add(h, timely.linear(a, w.o_proj))
+    h2 = timely.rms_norm(h_mid, w.post_norm)
+    g = timely.linear(h2, w.gate_proj)
+    u = timely.linear(h2, w.up_proj)
+    return timely.residual_add(h_mid, timely.linear({ACT_EXPR}, w.down_proj))
+"""
+        for mode_lbl, flow_f, hw_f, shard_sym in (
+            ("tp2", tp_flow, hw_2x, "CFG_I_SHARD"),
+            ("1p1d", pd_flow, hw_1p1d, "CFG_I"),
+        ):
+            f_std = td_p / f"{mode_lbl}_std.py"
+            f_sw = td_p / f"{mode_lbl}_sw.py"
+            f_gg = td_p / f"{mode_lbl}_gg.py"
+            f_gelu_sw = td_p / f"{mode_lbl}_gelu_sw.py"
+            f_std.write_text(multi_base.replace("{ACT_EXPR}", "timely.silu_mul(g, u)"), encoding="utf-8")
+            f_sw.write_text(multi_base.replace("{ACT_EXPR}", "timely.silu_mul(u, g)"), encoding="utf-8")
+            f_gg.write_text(multi_base.replace("{ACT_EXPR}", "timely.silu_mul(g, g)"), encoding="utf-8")
+            f_gelu_sw.write_text(multi_base.replace("{ACT_EXPR}", "timely.gelu_mul(u, g)"), encoding="utf-8")
+
+            r_std = compile_specs([f_std, flow_f, hw_f], td_p / f"o_{mode_lbl}_std", module_name=f"{mode_lbl}_std", validate_ir=True)
+            r_sw = compile_specs([f_sw, flow_f, hw_f], td_p / f"o_{mode_lbl}_sw", module_name=f"{mode_lbl}_sw", validate_ir=True)
+            r_gg = compile_specs([f_gg, flow_f, hw_f], td_p / f"o_{mode_lbl}_gg", module_name=f"{mode_lbl}_gg", validate_ir=True)
+            r_gsw = compile_specs([f_gelu_sw, flow_f, hw_f], td_p / f"o_{mode_lbl}_gsw", module_name=f"{mode_lbl}_gsw", validate_ir=True)
+            for lbl, r in (("std", r_std), ("sw", r_sw), ("gg", r_gg), ("gelu_sw", r_gsw)):
+                assert r.ok, f"{mode_lbl}_{lbl} failed: {r.errors}"
+
+            cpp_std = Path(r_std.emitted_files["host_cpp"]).read_text(encoding="utf-8")
+            cpp_sw = Path(r_sw.emitted_files["host_cpp"]).read_text(encoding="utf-8")
+            cpp_gg = Path(r_gg.emitted_files["host_cpp"]).read_text(encoding="utf-8")
+            cpp_gsw = Path(r_gsw.emitted_files["host_cpp"]).read_text(encoding="utf-8")
+            assert f"lw.gate_up_w + (size_t){shard_sym} * CFG_D, out_gu, 2 * {shard_sym}" in cpp_sw
+            assert f"lw.gate_up_w, out_gu + {shard_sym}, 2 * {shard_sym}" in cpp_sw
+            assert f"lw.gate_up_w, out_gu, 2 * {shard_sym}" in cpp_gg
+            assert f"lw.gate_up_w, out_gu + {shard_sym}, 2 * {shard_sym}" in cpp_gg
+            assert "timely_fused_gelu_mul_bf16" in cpp_gsw
+            assert hashlib.sha256(cpp_sw.encode()).hexdigest() != hashlib.sha256(cpp_std.encode()).hexdigest()
+
+        # 3. Single-DCU dual-branch MLP (merged `gate_up_proj` + unmerged `silu_mul(a, b)`)
+        dual_mlp = """
+import timely
+from timely import Tile, dense, paged, singleton
+
+MODEL_NAME = "DualBranchMLP-6L"
+L, D, I, V, Hq, Hk, Dh = 6, 1024, 2048, 32768, 8, 4, 128
+R, S = 32, 2048
+K = timely.State((L, R, S, Hk, Dh), (dense, singleton, paged(16), dense, dense))
+V_cache = timely.State((L, R, S, Hk, Dh), (dense, singleton, paged(16), dense, dense))
+
+@timely.func
+def dual_mlp_layer(h: Tile["N,D"], w, K, V_cache, *, l, r, pos):
+    h_n = timely.rms_norm(h, w.in_norm)
+    q = timely.linear(h_n, w.q_proj)
+    k = timely.linear(h_n, w.k_proj)
+    v = timely.linear(h_n, w.v_proj)
+    q, k = timely.rope(q, k, pos)
+    timely.store(K[l, r, pos:pos+N], k)
+    timely.store(V_cache[l, r, pos:pos+N], v)
+    a = timely.attn(q, timely.load(K[l, r, :pos+N]), timely.load(V_cache[l, r, :pos+N]))
+    h_mid = timely.residual_add(h, timely.linear(a, w.o_proj))
+    h2 = timely.rms_norm(h_mid, w.post_norm)
+    g1 = timely.linear(h2, w.gate_proj)
+    u1 = timely.linear(h2, w.up_proj)
+    y1 = timely.linear(timely.silu_mul(g1, u1), w.down_proj)
+    a2 = timely.linear(h2, w.aux_gate_proj)
+    b2 = timely.linear(h2, w.aux_up_proj)
+    y2 = timely.linear(timely.silu_mul(a2, b2), w.aux_down_proj)
+    return timely.residual_add(timely.residual_add(h_mid, y1), y2)
+"""
+        f_dm = td_p / "dual_mlp.py"
+        f_dm.write_text(dual_mlp, encoding="utf-8")
+        r_dm = compile_specs([f_dm, cb_flow, hw_1x], td_p / "o_dm", module_name="dual_mlp", validate_ir=True)
+        assert r_dm.ok, f"Dual-branch MLP failed: {r_dm.errors}"
+        dm_cpp = Path(r_dm.emitted_files["host_cpp"]).read_text(encoding="utf-8")
+        dm_hip = Path(r_dm.emitted_files["kernel_hip"]).read_text(encoding="utf-8")
+        assert "timely_fused_silu_mul_bf16" in dm_hip and "timely_unfused_silu_mul_sep_bf16" in dm_hip
+        assert "timely_unfused_silu_mul_sep_bf16" in dm_cpp
+
+        # 4. Dual-latent MLA at Dh=64 and Dh=256 (zero hardcoded `tid + 64` in unfused kernels!)
+        mla_dh_tpl = """
+import timely
+from timely import Tile, dense, paged, singleton
+
+MODEL_NAME = "MLADh{DH}-6L"
+L, D, I, V, Hq, Hk, Dh = 6, 1024, 2048, 32768, 8, 4, {DH}
+R, S = 32, 2048
+K = timely.State((L, R, S, Hk, Dh), (dense, singleton, paged(16), dense, dense))
+V_cache = timely.State((L, R, S, Hk, Dh), (dense, singleton, paged(16), dense, dense))
+
+@timely.func
+def mla_dh_layer(h: Tile["N,D"], w, K, V_cache, *, l, r, pos):
+    h_n = timely.rms_norm(h, w.in_norm)
+    q_lat = timely.rms_norm(timely.linear(h_n, w.q_down_proj), w.q_latent_norm)
+    q = timely.linear(q_lat, w.q_proj)
+    kv_lat = timely.rms_norm(timely.linear(h_n, w.kv_down_proj), w.kv_latent_norm)
+    k = timely.linear(kv_lat, w.k_proj)
+    v = timely.linear(kv_lat, w.v_proj)
+    q, k = timely.rope(q, k, pos)
+    timely.store(K[l, r, pos:pos+N], k)
+    timely.store(V_cache[l, r, pos:pos+N], v)
+    a = timely.attn(q, timely.load(K[l, r, :pos+N]), timely.load(V_cache[l, r, :pos+N]))
+    h_mid = timely.residual_add(h, timely.linear(a, w.o_proj))
+    h2 = timely.rms_norm(h_mid, w.post_norm)
+    g = timely.linear(h2, w.gate_proj)
+    u = timely.linear(h2, w.up_proj)
+    return timely.residual_add(h_mid, timely.linear(timely.silu_mul(g, u), w.down_proj))
+"""
+        for dh_val in (64, 256):
+            f_dh = td_p / f"mla_dh{dh_val}.py"
+            f_dh.write_text(mla_dh_tpl.replace("{DH}", str(dh_val)), encoding="utf-8")
+            r_dh = compile_specs([f_dh, cb_flow, hw_1x], td_p / f"o_dh{dh_val}", module_name=f"mla_dh{dh_val}", validate_ir=True)
+            assert r_dh.ok, f"MLA Dh={dh_val} failed: {r_dh.errors}"
+            dh_hip = Path(r_dh.emitted_files["kernel_hip"]).read_text(encoding="utf-8")
+            assert "int half = Dh / 2;" in dh_hip
+
+        # 5. Negative controls: undefined kernel launch, arg count mismatch, and unguarded `tid + 64`
+        l1_dm = parse_files([f_dm, cb_flow, hw_1x], module_name="neg_fv13")
+        l2_dm, hir_dm, _, _ = run_optimization_pipeline(l1_dm, check_module(l1_dm))
+
+        tv_undef = validate_translation(
+            l1_dm, l2_dm, hir_dm,
+            emitted_cpp=dm_cpp.replace("timely_unfused_silu_mul_sep_bf16", "timely_missing_kernel_fv13", 1),
+            emitted_hip=dm_hip,
+        )
+        assert not tv_undef.ok and any("CrossTargetSymbolError" in e and "timely_missing_kernel_fv13" in e for e in tv_undef.errors), tv_undef
+
+        tv_arity = validate_translation(
+            l1_dm, l2_dm, hir_dm,
+            emitted_cpp=dm_cpp.replace("num_tokens, CFG_I);", "num_tokens);", 1),
+            emitted_hip=dm_hip,
+        )
+        assert not tv_arity.ok and any("CrossTargetSymbolError" in e and "expects" in e for e in tv_arity.errors), tv_arity
+
+        bad_hip = dm_hip + "\n__global__ void bad_dh_stride_kern(hip_bfloat16* p, int Dh) { int tid = threadIdx.x; p[tid + 64] = p[tid]; }\n"
+        tv_dh = validate_translation(l1_dm, l2_dm, hir_dm, emitted_cpp=dm_cpp, emitted_hip=bad_hip)
+        assert not tv_dh.ok and any("AffineStrideError" in e and "tid + 64" in e for e in tv_dh.errors), tv_dh
+
+
+
 
 
 

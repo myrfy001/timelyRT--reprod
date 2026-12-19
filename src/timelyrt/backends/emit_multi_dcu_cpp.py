@@ -17,13 +17,13 @@ Audit #1, #4, #5 Compliant:
 
 from __future__ import annotations
 
-from typing import Dict
+from typing import Any, Dict
 
 from timelyrt.ir.l3_host import L3HostIR
 from timelyrt.semantics.translation_validator import derive_deployment_placement
 
 
-def _inspect_multi_ir(host_ir: L3HostIR) -> Dict[str, bool]:
+def _inspect_multi_ir(host_ir: L3HostIR) -> Dict[str, Any]:
     ops = [op for blk in host_ir.layer_blocks for op in blk.get("ops", [])]
     names = {op["op_name"] for op in ops}
     fused = {f for op in ops for f in op.get("fused_ops", [])}
@@ -36,17 +36,41 @@ def _inspect_multi_ir(host_ir: L3HostIR) -> Dict[str, bool]:
         any("residual_add" in op["op_name"] and "norm" in op["op_name"] for op in ops)
         or any(
             "residual_add" in op.get("fused_ops", [])
-            and ("post_norm" in op.get("fused_ops", []) or "in_norm" in op.get("fused_ops", []))
+            and (
+                "post_norm" in op.get("fused_ops", [])
+                or "in_norm" in op.get("fused_ops", [])
+                or "rms_norm" in op.get("fused_ops", [])
+            )
             for op in ops
         )
         or (not ops)
     )
+    # FV-Round 13: Track ordered operand roles of non-commutative silu_mul / gelu_mul
+    # so unmerged `(u, g)` or `(g, g)` writes the exact weight slabs into out_gu[0..I) / out_gu[I..2*I)!
+    sym_to_gu: Dict[str, str] = {}
+    act_in0_role, act_in1_role = "gate", "up"
+    for op in ops:
+        on = op["op_name"]
+        outs = op.get("outputs", [])
+        ins = op.get("inputs", [])
+        if on == "gate_proj" and outs:
+            sym_to_gu[outs[0]] = "gate"
+        elif on == "up_proj" and outs:
+            sym_to_gu[outs[0]] = "up"
+        elif on == "gate_up_proj" and len(outs) >= 2:
+            sym_to_gu[outs[0]] = "gate"
+            sym_to_gu[outs[1]] = "up"
+        elif on in ("silu_mul", "gelu_mul") and len(ins) >= 2:
+            act_in0_role = sym_to_gu.get(ins[0], "gate")
+            act_in1_role = sym_to_gu.get(ins[1], "up")
     return {
         "has_qknorm": has_qknorm,
         "has_gelu": has_gelu,
         "merge_qkv": merge_qkv,
         "merge_gate_up": merge_gate_up,
         "fuse_res_norm": fuse_res_norm,
+        "act_in0_role": act_in0_role,
+        "act_in1_role": act_in1_role,
     }
 
 
@@ -86,12 +110,14 @@ def emit_tp2_engine_cpp(host_ir: L3HostIR) -> str:
             "        gemm_strided_c(st, bh, ln, K_DIM, CFG_D, x_in, lw.qkv_w + (size_t)(Q_DIM + K_DIM) * CFG_D, out_qkv + Q_DIM + K_DIM, QKV_DIM);"
         )
     )
+    tp2_gu_w0 = "lw.gate_up_w" if ir["act_in0_role"] == "gate" else "lw.gate_up_w + (size_t)CFG_I_SHARD * CFG_D"
+    tp2_gu_w1 = "lw.gate_up_w" if ir["act_in1_role"] == "gate" else "lw.gate_up_w + (size_t)CFG_I_SHARD * CFG_D"
     tp2_gu_body = (
         "        gemm(st, bh, ln, 2 * CFG_I_SHARD, CFG_D, x_in, lw.gate_up_w, out_gu);"
         if ir["merge_gate_up"]
         else (
-            "        gemm_strided_c(st, bh, ln, CFG_I_SHARD, CFG_D, x_in, lw.gate_up_w, out_gu, 2 * CFG_I_SHARD);\n"
-            "        gemm_strided_c(st, bh, ln, CFG_I_SHARD, CFG_D, x_in, lw.gate_up_w + (size_t)CFG_I_SHARD * CFG_D, out_gu + CFG_I_SHARD, 2 * CFG_I_SHARD);"
+            f"        gemm_strided_c(st, bh, ln, CFG_I_SHARD, CFG_D, x_in, {tp2_gu_w0}, out_gu, 2 * CFG_I_SHARD);\n"
+            f"        gemm_strided_c(st, bh, ln, CFG_I_SHARD, CFG_D, x_in, {tp2_gu_w1}, out_gu + CFG_I_SHARD, 2 * CFG_I_SHARD);"
         )
     )
     tp2_resnorm_body = (
@@ -1149,12 +1175,14 @@ def emit_1p1d_engine_cpp(host_ir: L3HostIR) -> str:
             "        gemm_strided_c(ln, K_DIM, CFG_D, x_in, lw.qkv_w + (size_t)(Q_DIM + K_DIM) * CFG_D, out_qkv + Q_DIM + K_DIM, QKV_DIM);"
         )
     )
+    pd_gu_w0 = "lw.gate_up_w" if ir["act_in0_role"] == "gate" else "lw.gate_up_w + (size_t)CFG_I * CFG_D"
+    pd_gu_w1 = "lw.gate_up_w" if ir["act_in1_role"] == "gate" else "lw.gate_up_w + (size_t)CFG_I * CFG_D"
     pd_gu_body = (
         "        gemm(ln, 2 * CFG_I, CFG_D, x_in, lw.gate_up_w, out_gu);"
         if ir["merge_gate_up"]
         else (
-            "        gemm_strided_c(ln, CFG_I, CFG_D, x_in, lw.gate_up_w, out_gu, 2 * CFG_I);\n"
-            "        gemm_strided_c(ln, CFG_I, CFG_D, x_in, lw.gate_up_w + (size_t)CFG_I * CFG_D, out_gu + CFG_I, 2 * CFG_I);"
+            f"        gemm_strided_c(ln, CFG_I, CFG_D, x_in, {pd_gu_w0}, out_gu, 2 * CFG_I);\n"
+            f"        gemm_strided_c(ln, CFG_I, CFG_D, x_in, {pd_gu_w1}, out_gu + CFG_I, 2 * CFG_I);"
         )
     )
     pd_resnorm_body = (

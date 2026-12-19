@@ -514,33 +514,39 @@ def _emit_layer_forward_cpp(ir_info: Dict[str, Any]) -> Tuple[str, List[str], Li
                 ssa_buf[outs[0]] = "act_up_raw"
 
         elif name == "silu_mul":
-            if gate_up_merged and (not ins or _buf_of(ins[0], "act_gate_up") == "act_gate_up"):
+            out_buf = "act_silu"
+            if _buf_still_live(out_buf, idx, set(ins)):
+                out_buf = _alloc_extra_buf("act_silu_extra")
+            if gate_up_merged and (not ins or (len(ins) >= 2 and _buf_of(ins[0], "") == "act_gate_up" and _buf_of(ins[1], "") == "act_gate_up")):
                 lines.append("            // L3 Fused SiLU(gate) * up")
                 lines.append("            hipLaunchKernelGGL(timely_fused_silu_mul_bf16, dim3(num_tokens), dim3(BLOCK_THREADS), 0, s_compute,")
-                lines.append("                act_gate_up, act_silu, num_tokens, CFG_I);")
+                lines.append(f"                act_gate_up, {out_buf}, num_tokens, CFG_I);")
             else:
                 g_b = _buf_of(ins[0], "act_gate_raw") if len(ins) > 0 else "act_gate_raw"
                 u_b = _buf_of(ins[1], "act_up_raw") if len(ins) > 1 else "act_up_raw"
                 lines.append("            // L3 Unfused SiLU(gate) * up (separate gate/up buffers)")
                 lines.append("            hipLaunchKernelGGL(timely_unfused_silu_mul_sep_bf16, dim3(num_tokens), dim3(BLOCK_THREADS), 0, s_compute,")
-                lines.append(f"                {g_b}, {u_b}, act_silu, num_tokens, CFG_I);")
+                lines.append(f"                {g_b}, {u_b}, {out_buf}, num_tokens, CFG_I);")
             if outs:
-                ssa_buf[outs[0]] = "act_silu"
+                ssa_buf[outs[0]] = out_buf
 
         elif name == "gelu_mul":
-            if gate_up_merged and (not ins or _buf_of(ins[0], "act_gate_up") == "act_gate_up"):
+            out_buf = "act_silu"
+            if _buf_still_live(out_buf, idx, set(ins)):
+                out_buf = _alloc_extra_buf("act_silu_extra")
+            if gate_up_merged and (not ins or (len(ins) >= 2 and _buf_of(ins[0], "") == "act_gate_up" and _buf_of(ins[1], "") == "act_gate_up")):
                 src_b = _buf_of(ins[0], "act_gate_up") if ins else "act_gate_up"
                 lines.append("            // L3 Fused GeLU(gate) * up (lowered from user timely.gelu_mul AST!)")
                 lines.append("            hipLaunchKernelGGL(timely_fused_gelu_mul_bf16, dim3(num_tokens), dim3(BLOCK_THREADS), 0, s_compute,")
-                lines.append(f"                {src_b}, act_silu, num_tokens, CFG_I);")
+                lines.append(f"                {src_b}, {out_buf}, num_tokens, CFG_I);")
             else:
                 g_b = _buf_of(ins[0], "act_gate_raw") if len(ins) > 0 else "act_gate_raw"
                 u_b = _buf_of(ins[1], "act_up_raw") if len(ins) > 1 else "act_up_raw"
                 lines.append("            // L3 Unfused GeLU(gate) * up (separate gate/up buffers)")
                 lines.append("            hipLaunchKernelGGL(timely_unfused_gelu_mul_sep_bf16, dim3(num_tokens), dim3(BLOCK_THREADS), 0, s_compute,")
-                lines.append(f"                {g_b}, {u_b}, act_silu, num_tokens, CFG_I);")
+                lines.append(f"                {g_b}, {u_b}, {out_buf}, num_tokens, CFG_I);")
             if outs:
-                ssa_buf[outs[0]] = "act_silu"
+                ssa_buf[outs[0]] = out_buf
 
         elif name == "down_proj":
             x_buf = _buf_of(ins[0], "act_silu") if ins else "act_silu"
@@ -688,7 +694,7 @@ def emit_host_cpp(host_ir: L3HostIR, kernel_ir: Optional[L3KernelIR] = None) -> 
     extra_weight_decls = "\n".join(f"    hip_bfloat16* {w} = nullptr;" for w in extra_weight_fields)
     extra_act_decls = "\n".join(f"    hip_bfloat16* {b} = nullptr;" for b in extra_act_bufs)
     extra_act_alloc_cpp = "\n".join(
-        f"        TIMELY_HIP_CHECK(hipMalloc(&{b}, (size_t)T * CFG_D * 2));"
+        f"        TIMELY_HIP_CHECK(hipMalloc(&{b}, (size_t)T * std::max(CFG_D, CFG_I) * 2));"
         for b in extra_act_bufs
     )
     extra_act_free_cpp = "\n".join(

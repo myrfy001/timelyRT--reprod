@@ -23,15 +23,21 @@ def test_verify_docs_structured_passes_clean_and_rejects_tampered_number_or_rati
     with tempfile.TemporaryDirectory(prefix="timely_doc_neg_") as td:
         td_p = Path(td)
         (td_p / "docs").mkdir()
+        for rel_dir in ("src", "benchmarks", "tests", "logs", "scripts"):
+            (td_p / rel_dir).symlink_to(ROOT / rel_dir)
         shutil.copy2(ROOT / "README.md", td_p / "README.md")
         shutil.copy2(ROOT / "docs/reproduction_report.md", td_p / "docs/reproduction_report.md")
         shutil.copy2(ROOT / "docs/paper_audit.md", td_p / "docs/paper_audit.md")
+        shutil.copy2(ROOT / "docs/architecture.md", td_p / "docs/architecture.md")
         shutil.copy2(ROOT / "docs/timelyrt_k500sm_paper.md", td_p / "docs/timelyrt_k500sm_paper.md")
         shutil.copy2(ROOT / "docs/experiment_log.md", td_p / "docs/experiment_log.md")
+        if (ROOT / "docs/timelyrt_k500sm_paper.pdf").exists():
+            (td_p / "docs/timelyrt_k500sm_paper.pdf").symlink_to(ROOT / "docs/timelyrt_k500sm_paper.pdf")
 
         orig_report = (td_p / "docs/reproduction_report.md").read_text(encoding="utf-8")
         orig_paper = (td_p / "docs/timelyrt_k500sm_paper.md").read_text(encoding="utf-8")
         orig_log = (td_p / "docs/experiment_log.md").read_text(encoding="utf-8")
+        orig_arch = (td_p / "docs/architecture.md").read_text(encoding="utf-8")
 
         # Negative Control 1: Tamper with one SGLang 8B cell number (401.4 -> 412.6)
         tampered_num = orig_report.replace("401.4", "412.6", 1)
@@ -99,3 +105,21 @@ def test_verify_docs_structured_passes_clean_and_rejects_tampered_number_or_rati
         assert not ok6 and any(
             "[docs/experiment_log.md]" in e and "scripts/nonexistent_fv12.py" in e for e in errs6
         ), f"Negative control 6 failed to catch dead scripts/ path: ok={ok6}, errs={errs6}"
+        (td_p / "docs/experiment_log.md").write_text(orig_log, encoding="utf-8")
+
+        # Negative Control 7 (FV-Round 13): Inject non-existent path into docs/architecture.md
+        (td_p / "docs/architecture.md").write_text(
+            orig_arch + "\nBroken arch path test: `src/timelyrt/does_not_exist_fv13.py`.\n", encoding="utf-8"
+        )
+        ok7, errs7 = verify_docs(sc, docs_root=td_p)
+        assert not ok7 and any(
+            "[docs/architecture.md]" in e and "src/timelyrt/does_not_exist_fv13.py" in e for e in errs7
+        ), f"Negative control 7 failed to catch dead path in architecture.md: ok={ok7}, errs={errs7}"
+        (td_p / "docs/architecture.md").write_text(orig_arch, encoding="utf-8")
+
+        # Negative Control 8 (FV-Round 13): Verify path existence checks `docs_root` (not hardcoded `ROOT`)!
+        (td_p / "scripts").unlink()
+        ok8, errs8 = verify_docs(sc, docs_root=td_p)
+        assert not ok8 and any("non-existent file path" in e and "scripts/" in e for e in errs8), (
+            f"Negative control 8 failed: verify_docs leaked ROOT instead of checking docs_root! ok={ok8}, errs={errs8}"
+        )

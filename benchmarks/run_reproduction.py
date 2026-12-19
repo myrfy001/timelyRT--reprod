@@ -475,11 +475,16 @@ def verify_docs(scorecard: dict[str, Any], *, docs_root: Path = ROOT) -> Tuple[b
     paper_audit = (docs_root / "docs/paper_audit.md").read_text(encoding="utf-8")
     paper_md_path = docs_root / "docs/timelyrt_k500sm_paper.md"
     exp_log_path = docs_root / "docs/experiment_log.md"
+    arch_md_path = docs_root / "docs/architecture.md"
     doc_scan_list = [
         ("README.md", readme),
         ("docs/reproduction_report.md", report),
         ("docs/paper_audit.md", paper_audit),
     ]
+    if arch_md_path.exists():
+        doc_scan_list.append(("docs/architecture.md", arch_md_path.read_text(encoding="utf-8")))
+    else:
+        errors.append("[docs/architecture.md] Missing required architecture document!")
     if paper_md_path.exists():
         doc_scan_list.append(("docs/timelyrt_k500sm_paper.md", paper_md_path.read_text(encoding="utf-8")))
     else:
@@ -494,13 +499,13 @@ def verify_docs(scorecard: dict[str, Any], *, docs_root: Path = ROOT) -> Tuple[b
             if re.search(pattern, txt):
                 errors.append(f"[{doc_name}] Contains forbidden stale claim `{pattern}` ({reason})")
 
-        # Round 3 Audit P0-2: verify EVERY referenced repo file path exists on disk!
+        # Round 3 Audit P0-2 / FV-Round 13: verify EVERY referenced repo file path exists under `docs_root`!
         path_pat = re.compile(r"`((?:src|benchmarks|tests|logs/results|docs|scripts)/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+)`")
         for m in path_pat.finditer(txt):
             rel = m.group(1)
             if "*" in rel or "{" in rel:
                 continue
-            if not (ROOT / rel).exists():
+            if not (docs_root / rel).exists():
                 errors.append(f"[{doc_name}] References non-existent file path `{rel}`!")
 
     # Round 5 Audit P1-1: ban ANY hand-estimated `~` numeric approximation inside markdown tables of docs/reproduction_report.md!

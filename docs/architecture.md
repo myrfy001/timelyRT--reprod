@@ -10,7 +10,8 @@ To guarantee clean separation between the compiler framework foundation, modular
   - `tests/unit/`: Pure-Python/CPU tests for AST parsing, IR round-tripping, operational semantics interpreter, Presburger solver, and L2 passes.
   - `tests/checker/`: Static well-formedness test suite reproducing the paper's 30+ injected concurrency bugs across all 4 error classes plus cycle/deadlock detection and $O(L)$ scaling benchmark ($L \in \{8, 16, 36, 48, 96, 128\}$).
   - `tests/codegen/`: Multi-target emitter tests verifying zero dynamic allocations in L3 Host IR and bit-identical/token-identical execution across C++20, Python, and Rust host targets plus HIP/Triton kernel targets.
-  - `tests/integration/`: Real Hygon DCU K500SM execution tests checking numerical exactness against PyTorch/HuggingFace weights and baseline parity.
+  - `tests/formal/`: Model-agnostic 4-pillar formal verification suite (`L1` cross-completeness, EUF symbolic term-graph translation validation, affine/placement/cross-target AST & C++-HIP symbol/arity type checking, bounded polymorphic host model checking, and transitive `.text` ELF static zero-alloc verification).
+  - `tests/integration/`: Real Hygon DCU K500SM execution tests checking numerical exactness against HuggingFace weights and baseline parity.
 - **Benchmarks (`benchmarks/`)**:
   - `benchmarks/microbench/`: K500SM hardware characterization (BF16 GEMM TFLOPS & wave boundaries, HBM2e bandwidth, PCIe Gen3 x16 P2P / RCCL AllReduce bandwidth & latency, `hipExtStreamCreateWithCUMask` partitioning behavior, HIP kernel & HIP Graph launch overhead).
   - `benchmarks/e2e/`: End-to-end serving harnesses (ShareGPT, Prefix-Agent, BurstGPT surge, 1P1D streaming disaggregation, tight-VRAM preemption, host-bound small model).
@@ -50,7 +51,7 @@ To guarantee clean separation between the compiler framework foundation, modular
   3. **Phase inversion** (sequential `let` statements within a thread satisfy $t_1 \le t_2$)
   4. **State-slice conflicts** (affine/Presburger integer linear constraint solver via Fourier-Motzkin elimination proving initialized reads and disjoint concurrent writes)
   5. **Deadlock / cycle freedom** (dependency graph acyclicity over `timeof`/`end` edges)
-- L3 Static Verifier asserting zero dynamic memory allocations inside the steady-state serving loop.
+- L3 Static Verifier asserting zero dynamic memory allocations inside the steady-state serving loop (including transitive `.text` ELF call-graph closure), plus model-agnostic EUF symbolic translation validation, affine `(shape, stride)` / `Placement(TP/EP)` type checking, and cross-target Python/Triton AST & C++-HIP `hipLaunchKernelGGL` symbol/arity verification (`src/timelyrt/semantics/translation_validator.py`).
 
 ### M4: Cross-Layer Co-Optimization Passes (`src/timelyrt/passes/`)
 1. **Host-Kernel Co-Planning**: Queries backend `describe()` for `tile_m` and workspace bounds → aligns prefill chunk size to `tile_m` wave multiples; packs non-overlapping activation scratch tensors via interval graph coloring → maximizes HBM KV Cache capacity; compiles heterogeneous per-axis state pools (e.g. Qwen3.5-27B: 48 `singleton`+`ring(4)` GatedDeltaNet layers + 16 `paged(16)` full-attention layers).
@@ -61,7 +62,7 @@ To guarantee clean separation between the compiler framework foundation, modular
 ### M5 & M6: Multi-Target Emitters & Thin Native Runtime (`src/timelyrt/backends/`, `src/timelyrt/runtime/`)
 - **Host Targets**:
   - `C++20` (`g++ -O3 -std=c++20` + HIP/hipBLAS/RCCL): Primary high-performance standalone engine with zero Python overhead and microsecond CPU preparation.
-  - `Python`: Standalone PyTorch/HIP host runtime for rapid debugging and parity verification.
+  - `Python`: Zero-PyTorch pure Python `ctypes` single-table host scheduler (`TimelyPythonNativeHostEngine`) with atomic batch pre-validation (`R-2`/`R-7`) driving fine-grained `timely_gpu_exec_step`.
   - `Rust` (`rustc -O` via `timely_ffi.h`): Memory-safe native host runtime proving multi-target L3 Host IR generality.
 - **Kernel Targets**:
   - `HIP C++` (`hipcc --offload-arch=gfx928`): Ahead-of-time compiled `.hsaco` / shared library fused kernels with minimal launch latency and native 64-lane wavefront shuffles (`__shfl_down` / warp-64 reductions).
@@ -73,7 +74,7 @@ To guarantee clean separation between the compiler framework foundation, modular
 | :--- | :--- | :--- |
 | GPU Architecture (SMs, 32-thread warp) | `K500SM_AI` (`gfx928`, **120 CUs**, **64-thread wavefront**) | Reductions and tile shapes must account for `wavefront=64` |
 | HBM Capacity | 64 GiB HBM2e per card (4 cards/node) | 63.98 GiB usable |
-| Interconnect (NVLink / PCIe PXB / NODE) | PCIe Gen3 x16 (8.0 GT/s, 3-hop across 4 NUMA nodes) | Bandwidth-constrained like paper's `2×4090 NODE` / `4×A100 SYS` → prime target for `NB=2` overlap & `G=1` 1P1D streaming |
+| Interconnect (NVLink / PCIe PXB / NODE) | PCIe Gen4 x16 (`16.0 GT/s × 16` sysfs, `13.46 GB/s` cross-root NUMA P2P) | Bandwidth-constrained like paper's `2×4090 NODE` / `4×A100 SYS` → prime target for `NB=2` overlap & `G=1` 1P1D streaming |
 | Host CPU | Hygon C86 7185 32-core (2.0 GHz, 4 NUMA nodes) | Lower single-core IPC makes Python framework host overhead even heavier → amplifies TimelyRT C++20 + `LEAD=1` advantage |
 | cuBLAS / cuBLASLt | `hipBLAS` / `hipBLASLt` | Native vendor GEMMs retained (unlike megakernels) |
 | NCCL | `RCCL` (`rccl.h`) + `hipMemcpyPeerAsync` | Collective comms & layer-wise 1P1D KV streaming |
