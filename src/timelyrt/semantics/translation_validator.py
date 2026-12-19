@@ -779,9 +779,16 @@ def check_affine_and_placement(
             lin_layer_params = lin_in_dim * D + qkv_lin_dim * conv_w + D * (hv_lin * dv_lin) + 3 * D * I
             expected_w = (L_full * full_layer_params + L_lin * lin_layer_params) * dtype_bytes // tp + 2 * V * D * dtype_bytes
         else:
+            from timelyrt.passes.host_kernel_coplan import infer_dense_layer_extra_specs
+
+            layer0_ops = l2.layer_blocks[0].ops if l2.layer_blocks else []
+            extra_w_per_l = infer_dense_layer_extra_specs(layer0_ops, mc)["extra_weights_bytes_per_layer"]
             tied = bool(mc.get("TIED_EMBEDDINGS", False))
             expected_w = (
-                L * (D * (Hq + 2 * Hk) * Dh // tp + (Hq * Dh // tp) * D + 3 * D * (I // tp)) * dtype_bytes
+                L * (
+                    (D * (Hq + 2 * Hk) * Dh // tp + (Hq * Dh // tp) * D + 3 * D * (I // tp)) * dtype_bytes
+                    + extra_w_per_l
+                )
                 + (1 if tied else 2) * V * D * dtype_bytes
             )
         planned_w = l2.memory_plan.weights_bytes
@@ -1216,9 +1223,12 @@ def _split_top_level_commas(text: str) -> List[str]:
 
 
 def _parse_hip_global_kernels(hip_clean: str) -> Dict[str, Tuple[int, int, str]]:
-    """Parse all `__global__ void K(params...) { body }` definitions -> `{K: (min_arity, max_arity, body)}`."""
+    """Parse all `__global__ [__launch_bounds__(...)] void K(params...) { body }` definitions -> `{K: (min_arity, max_arity, body)}`."""
     kernels: Dict[str, Tuple[int, int, str]] = {}
-    for m in re.finditer(r"\b__global__\s+void\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(", hip_clean):
+    for m in re.finditer(
+        r"\b__global__\s+(?:__launch_bounds__\s*\([^)]*\)\s+)?void\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(",
+        hip_clean,
+    ):
         kname = m.group(1)
         open_p = m.end() - 1
         param_str, close_p = _extract_balanced(hip_clean, open_p, "(", ")")
@@ -1298,6 +1308,129 @@ def _check_hip_unguarded_dh128_strides(emitted_hip: str) -> List[str]:
                     f"[AffineStrideError] HIP kernel `{kname}` uses unguarded hardcoded `tid + 64` "
                     f"(assumes Dh == 128; OOB on Dh < 128 and truncated on Dh > 128)"
                 )
+    return errs
+
+
+def _check_cpp_layer_weight_inits(emitted_cpp: str) -> List[str]:
+    """FV-Round 14: Verify every `lw.<field>` referenced in the layer loop is initialized
+    via `layers[l].<field> = ...` in `load_weights` (eliminates null-pointer GPU faults on custom models!)."""
+    errs: List[str] = []
+    body = _extract_layer_loop_body(emitted_cpp)
+    if not body:
+        return errs
+    cpp_clean = _strip_cpp_comments(emitted_cpp)
+    body_clean = _strip_cpp_comments(body)
+    used_fields = sorted(set(re.findall(r"\blw\.([A-Za-z_][A-Za-z0-9_]*)\b", body_clean)))
+    inited_fields = set(re.findall(r"\blayers\s*\[\s*l\s*\]\s*\.([A-Za-z_][A-Za-z0-9_]*)\s*=", cpp_clean))
+    for field in used_fields:
+        if field not in inited_fields:
+            errs.append(
+                f"[CrossTargetSymbolError] Layer loop references uninitialized weight pointer `lw.{field}` "
+                f"(no `layers[l].{field} = ...` assignment in `load_weights` -> guaranteed GPU null deref!)"
+            )
+    return errs
+
+
+def _norm_dim_expr(expr: str) -> str:
+    s = re.sub(r"\s+", "", expr)
+    while s.startswith("(") and s.endswith(")"):
+        inner, end_i = _extract_balanced(s, 0, "(", ")")
+        if end_i == len(s) - 1:
+            s = inner
+        else:
+            break
+    return s
+
+
+def _check_cpp_buffer_stride_compat(emitted_cpp: str) -> List[str]:
+    """FV-Round 14: Static buffer written-width vs downstream consumer read-stride compatibility check.
+    Catches e.g. `dispatch_gemm(..., CFG_D, CFG_D, ..., act_ssa_0)` fed into `silu_mul(..., CFG_I)`!"""
+    errs: List[str] = []
+    body = _extract_layer_loop_body(emitted_cpp)
+    if not body:
+        return errs
+    body_clean = _strip_cpp_comments(body)
+
+    buf_width: Dict[str, str] = {
+        "act_hidden": "CFG_D",
+        "act_norm": "CFG_D",
+        "act_proj_out": "CFG_D",
+        "act_down_out": "CFG_D",
+        "act_attn_out": "CFG_HQ*CFG_DH",
+        "act_q": "CFG_HQ*CFG_DH",
+        "act_q_raw": "CFG_HQ*CFG_DH",
+        "act_k_tmp": "CFG_HK*CFG_DH",
+        "act_k_raw": "CFG_HK*CFG_DH",
+        "act_v_raw": "CFG_HK*CFG_DH",
+        "act_gate_raw": "CFG_I",
+        "act_up_raw": "CFG_I",
+        "act_silu": "CFG_I",
+        "act_gate_up": "2*CFG_I",
+        "act_qkv": "(CFG_HQ+2*CFG_HK)*CFG_DH",
+    }
+
+    call_pat = re.compile(r"\b(dispatch_gemm|hipLaunchKernelGGL)\s*\(")
+    pos = 0
+    while True:
+        m = call_pat.search(body_clean, pos)
+        if not m:
+            break
+        callee = m.group(1)
+        arg_str, close_p = _extract_balanced(body_clean, m.end() - 1, "(", ")")
+        if close_p < 0:
+            break
+        pos = close_p + 1
+        args = _split_top_level_commas(arg_str)
+
+        if callee == "dispatch_gemm" and len(args) >= 6:
+            n_w = _norm_dim_expr(args[1])
+            k_w = _norm_dim_expr(args[2])
+            a_b = args[3].strip()
+            c_b = args[5].strip()
+            if a_b in buf_width and buf_width[a_b] != k_w:
+                errs.append(
+                    f"[AffineStrideError] `dispatch_gemm` reads `{a_b}` (written width `{buf_width[a_b]}`) "
+                    f"with mismatched input K=`{k_w}`"
+                )
+            buf_width[c_b] = n_w
+        elif callee == "hipLaunchKernelGGL" and len(args) >= 6:
+            kname = args[0].strip().split("::")[-1]
+            kargs = [a.strip() for a in args[5:]]
+            if kname in ("timely_unfused_silu_mul_sep_bf16", "timely_unfused_gelu_mul_sep_bf16") and len(kargs) >= 5:
+                g_b, u_b, o_b, iw = kargs[0], kargs[1], kargs[2], _norm_dim_expr(kargs[4])
+                for sb in (g_b, u_b):
+                    if sb in buf_width and buf_width[sb] != iw:
+                        errs.append(
+                            f"[AffineStrideError] `{kname}` reads `{sb}` (written width `{buf_width[sb]}`) "
+                            f"with mismatched inter_size=`{iw}`"
+                        )
+                buf_width[o_b] = iw
+            elif kname == "timely_rms_norm_bf16" and len(kargs) >= 5:
+                x_b, o_b, dw = kargs[0], kargs[2], _norm_dim_expr(kargs[4])
+                if x_b in buf_width and buf_width[x_b] != dw:
+                    errs.append(
+                        f"[AffineStrideError] `timely_rms_norm_bf16` reads `{x_b}` (written width `{buf_width[x_b]}`) "
+                        f"with mismatched dim=`{dw}`"
+                    )
+                buf_width[o_b] = dw
+            elif kname == "timely_residual_add_bf16" and len(kargs) >= 4:
+                a_b, b_b, dw = kargs[0], kargs[1], _norm_dim_expr(kargs[3])
+                for sb in (a_b, b_b):
+                    if sb in buf_width and buf_width[sb] != dw:
+                        errs.append(
+                            f"[AffineStrideError] `timely_residual_add_bf16` reads `{sb}` (written width `{buf_width[sb]}`) "
+                            f"with mismatched dim=`{dw}`"
+                        )
+                buf_width[a_b] = dw
+            elif kname == "timely_residual_add_out_bf16" and len(kargs) >= 5:
+                a_b, b_b, o_b, dw = kargs[0], kargs[1], kargs[2], _norm_dim_expr(kargs[4])
+                for sb in (a_b, b_b):
+                    if sb in buf_width and buf_width[sb] != dw:
+                        errs.append(
+                            f"[AffineStrideError] `timely_residual_add_out_bf16` reads `{sb}` (written width `{buf_width[sb]}`) "
+                            f"with mismatched dim=`{dw}`"
+                        )
+                buf_width[o_b] = dw
     return errs
 
 
@@ -1552,12 +1685,16 @@ def validate_translation(
         if tname in ("python", "triton"):
             errors.extend(_check_python_ast_symbol_bindings(src, tname))
 
-    # 3b. FV-Round 13: Cross-target C++ `hipLaunchKernelGGL` <-> HIP `__global__` binding/arity
-    #     + unguarded hardcoded `tid + 64` (Dh=128) stride check across ALL architectures!
+    # 3b. FV-Round 13 & 14: Cross-target C++ `hipLaunchKernelGGL` <-> HIP `__global__` binding/arity,
+    #     unguarded hardcoded `tid + 64` stride check, non-null `lw.<field>` weight init gate,
+    #     and SSA buffer written-width vs consumer read-stride compatibility check!
     if emitted_hip:
         errors.extend(_check_hip_unguarded_dh128_strides(emitted_hip))
         if emitted_cpp:
             errors.extend(_check_cpp_hip_kernel_bindings(emitted_cpp, emitted_hip))
+    if host_ir.deployment_mode == "single_dense" and emitted_cpp:
+        errors.extend(_check_cpp_layer_weight_inits(emitted_cpp))
+        errors.extend(_check_cpp_buffer_stride_compat(emitted_cpp))
 
     return TranslationValidationReport(
         ok=(len(errors) == 0),

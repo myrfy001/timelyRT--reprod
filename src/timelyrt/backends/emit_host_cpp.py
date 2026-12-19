@@ -20,6 +20,7 @@ import re
 
 from timelyrt.ir.l3_host import L3HostIR
 from timelyrt.ir.l3_kernel import L3KernelIR
+from timelyrt.passes.host_kernel_coplan import infer_dense_layer_extra_specs
 
 
 def _inspect_layer_ir(host_ir: L3HostIR) -> Dict[str, Any]:
@@ -73,13 +74,17 @@ def _inspect_layer_ir(host_ir: L3HostIR) -> Dict[str, Any]:
     }
 
 
-def _emit_layer_forward_cpp(ir_info: Dict[str, Any]) -> Tuple[str, List[str], List[str]]:
+def _emit_layer_forward_cpp(
+    ir_info: Dict[str, Any],
+    mc: Optional[Dict[str, Any]] = None,
+) -> Tuple[str, List[str], List[Dict[str, Any]], bool, bool]:
     """C-1 True SSA-Driven Layer Lowering: walks L3 layer ops binding activation buffers
     by real SSA `inputs`/`outputs` symbols + liveness analysis (ZERO `seen_res1` slot hacks!).
 
-    Returns `(cpp_body, extra_act_bufs, extra_weight_fields)` so standard Qwen3 models allocate
-    0 extra buffers while mutated graphs (e.g., `residual_add(h, ffn_out)`, swapped K/V stores,
-    Parallel-Attn-FFN, 4-Norm Gemma, MLA) emit 100% SSA-faithful, non-aliasing C++20 code!
+    Returns `(cpp_body, extra_act_bufs, extra_weight_specs, effective_cross_res, has_post_norm)`
+    so standard Qwen3 models allocate 0 extra buffers while mutated graphs (e.g., `Gemma4Norm`,
+    `MLASynth`, `DualBranchMLP`, swapped K/V stores, Parallel-Attn-FFN) emit 100% SSA-faithful,
+    properly loaded/packed/prewarmed/freed C++20 code!
     """
     lines: List[str] = []
     ops = ir_info["ops"]
@@ -88,18 +93,31 @@ def _emit_layer_forward_cpp(ir_info: Dict[str, Any]) -> Tuple[str, List[str], Li
     gate_up_merged = ir_info["has_gate_up_merged"]
     cross_res = ir_info["cross_layer_res_norm"]
 
+    extra_info = infer_dense_layer_extra_specs(ops, mc or {}, layer_input=layer_input)
+    gemm_dims_by_idx: Dict[int, Tuple[str, str]] = extra_info["gemm_dims"]
+    extra_weight_specs: List[Dict[str, Any]] = list(extra_info["extra_weights"])
+    extra_weight_names = {w["name"] for w in extra_weight_specs}
+
     # Standard LayerWeights fields already declared
     std_weights = {
         "in_norm", "qkv_w", "q_w", "k_w", "v_w", "q_norm", "k_norm",
         "o_proj", "post_norm", "gate_up_w", "gate_w", "up_w", "down_proj",
     }
-    extra_weight_fields: List[str] = []
     extra_act_bufs: List[str] = []
 
-    def _w_field(w_name: str) -> str:
+    def _w_field(w_name: str, kind: str = "norm_1d", n_expr: str = "CFG_D", k_expr: str = "1") -> str:
         clean = re.sub(r"[^A-Za-z0-9_]", "_", w_name)
-        if clean not in std_weights and clean not in extra_weight_fields:
-            extra_weight_fields.append(clean)
+        if clean not in std_weights and clean not in extra_weight_names:
+            extra_weight_names.add(clean)
+            extra_weight_specs.append({
+                "name": clean,
+                "kind": kind,
+                "n_expr": n_expr,
+                "k_expr": k_expr,
+                "n_val": 0,
+                "k_val": 0,
+                "bytes": 0,
+            })
         return f"lw.{clean}"
 
     def _alloc_extra_buf(preferred: str = "") -> str:
@@ -127,9 +145,28 @@ def _emit_layer_forward_cpp(ir_info: Dict[str, Any]) -> Tuple[str, List[str], Li
     def _buf_of(sym: str, default: str = "act_hidden") -> str:
         return ssa_buf.get(sym, default)
 
+    pack_scratch_en = bool(ir_info.get("enable_scratch_packing", True))
+    # Under interval scratch packing, Region B (`act_norm`, `act_proj_out`, `act_down_out`, `act_silu`
+    # when unfused) and Region C (`act_qkv`, `act_gate_up`, `act_silu`, `act_down_out` when unfused)
+    # physically alias; check physical alias groups so multi-branch DAGs (e.g. DualBranchMLP) NEVER
+    # overwrite a live SSA tensor in `act_norm` when writing `act_down_out` or `act_silu`!
+    _region_b_aliases = {"act_norm", "act_proj_out", "act_down_out", "act_silu"}
+    _region_c_aliases = {"act_qkv", "act_gate_up", "act_silu", "act_down_out"}
+
+    def _alias_set(buf_name: str) -> Set[str]:
+        if not pack_scratch_en:
+            return {buf_name}
+        res = {buf_name}
+        if buf_name in _region_b_aliases:
+            res |= _region_b_aliases
+        if buf_name in _region_c_aliases:
+            res |= _region_c_aliases
+        return res
+
     def _buf_still_live(buf_name: str, cur_idx: int, ignore_syms: Set[str]) -> bool:
+        aliases = _alias_set(buf_name)
         for s, b in ssa_buf.items():
-            if b == buf_name and s not in ignore_syms and last_use.get(s, -1) > cur_idx:
+            if b in aliases and s not in ignore_syms and last_use.get(s, -1) > cur_idx:
                 return True
         return False
 
@@ -137,9 +174,14 @@ def _emit_layer_forward_cpp(ir_info: Dict[str, Any]) -> Tuple[str, List[str], Li
         return last_use.get(sym, -1) > cur_idx
 
     # Determine if cross_layer_res_norm is semantically valid for this SSA graph:
-    # requires ops[0] == rms_norm(layer_input) and final op == residual_add writing back into act_hidden
+    # requires ops[0] == rms_norm(layer_input) AND ops[-1] == residual_add(fuse_with_next_norm=True)!
     leading_is_in_norm = bool(ops and ops[0]["op_name"] == "rms_norm" and (ops[0].get("inputs") or [layer_input])[0] == layer_input)
-    effective_cross_res = bool(cross_res and leading_is_in_norm)
+    trailing_fuses_next_norm = bool(
+        ops
+        and ops[-1]["op_name"] == "residual_add"
+        and ops[-1].get("attrs", {}).get("fuse_with_next_norm")
+    )
+    effective_cross_res = bool(cross_res and leading_is_in_norm and trailing_fuses_next_norm)
 
     lines.append("            // --- Compile-time lowered L3 layer op sequence (True SSA-driven, ZERO runtime fusion branches!) ---")
     if leading_is_in_norm:
@@ -559,12 +601,13 @@ def _emit_layer_forward_cpp(ir_info: Dict[str, Any]) -> Tuple[str, List[str], Li
                 ssa_buf[outs[0]] = out_buf
 
         elif op.get("kind") == "compute_gemm":
-            # Generic model-agnostic linear projection (e.g., MLA kv_a_proj/k_b_proj/v_b_proj or custom layers!)
+            # FV-Round 14: Generic model-agnostic linear projection with SSA-derived (N_dim, K_dim)!
             x_buf = _buf_of(ins[0], "act_norm") if ins else "act_norm"
-            w_sym = _w_field(attrs.get("weight", name))
+            n_expr, k_expr = gemm_dims_by_idx.get(idx, ("CFG_D", "CFG_D"))
+            w_sym = _w_field(attrs.get("weight", name), kind="gemm_2d", n_expr=n_expr, k_expr=k_expr)
             out_buf = _alloc_extra_buf()
-            lines.append(f"            // L3 Generic SSA Linear: {outs} = {name}({x_buf}, {w_sym})")
-            lines.append(f"            dispatch_gemm(num_tokens, CFG_D, CFG_D, {x_buf}, {w_sym}, {out_buf});")
+            lines.append(f"            // L3 Generic SSA Linear: {outs} = {name}({x_buf}, {w_sym}) [{n_expr} x {k_expr}]")
+            lines.append(f"            dispatch_gemm(num_tokens, {n_expr}, {k_expr}, {x_buf}, {w_sym}, {out_buf});")
             if outs:
                 ssa_buf[outs[0]] = out_buf
 
@@ -662,7 +705,9 @@ def _emit_layer_forward_cpp(ir_info: Dict[str, Any]) -> Tuple[str, List[str], Li
                         sym_role[souts[0]] = "k"
 
     lines.append("            // --- End lowered L3 layer op sequence ---")
-    return "\n".join(lines), extra_act_bufs, extra_weight_fields
+    body_str = "\n".join(lines)
+    has_post_norm = bool(extra_info["has_post_norm"]) or ("lw.post_norm" in body_str)
+    return body_str, extra_act_bufs, extra_weight_specs, effective_cross_res, has_post_norm
 
 
 def emit_host_cpp(host_ir: L3HostIR, kernel_ir: Optional[L3KernelIR] = None) -> str:
@@ -688,19 +733,81 @@ def emit_host_cpp(host_ir: L3HostIR, kernel_ir: Optional[L3KernelIR] = None) -> 
     has_gate_up_merged = 1 if ir_info["has_gate_up_merged"] else 0
     has_fused_gate_up_silu = 1 if (ir_info["has_gate_up_merged"] and not ir_info["has_gelu"]) else 0
     has_qk_norm = 1 if ir_info["has_qk_norm"] else 0
-    cross_res = 1 if ir_info["cross_layer_res_norm"] else 0
     pack_scratch = 1 if ir_info["enable_scratch_packing"] else 0
-    layer_forward_cpp, extra_act_bufs, extra_weight_fields = _emit_layer_forward_cpp(ir_info)
-    extra_weight_decls = "\n".join(f"    hip_bfloat16* {w} = nullptr;" for w in extra_weight_fields)
+    layer_forward_cpp, extra_act_bufs, extra_weight_specs, effective_cross_res, has_post_norm_b = _emit_layer_forward_cpp(ir_info, mc)
+    cross_res = 1 if effective_cross_res else 0
+    has_post_norm = 1 if has_post_norm_b else 0
+    extra_weight_decls = "\n".join(f"    hip_bfloat16* {w['name']} = nullptr;" for w in extra_weight_specs)
     extra_act_decls = "\n".join(f"    hip_bfloat16* {b} = nullptr;" for b in extra_act_bufs)
     extra_act_alloc_cpp = "\n".join(
-        f"        TIMELY_HIP_CHECK(hipMalloc(&{b}, (size_t)T * std::max(CFG_D, CFG_I) * 2));"
+        f"        TIMELY_HIP_CHECK(hipMalloc(&{b}, (size_t)T * std::max({{CFG_D, CFG_I, CFG_HQ * CFG_DH, CFG_HK * CFG_DH}}) * 2));"
         for b in extra_act_bufs
+    )
+    extra_act_bytes_expr = (
+        f"(uint64_t){len(extra_act_bufs)} * (uint64_t)T * (uint64_t)std::max({{CFG_D, CFG_I, CFG_HQ * CFG_DH, CFG_HK * CFG_DH}}) * 2ULL"
+        if extra_act_bufs else "0ULL"
     )
     extra_act_free_cpp = "\n".join(
         f"        if ({b}) (void)hipFree({b});"
         for b in extra_act_bufs
     )
+
+    if extra_weight_specs:
+        load_extra_helper_cpp = '''        auto load_extra_weight = [&](const std::string& p, const std::string& wname, uint64_t expected_bytes) -> hip_bfloat16* {
+            const std::string cands[4] = {
+                p + wname + ".weight",
+                p + "self_attn." + wname + ".weight",
+                p + "mlp." + wname + ".weight",
+                p + wname,
+            };
+            for (int ci = 0; ci < 4; ++ci) {
+                if (loader.entries.count(cands[ci])) {
+                    return reinterpret_cast<hip_bfloat16*>(loader.load_to_device(cands[ci], expected_bytes));
+                }
+            }
+            throw std::runtime_error("Missing extra layer weight `" + wname + "` (tried " + cands[0] + ", " + cands[1] + ", " + cands[2] + ", " + cands[3] + ")");
+        };'''
+        ew_load_lines = []
+        ew_pack_lines = []
+        ew_prewarm_lines = []
+        ew_free_lines = []
+        for w in extra_weight_specs:
+            wn = w["name"]
+            if w["kind"] == "gemm_2d":
+                ne, ke = w["n_expr"], w["k_expr"]
+                ew_load_lines.append(
+                    f'            {{\n'
+                    f'                uint64_t eb = (uint64_t)({ne}) * (uint64_t)({ke}) * 2ULL;\n'
+                    f'                layers[l].{wn} = load_extra_weight(p, "{wn}", eb);\n'
+                    f'                weights_bytes += eb;\n'
+                    f'            }}'
+                )
+                ew_pack_lines.append(f"                pack_inplace(layers[l].{wn}, {ne}, {ke});")
+                a_pw = "act_silu" if ke == "CFG_I" else ("act_attn_out" if ke == "(CFG_HQ * CFG_DH)" else "act_norm")
+                c_pw = "act_silu" if ne == "CFG_I" else ("act_attn_out" if ne == "(CFG_HQ * CFG_DH)" else "act_proj_out")
+                ew_prewarm_lines.append(
+                    f"            blas_lt.prewarm_plan(s_compute, M, {ne}, {ke}, {a_pw}, lw0.{wn}, {c_pw}, blas);"
+                )
+            else:
+                ne = w["n_expr"]
+                ew_load_lines.append(
+                    f'            {{\n'
+                    f'                uint64_t eb = (uint64_t)({ne}) * 2ULL;\n'
+                    f'                layers[l].{wn} = load_extra_weight(p, "{wn}", eb);\n'
+                    f'                weights_bytes += eb;\n'
+                    f'            }}'
+                )
+            ew_free_lines.append(f"        if (eng->layers[l].{wn}) hipFree(eng->layers[l].{wn});")
+        extra_weights_load_cpp = "\n".join(ew_load_lines)
+        extra_weights_pack_cpp = "\n".join(ew_pack_lines)
+        extra_weights_prewarm_cpp = "\n".join(ew_prewarm_lines)
+        extra_weights_free_cpp = "\n".join(ew_free_lines)
+    else:
+        load_extra_helper_cpp = ""
+        extra_weights_load_cpp = ""
+        extra_weights_pack_cpp = ""
+        extra_weights_prewarm_cpp = ""
+        extra_weights_free_cpp = ""
 
     # Pre-loop & post-loop norm emission driven by cross_layer_res_norm
     pre_loop_norm_cpp = (
@@ -787,6 +894,7 @@ static constexpr int CFG_MERGED_QKV = {has_qkv_merged};
 static constexpr int CFG_MERGED_GATE_UP = {has_gate_up_merged};
 static constexpr int CFG_FUSED_GATE_UP_SILU = {has_fused_gate_up_silu};
 static constexpr int CFG_HAS_QK_NORM = {has_qk_norm};
+static constexpr int CFG_HAS_POST_NORM = {has_post_norm};
 static constexpr int CFG_PACK_SCRATCH = {pack_scratch};
 static constexpr int CFG_STOP_WIN = 16;
 
@@ -1438,6 +1546,7 @@ struct TimelyEngineHandle {{
 
         bool can_pack_all = ((CFG_D % 32) == 0) && ((CFG_I % 32) == 0) &&
                             (((CFG_HQ * CFG_DH) % 32) == 0) && (((CFG_HK * CFG_DH) % 16) == 0);
+{load_extra_helper_cpp}
         for (int l = 0; l < CFG_L; ++l) {{
             std::string p = "model.layers." + std::to_string(l) + ".";
             layers[l].in_norm = reinterpret_cast<hip_bfloat16*>(
@@ -1471,9 +1580,11 @@ struct TimelyEngineHandle {{
                 loader.load_to_device(p + "self_attn.o_proj.weight", o_b));
             weights_bytes += o_b;
 
-            layers[l].post_norm = reinterpret_cast<hip_bfloat16*>(
-                loader.load_to_device(p + "post_attention_layernorm.weight", (uint64_t)CFG_D * 2));
-            weights_bytes += (uint64_t)CFG_D * 2;
+            if (CFG_HAS_POST_NORM) {{
+                layers[l].post_norm = reinterpret_cast<hip_bfloat16*>(
+                    loader.load_to_device(p + "post_attention_layernorm.weight", (uint64_t)CFG_D * 2));
+                weights_bytes += (uint64_t)CFG_D * 2;
+            }}
 
             if (CFG_MERGED_GATE_UP) {{
                 uint64_t gu_b = 0;
@@ -1496,6 +1607,7 @@ struct TimelyEngineHandle {{
             layers[l].down_proj = reinterpret_cast<hip_bfloat16*>(
                 loader.load_to_device(p + "mlp.down_proj.weight", dn_b));
             weights_bytes += dn_b;
+{extra_weights_load_cpp}
         }}
         // Route-B gfx928 Optimization: In-place pack linear weights into [N/16, K/32, 64_lanes, 8_bf16]
         // for 1,024-byte coalesced MMAC GEMMs (ZERO permanent extra HBM for non-tied weights!)
@@ -1532,6 +1644,7 @@ struct TimelyEngineHandle {{
                     pack_inplace(layers[l].up_w, CFG_I, CFG_D);
                 }}
                 pack_inplace(layers[l].down_proj, CFG_D, CFG_I);
+{extra_weights_pack_cpp}
             }}
             if (!CFG_TIED_EMBED && w_lm_head != w_embed && (CFG_V % 16) == 0) {{
                 pack_inplace(w_lm_head, CFG_V, CFG_D);
@@ -1693,7 +1806,7 @@ struct TimelyEngineHandle {{
         TIMELY_HIP_CHECK(hipMalloc(&d_block_tables[1], block_tables_bytes));
 
         flash_sc.init(CFG_HQ, CFG_HK, CFG_DH);
-        working_mem_bytes = scratch_bytes + splitk_scratch_bytes + flash_sc.total_bytes + blas_lt.workspace_bytes +
+        working_mem_bytes = scratch_bytes + ({extra_act_bytes_expr}) + splitk_scratch_bytes + flash_sc.total_bytes + blas_lt.workspace_bytes +
                             (uint64_t)ring_slots * (mb + max_reqs * 8) + 2 * block_tables_bytes;
 
         size_t free_after_work = 0, tot_mem2 = 0;
@@ -1765,6 +1878,7 @@ struct TimelyEngineHandle {{
                 blas_lt.prewarm_plan(s_compute, M, CFG_I, CFG_D, act_norm, lw0.gate_w, act_gate_raw, blas);
             }}
             blas_lt.prewarm_plan(s_compute, M, CFG_D, CFG_I, act_silu, lw0.down_proj, act_down_out, blas);
+{extra_weights_prewarm_cpp}
         }};
         for (int m = 2; m <= std::min(32, chunk_size); ++m) prewarm_layer_m(m);
         for (int m = 64; m <= chunk_size; m += 64) prewarm_layer_m(m);
@@ -1977,11 +2091,12 @@ void timely_engine_destroy(TimelyEngineHandle* eng) {{
         if (eng->layers[l].q_norm) hipFree(eng->layers[l].q_norm);
         if (eng->layers[l].k_norm) hipFree(eng->layers[l].k_norm);
         hipFree(eng->layers[l].o_proj);
-        hipFree(eng->layers[l].post_norm);
+        if (eng->layers[l].post_norm) hipFree(eng->layers[l].post_norm);
         if (eng->layers[l].gate_up_w) hipFree(eng->layers[l].gate_up_w);
         if (eng->layers[l].gate_w) hipFree(eng->layers[l].gate_w);
         if (eng->layers[l].up_w) hipFree(eng->layers[l].up_w);
         hipFree(eng->layers[l].down_proj);
+{extra_weights_free_cpp}
     }}
     hipFree(eng->d_scratch);
     if (eng->d_splitk_part_o) hipFree(eng->d_splitk_part_o);

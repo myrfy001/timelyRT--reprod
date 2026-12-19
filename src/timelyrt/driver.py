@@ -83,8 +83,10 @@ def _emit_separate_kernel_bridge(hip_src: str) -> Tuple[str, str]:
     # (e.g., `// (exp(-exp(A_log)))`) never truncate parameter parsing!
     src_nocomment = re.sub(r"/\*.*?\*/", "", hip_src, flags=re.S)
     src_nocomment = re.sub(r"//[^\n]*", "", src_nocomment)
-    # Match every non-template `__global__ void <name>(<params>)`
-    pat = re.compile(r"(?m)^__global__\s+void\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)")
+    # Match every non-template `__global__ [__launch_bounds__(...)] void <name>(<params>)`
+    pat = re.compile(
+        r"(?m)^\s*__global__\s+(?:__launch_bounds__\s*\([^)]*\)\s+)?void\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)"
+    )
     for m in pat.finditer(src_nocomment):
         # Skip template kernels (preceded by `template<...>` within previous 2 non-blank lines, e.g. with `__launch_bounds__`)
         prefix_lines = [ln.strip() for ln in src_nocomment[:m.start()].splitlines() if ln.strip()]

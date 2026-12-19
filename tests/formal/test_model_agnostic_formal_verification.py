@@ -1895,6 +1895,154 @@ def mla_dh_layer(h: Tile["N,D"], w, K, V_cache, *, l, r, pos):
         assert not tv_dh.ok and any("AffineStrideError" in e and "tid + 64" in e for e in tv_dh.errors), tv_dh
 
 
+def test_fv14_extra_weight_lifecycle_gemm_dims_and_launch_bounds() -> None:
+    """FV-Round 14:
+    1. Non-Qwen extra weights (`Gemma4Norm`, `MLASynth`, `DualBranchMLP`) are loaded in
+       `load_weights` (zero dangling nullptr), 2D GEMMs packed/prewarmed (1D norms NEVER packed),
+       freed in `destroy`, and accounted in `L2MemoryPlan.weights_bytes` & `working_mem_bytes`.
+    2. Generic `compute_gemm` derives exact `(N_dim, K_dim)` (`CFG_I` x `CFG_D`, `CFG_D` x `CFG_I`,
+       etc.) matching downstream `silu_mul`/`gelu_mul` & `dispatch_gemm` read strides.
+    3. `__global__ __launch_bounds__(...) void` is parsed by both `_emit_separate_kernel_bridge`
+       and `translation_validator` (positive + unguarded `tid + 64` negative control).
+    4. Negative controls: missing `layers[l].<w> =` init -> `[CrossTargetSymbolError]`;
+       buffer written-width mismatch -> `[AffineStrideError]`.
+    """
+    from timelyrt.driver import _emit_separate_kernel_bridge
+    from timelyrt.semantics.translation_validator import validate_translation
+
+    gemma_spec = """
+import timely
+from timely import Tile, dense, paged, singleton
+
+MODEL_NAME = "Gemma4Norm-4L"
+L, D, I, V, Hq, Hk, Dh = 4, 512, 1024, 4096, 4, 2, 128
+R, S = 16, 1024
+K = timely.State((L, R, S, Hk, Dh), (dense, singleton, paged(16), dense, dense))
+V_cache = timely.State((L, R, S, Hk, Dh), (dense, singleton, paged(16), dense, dense))
+
+@timely.func
+def gemma_layer(h: Tile["N,D"], w, K, V_cache, *, l, r, pos):
+    h_n = timely.rms_norm(h, w.in_norm)
+    q, k, v = timely.proj_rope(h_n, w, pos)
+    timely.store(K[l, r, pos:pos+N], k)
+    timely.store(V_cache[l, r, pos:pos+N], v)
+    a = timely.attn(q, timely.load(K[l, r, :pos+N]), timely.load(V_cache[l, r, :pos+N]))
+    a_n = timely.rms_norm(timely.linear(a, w.o_proj), w.post_attn_norm)
+    h_mid = timely.residual_add(h, a_n)
+    ffn_in = timely.rms_norm(h_mid, w.pre_ffn_norm)
+    g = timely.linear(ffn_in, w.gate_proj)
+    u = timely.linear(ffn_in, w.up_proj)
+    ffn_out = timely.rms_norm(timely.linear(timely.gelu_mul(g, u), w.down_proj), w.post_ffn_norm)
+    return timely.residual_add(h_mid, ffn_out)
+"""
+
+    dual_mlp_spec = """
+import timely
+from timely import Tile, dense, paged, singleton
+
+MODEL_NAME = "DualBranchMLP-4L"
+L, D, I, V, Hq, Hk, Dh = 4, 1024, 2816, 4096, 8, 4, 128
+R, S = 16, 1024
+K = timely.State((L, R, S, Hk, Dh), (dense, singleton, paged(16), dense, dense))
+V_cache = timely.State((L, R, S, Hk, Dh), (dense, singleton, paged(16), dense, dense))
+
+@timely.func
+def dual_mlp_layer(h: Tile["N,D"], w, K, V_cache, *, l, r, pos):
+    h_n = timely.rms_norm(h, w.in_norm)
+    q = timely.linear(h_n, w.q_proj)
+    k = timely.linear(h_n, w.k_proj)
+    v = timely.linear(h_n, w.v_proj)
+    q, k = timely.rope(q, k, pos)
+    timely.store(K[l, r, pos:pos+N], k)
+    timely.store(V_cache[l, r, pos:pos+N], v)
+    a = timely.attn(q, timely.load(K[l, r, :pos+N]), timely.load(V_cache[l, r, :pos+N]))
+    h_mid = timely.residual_add(h, timely.linear(a, w.o_proj))
+    h2 = timely.rms_norm(h_mid, w.post_norm)
+    g1 = timely.linear(h2, w.gate_proj)
+    u1 = timely.linear(h2, w.up_proj)
+    y1 = timely.linear(timely.silu_mul(g1, u1), w.down_proj)
+    a2 = timely.linear(h2, w.aux_gate_proj)
+    b2 = timely.linear(h2, w.aux_up_proj)
+    y2 = timely.linear(timely.silu_mul(a2, b2), w.aux_down_proj)
+    return timely.residual_add(timely.residual_add(h_mid, y1), y2)
+"""
+
+    cb_flow = Path("src/specs/flows/continuous_batch.py")
+    hw_1x = Path("src/specs/hardware/k500sm_1x.py")
+
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+
+        # 1. Gemma4Norm: 1D norm extra weights loaded & freed, NEVER packed, CFG_HAS_POST_NORM = 0
+        f_g = td_p / "gemma.py"
+        f_g.write_text(gemma_spec, encoding="utf-8")
+        r_g = compile_specs([f_g, cb_flow, hw_1x], td_p / "o_g", module_name="fv14_gemma", validate_ir=True)
+        assert r_g.ok, f"Gemma4Norm failed: {r_g.errors}"
+        g_cpp = Path(r_g.emitted_files["host_cpp"]).read_text(encoding="utf-8")
+        assert "CFG_HAS_POST_NORM = 0;" in g_cpp
+        for wn in ("post_attn_norm", "pre_ffn_norm", "post_ffn_norm"):
+            assert f'layers[l].{wn} = load_extra_weight(p, "{wn}"' in g_cpp
+            assert f"pack_inplace(layers[l].{wn}" not in g_cpp, f"1D norm {wn} must NEVER be 2D MMAC packed!"
+            assert f"hipFree(eng->layers[l].{wn})" in g_cpp
+
+        # 2. DualBranchMLP (D=1024, I=2816): 2D GEMMs get exact (CFG_I, CFG_D) / (CFG_D, CFG_I),
+        #    loaded, packed, prewarmed, freed, and accounted in L2MemoryPlan!
+        f_d = td_p / "dual_mlp.py"
+        f_d.write_text(dual_mlp_spec, encoding="utf-8")
+        r_d = compile_specs([f_d, cb_flow, hw_1x], td_p / "o_d", module_name="fv14_dual_mlp", validate_ir=True)
+        assert r_d.ok, f"DualBranchMLP failed: {r_d.errors}"
+        d_cpp = Path(r_d.emitted_files["host_cpp"]).read_text(encoding="utf-8")
+        d_hip = Path(r_d.emitted_files["kernel_hip"]).read_text(encoding="utf-8")
+        assert "dispatch_gemm(num_tokens, CFG_I, CFG_D, act_norm, lw.aux_gate_proj," in d_cpp
+        assert "dispatch_gemm(num_tokens, CFG_I, CFG_D, act_norm, lw.aux_up_proj," in d_cpp
+        assert "dispatch_gemm(num_tokens, CFG_D, CFG_I, act_silu, lw.aux_down_proj," in d_cpp
+        assert "act_down_extra" in d_cpp, "DualBranchMLP must avoid Region-B aliasing between act_down_out and live act_norm!"
+        assert "pack_inplace(layers[l].aux_gate_proj, CFG_I, CFG_D);" in d_cpp
+        assert "pack_inplace(layers[l].aux_up_proj, CFG_I, CFG_D);" in d_cpp
+        assert "pack_inplace(layers[l].aux_down_proj, CFG_D, CFG_I);" in d_cpp
+        assert "prewarm_plan(s_compute, M, CFG_I, CFG_D, act_norm, lw0.aux_gate_proj" in d_cpp
+        assert "prewarm_plan(s_compute, M, CFG_D, CFG_I, act_silu, lw0.aux_down_proj" in d_cpp
+        assert "hipFree(eng->layers[l].aux_gate_proj)" in d_cpp
+
+        # Verify L2MemoryPlan accounts for the 3 extra 2D GEMM weights (3 * 4 * 1024 * 2816 * 2 B)
+        l1_d = parse_files([f_d, cb_flow, hw_1x], module_name="neg_fv14")
+        l2_d, hir_d, _, _ = run_optimization_pipeline(l1_d, check_module(l1_d))
+        assert any(b.startswith("act_ssa_extra_") for b in l2_d.buffers), "L2MemoryPlan missed extra SSA scratch buffers"
+
+        # 3. Negative controls: missing `layers[l].aux_gate_proj =` init -> [CrossTargetSymbolError]
+        tv_null = validate_translation(
+            l1_d, l2_d, hir_d,
+            emitted_cpp=d_cpp.replace("layers[l].aux_gate_proj = ", "// dropped_init_aux_gate = ", 1),
+            emitted_hip=d_hip,
+        )
+        assert not tv_null.ok and any("CrossTargetSymbolError" in e and "lw.aux_gate_proj" in e for e in tv_null.errors), tv_null
+
+        # 4. Negative control: mismatched written width CFG_D fed into silu_mul(..., CFG_I) -> [AffineStrideError]
+        tv_stride = validate_translation(
+            l1_d, l2_d, hir_d,
+            emitted_cpp=d_cpp.replace(
+                "dispatch_gemm(num_tokens, CFG_I, CFG_D, act_norm, lw.aux_gate_proj,",
+                "dispatch_gemm(num_tokens, CFG_D, CFG_D, act_norm, lw.aux_gate_proj,",
+                1,
+            ),
+            emitted_hip=d_hip,
+        )
+        assert not tv_stride.ok and any("AffineStrideError" in e and "CFG_I" in e for e in tv_stride.errors), tv_stride
+
+        # 5. `__global__ __launch_bounds__(256) void` bridge + validator positive & negative controls
+        lb_hip_ok = (
+            "namespace timelyrt_kernels {\n"
+            "  __global__ __launch_bounds__(256, 2) void custom_lb_ok(hip_bfloat16* p, int n) { int i = threadIdx.x; if (i < n) p[i] = p[i]; }\n"
+            "}\n"
+        )
+        tu_lb, api_lb = _emit_separate_kernel_bridge(lb_hip_ok)
+        assert "timely_launch_custom_lb_ok" in tu_lb and "timely_launch_custom_lb_ok" in api_lb
+        bad_lb_hip = d_hip + "\n  __global__ __launch_bounds__(256) void bad_lb_dh(hip_bfloat16* p, int Dh) { int tid = threadIdx.x; p[tid + 64] = p[tid]; }\n"
+        tv_lb = validate_translation(l1_d, l2_d, hir_d, emitted_cpp=d_cpp, emitted_hip=bad_lb_hip)
+        assert not tv_lb.ok and any("AffineStrideError" in e and "bad_lb_dh" in e for e in tv_lb.errors), tv_lb
+
+
+
 
 
 

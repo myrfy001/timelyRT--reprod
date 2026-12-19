@@ -13,12 +13,219 @@ Combines backend `describe()` resource queries with `timely.State` per-axis form
 
 from __future__ import annotations
 
-from typing import Dict, List, Tuple
+import re
+from typing import Any, Dict, List, Sequence, Tuple
 
 from timely.formats import PagedFormat, RingFormat, SingletonFormat
 from timelyrt.backends.descriptor import describe_backend
 from timelyrt.ir.l2_unified import L2Buffer, L2MemoryPlan, L2Module
 from timelyrt.semantics.translation_validator import derive_deployment_placement
+
+_STD_LAYER_WEIGHTS = {
+    "in_norm", "qkv_w", "q_w", "k_w", "v_w", "q_norm", "k_norm",
+    "o_proj", "post_norm", "gate_up_w", "gate_w", "up_w", "down_proj",
+}
+
+
+def _eval_dim_expr(expr: str, mc: Dict[str, Any]) -> int:
+    D = int(mc.get("D", 4096))
+    I = int(mc.get("I", 12288))
+    Hq = int(mc.get("Hq", 32))
+    Hk = int(mc.get("Hk", 8))
+    Dh = int(mc.get("Dh", 128))
+    if expr == "CFG_D":
+        return D
+    if expr == "CFG_I":
+        return I
+    if expr == "(CFG_HQ * CFG_DH)":
+        return Hq * Dh
+    if expr == "(CFG_HK * CFG_DH)":
+        return Hk * Dh
+    if expr == "CFG_DH":
+        return Dh
+    return D
+
+
+def infer_dense_layer_extra_specs(
+    ops: Sequence[Any],
+    mc: Dict[str, Any],
+    *,
+    layer_input: str = "h",
+) -> Dict[str, Any]:
+    """FV-Round 14: Model-agnostic SSA derivation of generic `compute_gemm` `(N, K)` dims,
+    extra 1D norm / 2D GEMM layer weights, `has_post_norm`, and extra weight/scratch sizing.
+
+    Shared by `host_kernel_coplan.py`, `emit_host_cpp.py`, and `translation_validator.py`
+    so L2 memory planning, C++20 codegen/packing/prewarming, and formal validation agree exactly.
+    """
+    def _norm_op(o: Any) -> Dict[str, Any]:
+        if isinstance(o, dict):
+            return {
+                "op_name": o.get("op_name", ""),
+                "kind": o.get("kind", ""),
+                "inputs": list(o.get("inputs", [])),
+                "outputs": list(o.get("outputs", [])),
+                "attrs": dict(o.get("attrs", {})),
+                "fused_ops": list(o.get("fused_ops", [])),
+            }
+        return {
+            "op_name": o.op_name,
+            "kind": o.kind,
+            "inputs": list(o.inputs),
+            "outputs": list(o.outputs),
+            "attrs": dict(o.attrs),
+            "fused_ops": list(o.fused_ops),
+        }
+
+    norm_ops = [_norm_op(o) for o in ops]
+
+    consumers_of: Dict[str, List[Tuple[str, int]]] = {}
+    for op in norm_ops:
+        subs = op["attrs"].get("sub_ops", [])
+        if subs:
+            for sub in subs:
+                sname = sub.get("op_name", "")
+                for ai, sym in enumerate(sub.get("inputs", [])):
+                    consumers_of.setdefault(sym, []).append((sname, ai))
+        else:
+            oname = op["op_name"]
+            for ai, sym in enumerate(op["inputs"]):
+                consumers_of.setdefault(sym, []).append((oname, ai))
+
+    sym_dim: Dict[str, str] = {layer_input: "CFG_D"}
+    gemm_dims: Dict[int, Tuple[str, str]] = {}
+    extra_weights_by_name: Dict[str, Dict[str, Any]] = {}
+    has_post_norm = False
+    dtype_bytes = 2
+
+    def _reg_weight(w_raw: str, kind: str, n_expr: str, k_expr: str) -> None:
+        nonlocal has_post_norm
+        clean = re.sub(r"[^A-Za-z0-9_]", "_", w_raw)
+        if clean == "post_norm":
+            has_post_norm = True
+            return
+        if clean in _STD_LAYER_WEIGHTS:
+            return
+        n_val = _eval_dim_expr(n_expr, mc)
+        k_val = _eval_dim_expr(k_expr, mc) if kind == "gemm_2d" else 1
+        nbytes = n_val * k_val * dtype_bytes
+        if clean not in extra_weights_by_name:
+            extra_weights_by_name[clean] = {
+                "name": clean,
+                "kind": kind,
+                "n_expr": n_expr,
+                "k_expr": k_expr,
+                "n_val": n_val,
+                "k_val": k_val,
+                "bytes": nbytes,
+            }
+
+    known_gemms = {
+        "qkv_proj", "q_proj", "k_proj", "v_proj", "o_proj",
+        "gate_up_proj", "gate_proj", "up_proj", "down_proj",
+    }
+
+    for idx, op in enumerate(norm_ops):
+        name = op["op_name"]
+        kind = op["kind"]
+        ins = op["inputs"]
+        outs = op["outputs"]
+        attrs = op["attrs"]
+        subs = attrs.get("sub_ops", [])
+
+        if subs:
+            for sub in subs:
+                sname = sub.get("op_name", "")
+                sins = sub.get("inputs", [])
+                souts = sub.get("outputs", [])
+                sattrs = sub.get("attrs", {})
+                if sname == "rms_norm":
+                    in_d = sym_dim.get(sins[0], "CFG_D") if sins else "CFG_D"
+                    _reg_weight(str(sattrs.get("weight", "post_norm")), "norm_1d", in_d, "1")
+                    if souts:
+                        sym_dim[souts[0]] = in_d
+                elif sname == "residual_add":
+                    if souts:
+                        sym_dim[souts[0]] = "CFG_D"
+                elif sname == "q_norm" and souts:
+                    sym_dim[souts[0]] = "(CFG_HQ * CFG_DH)"
+                elif sname == "k_norm" and souts:
+                    sym_dim[souts[0]] = "(CFG_HK * CFG_DH)"
+                elif sname == "rope":
+                    if len(souts) >= 1:
+                        sym_dim[souts[0]] = "(CFG_HQ * CFG_DH)"
+                    if len(souts) >= 2:
+                        sym_dim[souts[1]] = "(CFG_HK * CFG_DH)"
+            continue
+
+        if name == "rms_norm":
+            in_d = sym_dim.get(ins[0], "CFG_D") if ins else "CFG_D"
+            _reg_weight(str(attrs.get("weight", "in_norm" if idx == 0 else "post_norm")), "norm_1d", in_d, "1")
+            if outs:
+                sym_dim[outs[0]] = in_d
+        elif name == "qkv_proj":
+            if len(outs) >= 1:
+                sym_dim[outs[0]] = "(CFG_HQ * CFG_DH)"
+            if len(outs) >= 2:
+                sym_dim[outs[1]] = "(CFG_HK * CFG_DH)"
+            if len(outs) >= 3:
+                sym_dim[outs[2]] = "(CFG_HK * CFG_DH)"
+        elif name == "q_proj":
+            if outs:
+                sym_dim[outs[0]] = "(CFG_HQ * CFG_DH)"
+        elif name in ("k_proj", "v_proj"):
+            if outs:
+                sym_dim[outs[0]] = "(CFG_HK * CFG_DH)"
+        elif name == "q_norm":
+            if outs:
+                sym_dim[outs[0]] = "(CFG_HQ * CFG_DH)"
+        elif name == "k_norm":
+            if outs:
+                sym_dim[outs[0]] = "(CFG_HK * CFG_DH)"
+        elif name == "rope":
+            if len(outs) >= 1:
+                sym_dim[outs[0]] = "(CFG_HQ * CFG_DH)"
+            if len(outs) >= 2:
+                sym_dim[outs[1]] = "(CFG_HK * CFG_DH)"
+        elif name == "paged_attn":
+            if outs:
+                sym_dim[outs[0]] = "(CFG_HQ * CFG_DH)"
+        elif name in ("o_proj", "down_proj", "residual_add"):
+            if outs:
+                sym_dim[outs[0]] = "CFG_D"
+        elif name == "gate_up_proj":
+            for o in outs:
+                sym_dim[o] = "CFG_I"
+        elif name in ("gate_proj", "up_proj", "silu_mul", "gelu_mul"):
+            if outs:
+                sym_dim[outs[0]] = "CFG_I"
+        elif kind == "compute_gemm" and name not in known_gemms:
+            k_expr = sym_dim.get(ins[0], "CFG_D") if ins else "CFG_D"
+            out_sym = outs[0] if outs else ""
+            cons = consumers_of.get(out_sym, [])
+            if any(cn in ("silu_mul", "gelu_mul", "down_proj") for cn, _ in cons):
+                n_expr = "CFG_I"
+            elif any(cn == "q_norm" or (cn in ("rope", "paged_attn") and ci == 0) for cn, ci in cons):
+                n_expr = "(CFG_HQ * CFG_DH)"
+            elif any(cn in ("k_norm", "k_store", "v_store") or (cn == "rope" and ci == 1) for cn, ci in cons):
+                n_expr = "(CFG_HK * CFG_DH)"
+            else:
+                n_expr = "CFG_D"
+            gemm_dims[idx] = (n_expr, k_expr)
+            _reg_weight(str(attrs.get("weight", name)), "gemm_2d", n_expr, k_expr)
+            if out_sym:
+                sym_dim[out_sym] = n_expr
+
+    extra_weights = list(extra_weights_by_name.values())
+    extra_bytes_per_layer = sum(w["bytes"] for w in extra_weights)
+    extra_act_hint = sum(1 for w in extra_weights if w["kind"] == "gemm_2d")
+    return {
+        "gemm_dims": gemm_dims,
+        "extra_weights": extra_weights,
+        "has_post_norm": has_post_norm or (not norm_ops),
+        "extra_weights_bytes_per_layer": extra_bytes_per_layer,
+        "extra_act_count_hint": extra_act_hint,
+    }
 
 
 def _pack_scratch_intervals(buffers: List[L2Buffer]) -> Tuple[int, int]:
@@ -111,7 +318,10 @@ def run_host_kernel_coplan(l2: L2Module, *, hbm_cap_bytes: int | None = None) ->
         embed_w = 2 * V * D * dtype_bytes
         weights_bytes = full_w + lin_w + embed_w
     else:
+        layer0_ops_w = l2.layer_blocks[0].ops if l2.layer_blocks else []
+        extra_spec = infer_dense_layer_extra_specs(layer0_ops_w, c)
         layer_w = (D * (Hq + 2 * Hk) * Dh // tp + (Hq * Dh // tp) * D + 3 * D * (I // tp)) * dtype_bytes
+        layer_w += extra_spec["extra_weights_bytes_per_layer"]
         tied = bool(c.get("TIED_EMBEDDINGS", False))
         embed_w = (1 if tied else 2) * V * D * dtype_bytes
         weights_bytes = L * layer_w + embed_w
@@ -147,6 +357,21 @@ def run_host_kernel_coplan(l2: L2Module, *, hbm_cap_bytes: int | None = None) ->
             L2Buffer("act_gate_up", "bf16", max_toks * 2 * (I // tp) * dtype_bytes, "hbm_scratch", 1, birth_phase=7, death_phase=9),
             L2Buffer("act_silu", "bf16", max_toks * (I // tp) * dtype_bytes, "hbm_scratch", 1, birth_phase=8, death_phase=10),
         ])
+    if model_arch not in ("qwen3_moe", "qwen35_hybrid"):
+        extra_act_cnt = int(infer_dense_layer_extra_specs(layer0_ops, c)["extra_act_count_hint"])
+        max_extra_dim = max(D, I, Hq * Dh, Hk * Dh)
+        for ek in range(extra_act_cnt):
+            scratch_bufs.append(
+                L2Buffer(
+                    f"act_ssa_extra_{ek}",
+                    "bf16",
+                    max_toks * max_extra_dim * dtype_bytes,
+                    "hbm_scratch",
+                    1,
+                    birth_phase=1,
+                    death_phase=10,
+                )
+            )
     scratch_bufs.append(
         L2Buffer("act_logits", "bf16", int(c.get("R", 64)) * V * dtype_bytes, "hbm_scratch", 1, birth_phase=10, death_phase=12)
     )
