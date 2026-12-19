@@ -37,6 +37,7 @@ def emit_hip_kernels(kernel_ir: L3KernelIR, host_ir: Optional[L3HostIR] = None) 
     region_summary = ", ".join(r.kernel_name for r in kernel_ir.regions)
 
     is_multi_dcu = bool(host_ir is not None and host_ir.deployment_mode in ("tp_overlap", "pd_stream"))
+    is_moe = bool(host_ir is not None and host_ir.model_arch == "qwen3_moe")
     multi_ops = [op for blk_ir in host_ir.layer_blocks for op in blk_ir.get("ops", [])] if host_ir is not None else []
     multi_atoms = ({op["op_name"] for op in multi_ops} | {f for op in multi_ops for f in op.get("fused_ops", [])})
     multi_has_qknorm = ("q_norm" in multi_atoms) or ("k_norm" in multi_atoms) or (not multi_ops)
@@ -44,28 +45,34 @@ def emit_hip_kernels(kernel_ir: L3KernelIR, host_ir: Optional[L3HostIR] = None) 
     has_fused_qk_rope_kv = any(
         ("q_norm" in r.fused_ops and "rope" in r.fused_ops and "k_store" in r.fused_ops)
         for r in kernel_ir.regions
-    ) or (is_multi_dcu and multi_has_qknorm)
+    ) or ((is_multi_dcu or is_moe) and multi_has_qknorm)
     has_fused_rope_kv_no_qknorm = any(
         ("q_norm" not in r.fused_ops and "rope" in r.fused_ops and "k_store" in r.fused_ops)
         for r in kernel_ir.regions
-    ) or (is_multi_dcu and not multi_has_qknorm)
+    ) or ((is_multi_dcu or is_moe) and not multi_has_qknorm)
     qkv_merged = "qkv_proj" in merged_names
     gate_up_merged = "gate_up_proj" in merged_names
     has_nonstandard_kv_store = False
-    for op in multi_ops:
-        subs = op.get("attrs", {}).get("sub_ops", [])
-        if subs:
-            st_srcs = [s.get("inputs", [""])[0] for s in subs if s.get("op_name") in ("k_store", "v_store")]
-            if st_srcs and (len(st_srcs) != 2 or len(set(st_srcs)) != 2):
-                has_nonstandard_kv_store = True
-                break
+    if multi_ops:
+        from timelyrt.passes.host_kernel_coplan import inspect_ssa_edges
+        ssa_e = inspect_ssa_edges(multi_ops)
+        if ssa_e["kv_mode"] in ("dup_k", "dup_v"):
+            has_nonstandard_kv_store = True
+    if not has_nonstandard_kv_store:
+        for op in multi_ops:
+            subs = op.get("attrs", {}).get("sub_ops", [])
+            if subs:
+                st_srcs = [s.get("inputs", [""])[0] for s in subs if s.get("op_name") in ("k_store", "v_store")]
+                if st_srcs and (len(st_srcs) != 2 or len(set(st_srcs)) != 2):
+                    has_nonstandard_kv_store = True
+                    break
     has_unfused_qk_rope = (not qkv_merged) or has_nonstandard_kv_store or any(
         r.kernel_name in ("q_norm", "k_norm", "rope", "k_store", "v_store")
         or (len(r.fused_ops) == 1 and r.fused_ops[0] in ("q_norm", "k_norm", "rope", "k_store", "v_store"))
         or ("q_norm" in r.fused_ops and "k_store" not in r.fused_ops)
         for r in kernel_ir.regions
     )
-    has_unfused_residual = any(
+    has_unfused_residual = is_moe or any(
         (
             r.kernel_name == "residual_add"
             or r.fused_ops == ("residual_add",)
@@ -77,7 +84,8 @@ def emit_hip_kernels(kernel_ir: L3KernelIR, host_ir: Optional[L3HostIR] = None) 
         for r in kernel_ir.regions
     )
     has_fused_res_norm = (
-        any("residual_add" in r.fused_ops and "rms_norm" in r.fused_ops for r in kernel_ir.regions)
+        is_moe
+        or any("residual_add" in r.fused_ops and "rms_norm" in r.fused_ops for r in kernel_ir.regions)
         or (not has_unfused_residual)
     )
     has_silu = ("op:silu_mul" in rset) or ("silu_mul" in rset)

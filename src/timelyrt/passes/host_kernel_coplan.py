@@ -51,6 +51,7 @@ def infer_dense_layer_extra_specs(
     mc: Dict[str, Any],
     *,
     layer_input: str = "h",
+    tp: int = 1,
 ) -> Dict[str, Any]:
     """FV-Round 14: Model-agnostic SSA derivation of generic `compute_gemm` `(N, K)` dims,
     extra 1D norm / 2D GEMM layer weights, `has_post_norm`, and extra weight/scratch sizing.
@@ -98,6 +99,8 @@ def infer_dense_layer_extra_specs(
     has_post_norm = False
     dtype_bytes = 2
 
+    tp_div = max(1, int(tp))
+
     def _reg_weight(w_raw: str, kind: str, n_expr: str, k_expr: str) -> None:
         nonlocal has_post_norm
         clean = re.sub(r"[^A-Za-z0-9_]", "_", w_raw)
@@ -108,7 +111,8 @@ def infer_dense_layer_extra_specs(
             return
         n_val = _eval_dim_expr(n_expr, mc)
         k_val = _eval_dim_expr(k_expr, mc) if kind == "gemm_2d" else 1
-        nbytes = n_val * k_val * dtype_bytes
+        # 1D RMSNorm vectors are replicated on every TP rank; 2D extra GEMMs are sharded across TP
+        nbytes = (n_val * k_val * dtype_bytes) if kind == "norm_1d" else ((n_val * k_val * dtype_bytes) // tp_div)
         if clean not in extra_weights_by_name:
             extra_weights_by_name[clean] = {
                 "name": clean,
@@ -228,6 +232,234 @@ def infer_dense_layer_extra_specs(
     }
 
 
+def inspect_ssa_edges(
+    ops: Sequence[Any],
+    *,
+    layer_input: str = "h",
+) -> Dict[str, Any]:
+    """FV-Round 15: Model-agnostic SSA edge inspector shared by TP, 1P1D, MoE, and Hybrid backends.
+
+    Flattens fused sub-ops and recovers exact SSA dataflow edges:
+      - `kv_mode`: `"normal"` (K<-k, V<-v), `"swap"` (K<-v, V<-k), `"dup_k"` (K<-k, V<-k), `"dup_v"` (K<-v, V<-v)
+      - `attn_k_src` / `attn_v_src`: `"k"` or `"v"` cache pointer read by `paged_attn`
+      - `res2_reads_orig_h`: True when the second `residual_add` consumes original layer input `h`
+        instead of `h_mid` (requires out-of-place `act_res_mid` so `act_hidden` stays preserved!)
+      - `post_attn_norm_w`, `pre_ffn_norm_w`, `post_ffn_norm_w`: Gemma4Norm-style 4-norm weights
+      - `act_in0_role`, `act_in1_role`: ordered operands of non-commutative `silu_mul`/`gelu_mul`
+      - `gdn_rec_state`, `gdn_conv_state`: ordered linear state names read by `gated_delta_net`
+      - `unsupported_custom_ops`: non-standard compute_gemm ops not supported by fixed-skeleton multi-DCU backends
+    """
+    atoms: List[Dict[str, Any]] = []
+    for o in ops:
+        if isinstance(o, dict):
+            attrs = dict(o.get("attrs", {}))
+            subs = attrs.get("sub_ops", [])
+            if subs:
+                for s in subs:
+                    atoms.append({
+                        "op_name": str(s.get("op_name", "")),
+                        "kind": str(s.get("kind", "")),
+                        "inputs": list(s.get("inputs", [])),
+                        "outputs": list(s.get("outputs", [])),
+                        "attrs": dict(s.get("attrs", {})),
+                    })
+            else:
+                atoms.append({
+                    "op_name": str(o.get("op_name", "")),
+                    "kind": str(o.get("kind", "")),
+                    "inputs": list(o.get("inputs", [])),
+                    "outputs": list(o.get("outputs", [])),
+                    "attrs": attrs,
+                })
+        else:
+            attrs = dict(o.attrs)
+            subs = attrs.get("sub_ops", [])
+            if subs:
+                for s in subs:
+                    atoms.append({
+                        "op_name": str(s.get("op_name", "")),
+                        "kind": str(s.get("kind", "")),
+                        "inputs": list(s.get("inputs", [])),
+                        "outputs": list(s.get("outputs", [])),
+                        "attrs": dict(s.get("attrs", {})),
+                    })
+            else:
+                atoms.append({
+                    "op_name": str(o.op_name),
+                    "kind": str(o.kind),
+                    "inputs": list(o.inputs),
+                    "outputs": list(o.outputs),
+                    "attrs": attrs,
+                })
+
+    sym_role: Dict[str, str] = {}
+    k_state_name = "K"
+    v_state_name = "V_cache"
+    k_store_role = "k"
+    v_store_role = "v"
+    attn_k_state: str | None = None
+    attn_v_state: str | None = None
+    gdn_rec_state: str | None = None
+    gdn_conv_state: str | None = None
+
+    in_norm_w = "in_norm"
+    post_attn_norm_w: str | None = None
+    pre_ffn_norm_w = "post_norm"
+    post_ffn_norm_w: str | None = None
+
+    res_ops: List[Tuple[List[str], List[str]]] = []
+    o_proj_syms: set[str] = set()
+    down_proj_syms: set[str] = set()
+    sym_to_gu: Dict[str, str] = {}
+    act_in0_role, act_in1_role = "gate", "up"
+    saw_res1 = False
+    saw_o_proj = False
+    saw_down_proj = False
+    has_qknorm = False
+    has_gelu = False
+
+    known_ops = {
+        "rms_norm", "qkv_proj", "q_proj", "k_proj", "v_proj", "q_norm", "k_norm", "qk_norm",
+        "rope", "k_store", "v_store", "paged_attn", "o_proj", "residual_add", "all_reduce",
+        "copy", "gate_up_proj", "gate_proj", "up_proj", "silu_mul", "gelu_mul", "down_proj",
+        "router", "moe_permute", "all_to_all", "moe_ffn", "moe_unpermute",
+        "gdn_in_proj", "in_proj_qkv", "in_proj_z", "in_proj_a", "in_proj_b",
+        "conv1d_ring", "gated_delta_net",
+    }
+    unsupported_custom_ops: List[str] = []
+
+    for a in atoms:
+        on = a["op_name"]
+        ins = a["inputs"]
+        outs = a["outputs"]
+        attrs = a["attrs"]
+
+        if on not in known_ops and on:
+            unsupported_custom_ops.append(on)
+
+        if on == "qkv_proj":
+            if len(outs) >= 1:
+                sym_role[outs[0]] = "q"
+            if len(outs) >= 2:
+                sym_role[outs[1]] = "k"
+            if len(outs) >= 3:
+                sym_role[outs[2]] = "v"
+        elif on == "q_proj" and outs:
+            sym_role[outs[0]] = "q"
+        elif on == "k_proj" and outs:
+            sym_role[outs[0]] = "k"
+        elif on == "v_proj" and outs:
+            sym_role[outs[0]] = "v"
+        elif on == "q_norm":
+            has_qknorm = True
+            if outs:
+                sym_role[outs[0]] = sym_role.get(ins[0], "q") if ins else "q"
+        elif on == "k_norm":
+            has_qknorm = True
+            if outs:
+                sym_role[outs[0]] = sym_role.get(ins[0], "k") if ins else "k"
+        elif on == "rope":
+            if len(outs) >= 1:
+                sym_role[outs[0]] = sym_role.get(ins[0], "q") if len(ins) >= 1 else "q"
+            if len(outs) >= 2:
+                sym_role[outs[1]] = sym_role.get(ins[1], "k") if len(ins) >= 2 else "k"
+        elif on == "k_store":
+            k_state_name = str(attrs.get("state", k_state_name))
+            if ins:
+                k_store_role = sym_role.get(ins[0], "k")
+        elif on == "v_store":
+            v_state_name = str(attrs.get("state", v_state_name))
+            if ins:
+                v_store_role = sym_role.get(ins[0], "v")
+        elif on == "paged_attn":
+            attn_k_state = attrs.get("k_state")
+            attn_v_state = attrs.get("v_state")
+        elif on == "gated_delta_net":
+            gdn_rec_state = attrs.get("rec_state")
+            gdn_conv_state = attrs.get("conv_state")
+        elif on == "o_proj":
+            saw_o_proj = True
+            if outs:
+                o_proj_syms.add(outs[0])
+        elif on == "down_proj":
+            saw_down_proj = True
+            if outs:
+                down_proj_syms.add(outs[0])
+        elif on == "all_reduce":
+            if ins and outs:
+                if ins[0] in o_proj_syms:
+                    o_proj_syms.add(outs[0])
+                if ins[0] in down_proj_syms:
+                    down_proj_syms.add(outs[0])
+        elif on == "rms_norm":
+            w_nm = re.sub(r"[^A-Za-z0-9_]", "_", str(attrs.get("weight", "post_norm")))
+            in_sym = ins[0] if ins else ""
+            if in_sym == layer_input and not saw_o_proj:
+                in_norm_w = w_nm
+            elif saw_o_proj and not saw_res1 and in_sym in o_proj_syms:
+                post_attn_norm_w = w_nm
+            elif saw_down_proj and in_sym in down_proj_syms:
+                post_ffn_norm_w = w_nm
+            elif saw_res1 and not saw_down_proj:
+                pre_ffn_norm_w = w_nm
+        elif on == "residual_add":
+            res_ops.append((ins, outs))
+            if not saw_res1:
+                saw_res1 = True
+        elif on == "gate_proj" and outs:
+            sym_to_gu[outs[0]] = "gate"
+        elif on == "up_proj" and outs:
+            sym_to_gu[outs[0]] = "up"
+        elif on == "gate_up_proj" and len(outs) >= 2:
+            sym_to_gu[outs[0]] = "gate"
+            sym_to_gu[outs[1]] = "up"
+        elif on in ("silu_mul", "gelu_mul"):
+            if on == "gelu_mul":
+                has_gelu = True
+            if len(ins) >= 2:
+                act_in0_role = sym_to_gu.get(ins[0], "gate")
+                act_in1_role = sym_to_gu.get(ins[1], "up")
+
+    if k_store_role == "k" and v_store_role == "v":
+        kv_mode = "normal"
+    elif k_store_role == "v" and v_store_role == "k":
+        kv_mode = "swap"
+    elif k_store_role == "k" and v_store_role == "k":
+        kv_mode = "dup_k"
+    else:
+        kv_mode = "dup_v"
+
+    attn_k_src = "v" if (attn_k_state and attn_k_state == v_state_name and attn_k_state != k_state_name) else "k"
+    attn_v_src = "k" if (attn_v_state and attn_v_state == k_state_name and attn_v_state != v_state_name) else "v"
+
+    res2_reads_orig_h = False
+    if len(res_ops) >= 2:
+        r1_outs = set(res_ops[0][1])
+        r2_ins = set(res_ops[1][0])
+        if layer_input in r2_ins and not (r1_outs & r2_ins):
+            res2_reads_orig_h = True
+
+    return {
+        "kv_mode": kv_mode,
+        "k_state_name": k_state_name,
+        "v_state_name": v_state_name,
+        "attn_k_src": attn_k_src,
+        "attn_v_src": attn_v_src,
+        "res2_reads_orig_h": res2_reads_orig_h,
+        "in_norm_w": in_norm_w,
+        "post_attn_norm_w": post_attn_norm_w,
+        "pre_ffn_norm_w": pre_ffn_norm_w,
+        "post_ffn_norm_w": post_ffn_norm_w,
+        "has_qknorm": has_qknorm or (not atoms),
+        "has_gelu": has_gelu,
+        "act_in0_role": act_in0_role,
+        "act_in1_role": act_in1_role,
+        "gdn_rec_state": gdn_rec_state,
+        "gdn_conv_state": gdn_conv_state,
+        "unsupported_custom_ops": unsupported_custom_ops,
+    }
+
+
 def _pack_scratch_intervals(buffers: List[L2Buffer]) -> Tuple[int, int]:
     """Linear-scan greedy interval packing over `[birth_phase, death_phase]`.
 
@@ -319,7 +551,7 @@ def run_host_kernel_coplan(l2: L2Module, *, hbm_cap_bytes: int | None = None) ->
         weights_bytes = full_w + lin_w + embed_w
     else:
         layer0_ops_w = l2.layer_blocks[0].ops if l2.layer_blocks else []
-        extra_spec = infer_dense_layer_extra_specs(layer0_ops_w, c)
+        extra_spec = infer_dense_layer_extra_specs(layer0_ops_w, c, tp=tp)
         layer_w = (D * (Hq + 2 * Hk) * Dh // tp + (Hq * Dh // tp) * D + 3 * D * (I // tp)) * dtype_bytes
         layer_w += extra_spec["extra_weights_bytes_per_layer"]
         tied = bool(c.get("TIED_EMBEDDINGS", False))

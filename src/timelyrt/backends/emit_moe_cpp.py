@@ -19,12 +19,14 @@ Mathematically complete Expert-Parallelism (EP=2) implementation:
 from __future__ import annotations
 
 from timelyrt.ir.l3_host import L3HostIR
+from timelyrt.passes.host_kernel_coplan import inspect_ssa_edges
 from timelyrt.semantics.translation_validator import derive_deployment_placement
 
 
 def _inspect_moe_ir(host_ir: L3HostIR) -> dict:
     ops = [op for blk in host_ir.layer_blocks for op in blk.get("ops", [])]
     all_atoms = {op["op_name"] for op in ops} | {f for op in ops for f in op.get("fused_ops", [])}
+    ssa = inspect_ssa_edges(ops)
     moe_num_experts = None
     moe_top_k = None
     for op in ops:
@@ -36,6 +38,11 @@ def _inspect_moe_ir(host_ir: L3HostIR) -> dict:
                 moe_top_k = int(attrs["top_k"])
     return {
         "has_gelu": ("gelu_mul" in all_atoms) or any("gelu" in a for a in all_atoms),
+        "has_qknorm": ssa["has_qknorm"],
+        "kv_mode": ssa["kv_mode"],
+        "attn_k_src": ssa["attn_k_src"],
+        "attn_v_src": ssa["attn_v_src"],
+        "res2_reads_orig_h": ssa["res2_reads_orig_h"],
         "moe_num_experts": moe_num_experts,
         "moe_top_k": moe_top_k,
     }
@@ -62,10 +69,68 @@ def emit_moe_ep2_engine_cpp(host_ir: L3HostIR) -> str:
 
     act_kernel = "timely_fused_gelu_mul_bf16" if ir["has_gelu"] else "timely_fused_silu_mul_bf16"
     use_gelu_int = 1 if ir["has_gelu"] else 0
+    rms_eps = float(mc.get("RMS_EPS", 1e-6))
+    rope_theta = float(mc.get("ROPE_THETA", 1000000.0))
+    qk_kernel = "timely_fused_qk_norm_rope_kv_store_bf16" if ir["has_qknorm"] else "timely_fused_rope_kv_store_no_qknorm_bf16"
+    qk_args = "w_q_norm, w_k_norm, " if ir["has_qknorm"] else ""
+    qk_eps = "CFG_RMS_EPS, " if ir["has_qknorm"] else ""
+    kv_mode = ir["kv_mode"]
+    if kv_mode == "normal":
+        moe_kv_emit = (
+            f"        hipLaunchKernelGGL({qk_kernel}, dim3(M, CFG_HQ + CFG_HK), dim3(WF_SIZE), 0, s_comp,\n"
+            f"            act_qkv, {qk_args}d_pos, d_slots, act_q, kl, vl,\n"
+            f"            M, CFG_HQ, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, {qk_eps}CFG_ROPE_THETA);"
+        )
+    elif kv_mode == "swap":
+        moe_kv_emit = (
+            f"        hipLaunchKernelGGL({qk_kernel}, dim3(M, CFG_HQ + CFG_HK), dim3(WF_SIZE), 0, s_comp,\n"
+            f"            act_qkv, {qk_args}d_pos, d_slots, act_q, vl, kl,\n"
+            f"            M, CFG_HQ, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, {qk_eps}CFG_ROPE_THETA);"
+        )
+    else:
+        qw_expr = "w_q_norm" if ir["has_qknorm"] else "nullptr"
+        kw_expr = "w_k_norm" if ir["has_qknorm"] else "nullptr"
+        st_expr = "(CFG_HQ + 2 * CFG_HK) * CFG_DH"
+        kv_lines = [
+            f"        hipLaunchKernelGGL(timely_unfused_head_norm_bf16, dim3(M, CFG_HQ), dim3(WF_SIZE), 0, s_comp,",
+            f"            act_qkv, {qw_expr}, act_q, M, 0, CFG_HQ, {st_expr}, CFG_DH, CFG_RMS_EPS);",
+            f"        hipLaunchKernelGGL(timely_unfused_head_norm_bf16, dim3(M, CFG_HK), dim3(WF_SIZE), 0, s_comp,",
+            f"            act_qkv, {kw_expr}, act_k_tmp_buf, M, CFG_HQ, CFG_HK, {st_expr}, CFG_DH, CFG_RMS_EPS);",
+            f"        hipLaunchKernelGGL(timely_unfused_rope_inplace_bf16, dim3(M, CFG_HQ), dim3(WF_SIZE), 0, s_comp,",
+            f"            act_q, d_pos, M, CFG_HQ, CFG_DH, CFG_ROPE_THETA);",
+            f"        hipLaunchKernelGGL(timely_unfused_rope_inplace_bf16, dim3(M, CFG_HK), dim3(WF_SIZE), 0, s_comp,",
+            f"            act_k_tmp_buf, d_pos, M, CFG_HK, CFG_DH, CFG_ROPE_THETA);",
+        ]
+        if kv_mode == "dup_k":
+            kv_lines.extend([
+                f"        hipLaunchKernelGGL(timely_unfused_kv_store_bf16, dim3(M, CFG_HK), dim3(WF_SIZE), 0, s_comp,",
+                f"            act_k_tmp_buf, act_qkv, d_slots, kl, vl, M, CFG_HQ + CFG_HK, {st_expr}, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, 1);",
+                f"        hipLaunchKernelGGL(timely_unfused_kv_store_bf16, dim3(M, CFG_HK), dim3(WF_SIZE), 0, s_comp,",
+                f"            act_k_tmp_buf, act_qkv, d_slots, vl, kl, M, CFG_HQ + CFG_HK, {st_expr}, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, 1);",
+            ])
+        else:
+            kv_lines.extend([
+                f"        hipLaunchKernelGGL(timely_unfused_kv_store_bf16, dim3(M, CFG_HK), dim3(WF_SIZE), 0, s_comp,",
+                f"            act_k_tmp_buf, act_qkv, d_slots, vl, kl, M, CFG_HQ + CFG_HK, {st_expr}, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, 0);",
+                f"        hipLaunchKernelGGL(timely_unfused_kv_store_bf16, dim3(M, CFG_HK), dim3(WF_SIZE), 0, s_comp,",
+                f"            act_k_tmp_buf, act_qkv, d_slots, kl, vl, M, CFG_HQ + CFG_HK, {st_expr}, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, 0);",
+            ])
+        moe_kv_emit = "\n".join(kv_lines)
+    moe_attn_k = "kl" if ir["attn_k_src"] == "k" else "vl"
+    moe_attn_v = "vl" if ir["attn_v_src"] == "v" else "kl"
+    moe_res1_emit = (
+        "        hipLaunchKernelGGL(timely_fused_residual_rms_norm_out_bf16, dim3(M), dim3(BLOCK_THREADS), 0, s_comp,\n"
+        "            act_h, act_o, w_post_norm, act_res_mid_buf, act_norm_buf, M, CFG_D, CFG_RMS_EPS);"
+        if ir["res2_reads_orig_h"]
+        else (
+            "        hipLaunchKernelGGL(timely_fused_residual_rms_norm_bf16, dim3(M), dim3(BLOCK_THREADS), 0, s_comp,\n"
+            "            act_h, act_o, w_post_norm, act_norm_buf, M, CFG_D, CFG_RMS_EPS);"
+        )
+    )
 
     return f'''// Auto-generated by TimelyRT L3 Host IR -> Pure Library Complete EP={ep} MoE Engine (Round 3 Audit P0-1)
 // Module: {host_ir.module_name} | Architecture: MoE (L={L}, E={E}, Top-{K}, TP={tp}, EP={ep})
-// Lowered AST features: act={act_kernel}
+// Lowered AST features: act={act_kernel}, qk_norm={ir["has_qknorm"]}, kv_mode={ir["kv_mode"]}, attn_kv=({ir["attn_k_src"]},{ir["attn_v_src"]}), res2_orig_h={ir["res2_reads_orig_h"]}
 // Guarantees:
 //   - FULL Top-{K} routing across ALL {E} experts (local + remote peer exchange, ZERO dropped experts!)
 //   - Randomly shuffled non-adjacent expert popularity (NO monotonic 0..63 index assumption!)
@@ -114,6 +179,9 @@ static_assert(CFG_E % CFG_EP == 0, "NUM_EXPERTS must be divisible by CFG_EP");
 static constexpr int CFG_W_SLABS = 12; // 12 distinct expert slabs (~6.75 GiB/rank > L2 cache)
 static constexpr int CFG_TOTAL_CUS = 120;
 static constexpr int CFG_CHUNK_SIZE = {int(host_ir.schedule_config.get("chunk_size", 512))};
+static constexpr int CFG_BLOCK_SIZE = 16;
+static constexpr float CFG_RMS_EPS = {rms_eps}f;
+static constexpr float CFG_ROPE_THETA = {rope_theta}f;
 static constexpr int CFG_USE_GELU = {use_gelu_int};
 
 #define NCCL_CHK(c) do {{ ncclResult_t r=(c); if(r!=ncclSuccess){{fprintf(stderr,"RCCL err %d\\n",(int)r);exit(1);}} }} while(0)
@@ -483,6 +551,50 @@ struct MoERank {{
         }}
         TIMELY_HIP_CHECK(hipStreamSynchronize(s_comp));
         TIMELY_HIP_CHECK(hipStreamSynchronize(s_comm));
+    }}
+
+    /* FV-Round 15: Full SSA-faithful MoE layer lowering (in_norm -> QKV -> QK-Norm/RoPE/KV-store ->
+     * Paged GQA Attention -> o_proj -> res1+post_norm -> EP Router/AllToAll/Experts/Combine -> res2). */
+    void exec_ssa_layer_step(
+        int slab, int mb, const EP2SubPlan& sp,
+        const hip_bfloat16* w_in_norm, const hip_bfloat16* w_q_norm,
+        const hip_bfloat16* w_k_norm, const hip_bfloat16* w_post_norm,
+        const int32_t* d_pos, const int32_t* d_slots,
+        const int32_t* d_block_tables, const int32_t* d_req_idx, int max_blocks_per_req,
+        hip_bfloat16* kl, hip_bfloat16* vl,
+        hip_bfloat16* act_norm_buf, hip_bfloat16* act_attn_buf,
+        hip_bfloat16* act_res_mid_buf, hip_bfloat16* act_k_tmp_buf
+    ) {{
+        (void)w_q_norm; (void)w_k_norm; (void)act_res_mid_buf; (void)act_k_tmp_buf;
+        int M = sp.M_mb;
+        float sm_scale = 1.0f / sqrtf((float)CFG_DH);
+        hipLaunchKernelGGL(timely_rms_norm_bf16, dim3(M), dim3(BLOCK_THREADS), 0, s_comp,
+            act_h, w_in_norm, act_norm_buf, M, CFG_D, CFG_RMS_EPS);
+        blas_lt.gemm_bf16_nt(s_comp, blas, M, (CFG_HQ + 2 * CFG_HK) * CFG_DH, CFG_D,
+                             act_norm_buf, w_qkv, act_qkv);
+{moe_kv_emit}
+        hipLaunchKernelGGL(timely_paged_gqa_attention_bf16, dim3(M, CFG_HQ), dim3(BLOCK_THREADS), 0, s_comp,
+            act_q, {moe_attn_k}, {moe_attn_v}, d_block_tables, d_req_idx, d_pos,
+            act_attn_buf, M, CFG_HQ, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, max_blocks_per_req, sm_scale);
+        blas_lt.gemm_bf16_nt(s_comp, blas, M, CFG_D, CFG_HQ * CFG_DH,
+                             act_attn_buf, w_o, act_o);
+{moe_res1_emit}
+        blas_lt.gemm_bf16_nt(s_comp, blas, M, CFG_E, CFG_D,
+                             act_norm_buf, w_router, router_logits_gemm);
+        if (sp.n_local > 0) {{
+            hipLaunchKernelGGL(timely_moe_copy_indexed_bf16, dim3(sp.n_local), dim3(BLOCK_THREADS), 0, s_comp,
+                act_norm_buf, d_loc_src[mb], perm_in[mb], d_loc_dst[mb], sp.n_local, CFG_D);
+        }}
+        if (sp.n_send > 0) {{
+            hipLaunchKernelGGL(timely_moe_copy_indexed_bf16, dim3(sp.n_send), dim3(BLOCK_THREADS), 0, s_comp,
+                act_norm_buf, d_snd_src[mb], send_buf[mb], nullptr, sp.n_send, CFG_D);
+        }}
+        dispatch_alltoall_mb(mb, sp, s_comp);
+        scatter_ffn_pack_mb(slab, mb, 1, sp);
+        combine_alltoall_mb(mb, sp, s_comp);
+        unpermute_combine_mb(mb, sp);
+        hipLaunchKernelGGL(timely_residual_add_bf16, dim3(M), dim3(BLOCK_THREADS), 0, s_comp,
+            act_h, comb_out, M, CFG_D);
     }}
 }};
 

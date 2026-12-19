@@ -16,6 +16,7 @@ from __future__ import annotations
 from typing import Any, Dict, List
 
 from timelyrt.ir.l3_host import L3HostIR
+from timelyrt.passes.host_kernel_coplan import inspect_ssa_edges
 
 
 def _inspect_hybrid_ir(host_ir: L3HostIR) -> Dict[str, Any]:
@@ -25,12 +26,15 @@ def _inspect_hybrid_ir(host_ir: L3HostIR) -> Dict[str, Any]:
     lin_indices: List[int] = []
     full_ops: List[str] = []
     lin_ops: List[str] = []
+    full_raw_ops: List[Dict[str, Any]] = []
+    lin_raw_ops: List[Dict[str, Any]] = []
 
     for blk in host_ir.layer_blocks:
         ltype = blk.get("layer_type", "")
         idxs = [int(i) for i in blk.get("layer_indices", [])]
         ops: List[str] = []
-        for o in blk.get("ops", []):
+        raw_ops = list(blk.get("ops", []))
+        for o in raw_ops:
             oname = str(o.get("op_name", ""))
             if oname:
                 ops.append(oname)
@@ -40,14 +44,19 @@ def _inspect_hybrid_ir(host_ir: L3HostIR) -> Dict[str, Any]:
         if ltype == "linear_attention":
             lin_indices.extend(idxs)
             lin_ops.extend(ops)
+            lin_raw_ops.extend(raw_ops)
         else:
             full_indices.extend(idxs)
             full_ops.extend(ops)
+            full_raw_ops.extend(raw_ops)
 
     if not full_indices and not lin_indices:
         interval = int(mc.get("FULL_ATTN_INTERVAL", 4))
         full_indices = [i for i in range(L) if (i + 1) % interval == 0]
         lin_indices = [i for i in range(L) if (i + 1) % interval != 0]
+
+    full_ssa = inspect_ssa_edges(full_raw_ops)
+    lin_ssa = inspect_ssa_edges(lin_raw_ops)
 
     full_set = set(full_indices)
     all_ops = full_ops + lin_ops
@@ -81,6 +90,13 @@ def _inspect_hybrid_ir(host_ir: L3HostIR) -> Dict[str, Any]:
         "has_conv1d": has_conv1d,
         "full_ops": full_ops,
         "lin_ops": lin_ops,
+        "full_kv_mode": full_ssa["kv_mode"],
+        "full_attn_k_src": full_ssa["attn_k_src"],
+        "full_attn_v_src": full_ssa["attn_v_src"],
+        "full_res2_orig_h": full_ssa["res2_reads_orig_h"],
+        "lin_res2_orig_h": lin_ssa["res2_reads_orig_h"],
+        "act_in0_role": full_ssa["act_in0_role"] if full_raw_ops else lin_ssa["act_in0_role"],
+        "act_in1_role": full_ssa["act_in1_role"] if full_raw_ops else lin_ssa["act_in1_role"],
     }
 
 
@@ -214,6 +230,46 @@ __global__ void timely_hybrid_res_rms_norm_1p_bf16(
     }}
 }}
 
+__global__ void timely_hybrid_res_rms_norm_1p_out_bf16(
+    const hip_bfloat16* __restrict__ a,
+    const hip_bfloat16* __restrict__ b,
+    const hip_bfloat16* __restrict__ w,
+    hip_bfloat16* __restrict__ res_out,
+    hip_bfloat16* __restrict__ out,
+    int M, int D, float eps
+) {{
+    __shared__ float smem[8];
+    int tok = blockIdx.x;
+    if (tok >= M) return;
+    const bf16x8* a8 = reinterpret_cast<const bf16x8*>(a + (int64_t)tok * D);
+    const bf16x8* b8 = reinterpret_cast<const bf16x8*>(b + (int64_t)tok * D);
+    const bf16x8* w8 = reinterpret_cast<const bf16x8*>(w);
+    bf16x8* r8 = reinterpret_cast<bf16x8*>(res_out + (int64_t)tok * D);
+    bf16x8* o8 = reinterpret_cast<bf16x8*>(out + (int64_t)tok * D);
+    int n8 = D / 8;
+    float sq = 0.0f;
+    for (int i = threadIdx.x; i < n8; i += blockDim.x) {{
+        bf16x8 va = a8[i], vb = b8[i], vs;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {{
+            float v = bf16_to_f32(va.v[k]) + bf16_to_f32(vb.v[k]);
+            vs.v[k] = f32_to_bf16(v);
+            sq = fmaf(v, v, sq);
+        }}
+        r8[i] = vs;
+    }}
+    float tot = block_reduce_sum(sq, smem);
+    __shared__ float inv;
+    if (threadIdx.x == 0) inv = rsqrtf(tot / (float)D + eps);
+    __syncthreads();
+    for (int i = threadIdx.x; i < n8; i += blockDim.x) {{
+        bf16x8 vs = r8[i], vw = w8[i], vo;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) vo.v[k] = f32_to_bf16(bf16_to_f32(vs.v[k]) * inv * (1.0f + bf16_to_f32(vw.v[k])));
+        o8[i] = vo;
+    }}
+}}
+
 __global__ void timely_hybrid_full_qk_rope_kv_bf16(
     const hip_bfloat16* __restrict__ qg_in,
     const hip_bfloat16* __restrict__ k_in,
@@ -227,7 +283,7 @@ __global__ void timely_hybrid_full_qk_rope_kv_bf16(
     hip_bfloat16* __restrict__ gate_out,
     hip_bfloat16* __restrict__ k_cache_layer,
     hip_bfloat16* __restrict__ v_cache_layer,
-    int M
+    int M, int kv_dup_mode
 ) {{
     __shared__ float buf[HKRN_DH];
     __shared__ float smem[8];
@@ -295,17 +351,34 @@ __global__ void timely_hybrid_full_qk_rope_kv_bf16(
         int64_t kv_base = (((int64_t)phys_blk * HKRN_HK + kh) * HKRN_BLOCK_SIZE + blk_off) * HKRN_DH;
         hip_bfloat16* dst_k = k_cache_layer + kv_base;
         hip_bfloat16* dst_v = v_cache_layer + kv_base;
-        for (int d = tid; d < HALF_ROT; d += blockDim.x) {{
-            float freq = 1.0f / powf(HKRN_ROPE_THETA, (2.0f * (float)d) / (float)HKRN_ROT_DIM);
-            float cs, sn; sincosf((float)pos * freq, &sn, &cs);
-            float x0 = buf[d], x1 = buf[d + HALF_ROT];
-            dst_k[d] = f32_to_bf16(x0 * cs - x1 * sn);
-            dst_k[d + HALF_ROT] = f32_to_bf16(x1 * cs + x0 * sn);
+        if (kv_dup_mode == 2) {{
+            for (int d = tid; d < HKRN_DH; d += blockDim.x) {{
+                dst_k[d] = src_v[d];
+                dst_v[d] = src_v[d];
+            }}
+        }} else {{
+            for (int d = tid; d < HALF_ROT; d += blockDim.x) {{
+                float freq = 1.0f / powf(HKRN_ROPE_THETA, (2.0f * (float)d) / (float)HKRN_ROT_DIM);
+                float cs, sn; sincosf((float)pos * freq, &sn, &cs);
+                float x0 = buf[d], x1 = buf[d + HALF_ROT];
+                hip_bfloat16 r0 = f32_to_bf16(x0 * cs - x1 * sn);
+                hip_bfloat16 r1 = f32_to_bf16(x1 * cs + x0 * sn);
+                dst_k[d] = r0;
+                dst_k[d + HALF_ROT] = r1;
+                if (kv_dup_mode == 1) {{
+                    dst_v[d] = r0;
+                    dst_v[d + HALF_ROT] = r1;
+                }}
+            }}
+            for (int d = HKRN_ROT_DIM + tid; d < HKRN_DH; d += blockDim.x) {{
+                hip_bfloat16 r = f32_to_bf16(buf[d]);
+                dst_k[d] = r;
+                if (kv_dup_mode == 1) dst_v[d] = r;
+            }}
+            if (kv_dup_mode == 0) {{
+                for (int d = tid; d < HKRN_DH; d += blockDim.x) dst_v[d] = src_v[d];
+            }}
         }}
-        for (int d = HKRN_ROT_DIM + tid; d < HKRN_DH; d += blockDim.x) {{
-            dst_k[d] = f32_to_bf16(buf[d]);
-        }}
-        for (int d = tid; d < HKRN_DH; d += blockDim.x) dst_v[d] = src_v[d];
     }}
 }}
 
@@ -610,29 +683,53 @@ def emit_hybrid_engine_cpp(host_ir: L3HostIR) -> str:
     full_ops_str = ", ".join(spec["full_ops"][:24])
     lin_ops_str = ", ".join(spec["lin_ops"][:24])
 
+    full_kv_mode = spec["full_kv_mode"]
+    kv_dst_pair = "vl, kl" if full_kv_mode == "swap" else "kl, vl"
+    kv_dup_flag = 1 if full_kv_mode == "dup_k" else (2 if full_kv_mode == "dup_v" else 0)
+    h_attn_k = "kl" if spec["full_attn_k_src"] == "k" else "vl"
+    h_attn_v = "vl" if spec["full_attn_v_src"] == "v" else "kl"
+    need_res_mid = bool(spec["full_res2_orig_h"] or spec["lin_res2_orig_h"])
+    res_mid_alloc = "        TIMELY_HIP_CHECK(hipMalloc(&act_res_mid,  T * HCFG_D * 2));\n" if need_res_mid else ""
+
+    def _hyb_res1(orig_h: bool, m_expr: str) -> str:
+        if orig_h:
+            return (
+                f"hipLaunchKernelGGL(timely_hybrid_res_rms_norm_1p_out_bf16, dim3({m_expr}), dim3(BLOCK_THREADS), 0, s_comp,\n"
+                f"                        act_hidden, act_proj_out, lw.post_norm, act_res_mid, act_norm, {m_expr}, HCFG_D, HCFG_RMS_EPS);"
+            )
+        return (
+            f"hipLaunchKernelGGL(timely_hybrid_res_rms_norm_1p_bf16, dim3({m_expr}), dim3(BLOCK_THREADS), 0, s_comp,\n"
+            f"                        act_hidden, act_proj_out, lw.post_norm, act_norm, {m_expr}, HCFG_D, HCFG_RMS_EPS);"
+        )
+
+    full_res1_pre = _hyb_res1(spec["full_res2_orig_h"], "M_cur")
+    lin_res1_pre = _hyb_res1(spec["lin_res2_orig_h"], "M_cur")
+    full_res1_dec = _hyb_res1(spec["full_res2_orig_h"], "B")
+    lin_res1_dec = _hyb_res1(spec["lin_res2_orig_h"], "B")
+
     if spec["merge_full_qkv"]:
         full_w_load = '''uint64_t qkv_b = 0;
                 lw.qkv_w = (hip_bfloat16*)loader.load_merged_rows_to_device(
                     {p + "self_attn.q_proj.weight", p + "self_attn.k_proj.weight", p + "self_attn.v_proj.weight"}, qkv_b);'''
-        full_qkv_emit_prefill = '''gemm(M_cur, HCFG_FULL_QKV, HCFG_D, act_norm, lw.qkv_w, act_full_qkv);
+        full_qkv_emit_prefill = f'''gemm(M_cur, HCFG_FULL_QKV, HCFG_D, act_norm, lw.qkv_w, act_full_qkv);
                     hipLaunchKernelGGL(timely_hybrid_full_qk_rope_kv_bf16,
                         dim3(M_cur, HCFG_HQ + HCFG_HK), dim3(BLOCK_THREADS), 0, s_comp,
                         act_full_qkv, act_full_qkv + HCFG_FULL_QG, act_full_qkv + HCFG_FULL_QG + HCFG_FULL_KV,
                         HCFG_FULL_QKV, HCFG_FULL_QKV, HCFG_FULL_QKV,
                         lw.q_norm, lw.k_norm, d_positions, d_slots,
-                        act_q, act_gate, kl, vl, M_cur);'''
-        full_qkv_emit_decode = '''gemm(B, HCFG_FULL_QKV, HCFG_D, act_norm, lw.qkv_w, act_full_qkv);
+                        act_q, act_gate, {kv_dst_pair}, M_cur, {kv_dup_flag});'''
+        full_qkv_emit_decode = f'''gemm(B, HCFG_FULL_QKV, HCFG_D, act_norm, lw.qkv_w, act_full_qkv);
                 hipLaunchKernelGGL(timely_hybrid_full_qk_rope_kv_bf16,
                     dim3(B, HCFG_HQ + HCFG_HK), dim3(BLOCK_THREADS), 0, s_comp,
                     act_full_qkv, act_full_qkv + HCFG_FULL_QG, act_full_qkv + HCFG_FULL_QG + HCFG_FULL_KV,
                     HCFG_FULL_QKV, HCFG_FULL_QKV, HCFG_FULL_QKV,
                     lw.q_norm, lw.k_norm, d_positions, d_slots,
-                    act_q, act_gate, kl, vl, B);'''
+                    act_q, act_gate, {kv_dst_pair}, B, {kv_dup_flag});'''
     else:
         full_w_load = '''lw.q_proj = (hip_bfloat16*)loader.load_to_device(p + "self_attn.q_proj.weight", (uint64_t)HCFG_FULL_QG * HCFG_D * 2);
                 lw.k_proj = (hip_bfloat16*)loader.load_to_device(p + "self_attn.k_proj.weight", (uint64_t)HCFG_FULL_KV * HCFG_D * 2);
                 lw.v_proj = (hip_bfloat16*)loader.load_to_device(p + "self_attn.v_proj.weight", (uint64_t)HCFG_FULL_KV * HCFG_D * 2);'''
-        full_qkv_emit_prefill = '''gemm(M_cur, HCFG_FULL_QG, HCFG_D, act_norm, lw.q_proj, act_qg);
+        full_qkv_emit_prefill = f'''gemm(M_cur, HCFG_FULL_QG, HCFG_D, act_norm, lw.q_proj, act_qg);
                     gemm(M_cur, HCFG_FULL_KV, HCFG_D, act_norm, lw.k_proj, act_k);
                     gemm(M_cur, HCFG_FULL_KV, HCFG_D, act_norm, lw.v_proj, act_v);
                     hipLaunchKernelGGL(timely_hybrid_full_qk_rope_kv_bf16,
@@ -640,8 +737,8 @@ def emit_hybrid_engine_cpp(host_ir: L3HostIR) -> str:
                         act_qg, act_k, act_v,
                         HCFG_FULL_QG, HCFG_FULL_KV, HCFG_FULL_KV,
                         lw.q_norm, lw.k_norm, d_positions, d_slots,
-                        act_q, act_gate, kl, vl, M_cur);'''
-        full_qkv_emit_decode = '''gemm(B, HCFG_FULL_QG, HCFG_D, act_norm, lw.q_proj, act_qg);
+                        act_q, act_gate, {kv_dst_pair}, M_cur, {kv_dup_flag});'''
+        full_qkv_emit_decode = f'''gemm(B, HCFG_FULL_QG, HCFG_D, act_norm, lw.q_proj, act_qg);
                 gemm(B, HCFG_FULL_KV, HCFG_D, act_norm, lw.k_proj, act_k);
                 gemm(B, HCFG_FULL_KV, HCFG_D, act_norm, lw.v_proj, act_v);
                 hipLaunchKernelGGL(timely_hybrid_full_qk_rope_kv_bf16,
@@ -649,7 +746,7 @@ def emit_hybrid_engine_cpp(host_ir: L3HostIR) -> str:
                     act_qg, act_k, act_v,
                     HCFG_FULL_QG, HCFG_FULL_KV, HCFG_FULL_KV,
                     lw.q_norm, lw.k_norm, d_positions, d_slots,
-                    act_q, act_gate, kl, vl, B);'''
+                    act_q, act_gate, {kv_dst_pair}, B, {kv_dup_flag});'''
 
     if spec["merge_lin_in"]:
         lin_w_load = '''uint64_t lin_b = 0;
@@ -728,8 +825,10 @@ def emit_hybrid_engine_cpp(host_ir: L3HostIR) -> str:
             lw.gate_up_w = (hip_bfloat16*)loader.load_merged_rows_to_device(
                 {p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight"}, gu_b);'''
     else:
-        ffn_gemm_emit = f'''gemm(M_cur, HCFG_I, HCFG_D, act_norm, lw.gate_proj, act_gate_up);
-                gemm(M_cur, HCFG_I, HCFG_D, act_norm, lw.up_proj, act_gate_up + (size_t)M_cur * HCFG_I);
+        hyb_gu_w0 = "lw.gate_proj" if spec["act_in0_role"] == "gate" else "lw.up_proj"
+        hyb_gu_w1 = "lw.gate_proj" if spec["act_in1_role"] == "gate" else "lw.up_proj"
+        ffn_gemm_emit = f'''gemm(M_cur, HCFG_I, HCFG_D, act_norm, {hyb_gu_w0}, act_gate_up);
+                gemm(M_cur, HCFG_I, HCFG_D, act_norm, {hyb_gu_w1}, act_gate_up + (size_t)M_cur * HCFG_I);
                 hipLaunchKernelGGL(timely_hybrid_split_act_mul_bf16, dim3(M_cur), dim3(BLOCK_THREADS), 0, s_comp,
                     act_gate_up, act_gate_up + (size_t)M_cur * HCFG_I, act_silu, M_cur, HCFG_I, {1 if spec["use_gelu"] else 0});'''
         ffn_weight_load = '''lw.gate_proj = (hip_bfloat16*)loader.load_to_device(p + "mlp.gate_proj.weight", (uint64_t)HCFG_I * HCFG_D * 2);
@@ -741,7 +840,7 @@ def emit_hybrid_engine_cpp(host_ir: L3HostIR) -> str:
 // Lowered AST Full-Attn Ops: {full_ops_str}
 // Lowered AST Linear-Attn Layers ({L_lin}): {spec["lin_indices"][:8]}...
 // Lowered AST Linear-Attn Ops: {lin_ops_str}
-// Lowered AST Activation: {act_kernel} | MergeGateUp={merge_gate_up_int} | QKNorm={has_qk_norm_int} | Conv1D={has_conv1d_int}
+// Lowered AST Activation: {act_kernel} | MergeGateUp={merge_gate_up_int} | QKNorm={has_qk_norm_int} | Conv1D={has_conv1d_int} | FullKV={full_kv_mode} | FullAttn=({spec["full_attn_k_src"]},{spec["full_attn_v_src"]}) | Res2OrigH=(full:{spec["full_res2_orig_h"]},lin:{spec["lin_res2_orig_h"]})
 
 #include <hip/hip_runtime.h>
 #include <hip/hip_bfloat16.h>
@@ -870,7 +969,7 @@ struct TimelyHybridHandle {{
     hip_bfloat16 *act_k = nullptr, *act_v = nullptr, *act_q = nullptr, *act_gate = nullptr;
     hip_bfloat16 *act_attn_out = nullptr, *act_proj_out = nullptr;
     hip_bfloat16 *act_lin_all = nullptr, *act_qkv_lin = nullptr, *act_z = nullptr, *act_a = nullptr, *act_b = nullptr, *act_lin_out = nullptr;
-    hip_bfloat16 *act_gate_up = nullptr, *act_silu = nullptr, *act_down_out = nullptr;
+    hip_bfloat16 *act_gate_up = nullptr, *act_silu = nullptr, *act_down_out = nullptr, *act_res_mid = nullptr;
     hip_bfloat16 *act_sample_h = nullptr, *act_logits = nullptr;
 
     // Heterogeneous 3-State Pool:
@@ -913,7 +1012,7 @@ struct TimelyHybridHandle {{
         dfree(act_k); dfree(act_v); dfree(act_q); dfree(act_gate);
         dfree(act_attn_out); dfree(act_proj_out);
         dfree(act_lin_all); dfree(act_qkv_lin); dfree(act_z); dfree(act_a); dfree(act_b); dfree(act_lin_out);
-        dfree(act_gate_up); dfree(act_silu); dfree(act_down_out);
+        dfree(act_gate_up); dfree(act_silu); dfree(act_down_out); dfree(act_res_mid);
         dfree(act_sample_h); dfree(act_logits);
         dfree(d_k_cache); dfree(d_v_cache); dfree(d_conv_states); dfree(d_rec_states);
         dfree(d_tok_ids); dfree(d_positions); dfree(d_slots); dfree(d_req_idx);
@@ -1087,7 +1186,7 @@ struct TimelyHybridHandle {{
         TIMELY_HIP_CHECK(hipMalloc(&act_gate_up,  T * 2 * HCFG_I * 2));
         TIMELY_HIP_CHECK(hipMalloc(&act_silu,     T * HCFG_I * 2));
         TIMELY_HIP_CHECK(hipMalloc(&act_down_out, T * HCFG_D * 2));
-        TIMELY_HIP_CHECK(hipMalloc(&act_sample_h, (size_t)HCFG_MAX_BATCH * HCFG_D * 2));
+{res_mid_alloc}        TIMELY_HIP_CHECK(hipMalloc(&act_sample_h, (size_t)HCFG_MAX_BATCH * HCFG_D * 2));
         TIMELY_HIP_CHECK(hipMalloc(&act_logits,   (size_t)HCFG_MAX_BATCH * HCFG_V * 2));
         TIMELY_HIP_CHECK(hipMalloc(&d_tok_ids, T * 4));
         TIMELY_HIP_CHECK(hipMalloc(&d_positions, T * 4));
@@ -1194,28 +1293,28 @@ struct TimelyHybridHandle {{
                     {full_qkv_emit_prefill}
                     if (M_cur >= 4) {{
                         timely_run_flash_prefill_gqa_bf16(
-                            s_comp, blas, flash_sc, act_q, kl, vl,
+                            s_comp, blas, flash_sc, act_q, {h_attn_k}, {h_attn_v},
                             d_block_tables + (size_t)req_row * max_blocks_per_req,
                             act_attn_out, 0, M_cur, start_pos + off,
                             HCFG_HQ, HCFG_HK, HCFG_DH, HCFG_BLOCK_SIZE, sm_scale);
                     }} else {{
                         hipLaunchKernelGGL(timely_paged_gqa_attention_bf16,
                             dim3(M_cur, HCFG_HQ), dim3(BLOCK_THREADS), 0, s_comp,
-                            act_q, kl, vl, d_block_tables, d_req_idx, d_positions,
+                            act_q, {h_attn_k}, {h_attn_v}, d_block_tables, d_req_idx, d_positions,
                             act_attn_out, M_cur, HCFG_HQ, HCFG_HK, HCFG_DH, HCFG_BLOCK_SIZE, max_blocks_per_req, sm_scale);
                     }}
                     int total_ao = M_cur * HCFG_HQ * HCFG_DH;
                     hipLaunchKernelGGL(timely_hybrid_attn_gate_bf16, dim3((total_ao + 255) / 256), dim3(256), 0, s_comp,
                         act_attn_out, act_gate, total_ao);
                     gemm(M_cur, HCFG_D, HCFG_HQ * HCFG_DH, act_attn_out, lw.o_proj, act_proj_out);
+                    {full_res1_pre}
                 }} else {{
                     hip_bfloat16* c_st = conv_base + (size_t)lw.sub_idx * HCFG_QKV_LIN * HCFG_CONV_K;
                     float* r_st = rec_base + (size_t)lw.sub_idx * HCFG_HV_LIN * HCFG_DK_LIN * HCFG_DV_LIN;
                     {lin_proj_emit_prefill}
                     gemm(M_cur, HCFG_D, HCFG_HV_LIN * HCFG_DV_LIN, act_lin_out, lw.out_proj, act_proj_out);
+                    {lin_res1_pre}
                 }}
-                hipLaunchKernelGGL(timely_hybrid_res_rms_norm_1p_bf16, dim3(M_cur), dim3(BLOCK_THREADS), 0, s_comp,
-                    act_hidden, act_proj_out, lw.post_norm, act_norm, M_cur, HCFG_D, HCFG_RMS_EPS);
                 {ffn_gemm_emit}
                 gemm(M_cur, HCFG_D, HCFG_I, act_silu, lw.down_proj, act_down_out);
                 const hip_bfloat16* nw = (l + 1 < HCFG_L) ? layers[l + 1].in_norm : w_final_norm;
@@ -1280,18 +1379,18 @@ struct TimelyHybridHandle {{
                 {full_qkv_emit_decode}
                 hipLaunchKernelGGL(timely_paged_gqa_attention_bf16,
                     dim3(B, HCFG_HQ), dim3(BLOCK_THREADS), 0, s_comp,
-                    act_q, kl, vl, d_block_tables, d_req_idx, d_positions,
+                    act_q, {h_attn_k}, {h_attn_v}, d_block_tables, d_req_idx, d_positions,
                     act_attn_out, B, HCFG_HQ, HCFG_HK, HCFG_DH, HCFG_BLOCK_SIZE, max_blocks_per_req, sm_scale);
                 int total_ao = B * HCFG_HQ * HCFG_DH;
                 hipLaunchKernelGGL(timely_hybrid_attn_gate_bf16, dim3((total_ao + 255) / 256), dim3(256), 0, s_comp,
                     act_attn_out, act_gate, total_ao);
                 gemm(B, HCFG_D, HCFG_HQ * HCFG_DH, act_attn_out, lw.o_proj, act_proj_out);
+                {full_res1_dec}
             }} else {{
                 {lin_proj_emit_decode}
                 gemm(B, HCFG_D, HCFG_HV_LIN * HCFG_DV_LIN, act_lin_out, lw.out_proj, act_proj_out);
+                {lin_res1_dec}
             }}
-            hipLaunchKernelGGL(timely_hybrid_res_rms_norm_1p_bf16, dim3(B), dim3(BLOCK_THREADS), 0, s_comp,
-                act_hidden, act_proj_out, lw.post_norm, act_norm, B, HCFG_D, HCFG_RMS_EPS);
             {ffn_gemm_emit}
             gemm(B, HCFG_D, HCFG_I, act_silu, lw.down_proj, act_down_out);
             const hip_bfloat16* nw = (l + 1 < HCFG_L) ? layers[l + 1].in_norm : w_final_norm;

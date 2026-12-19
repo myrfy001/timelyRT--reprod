@@ -349,6 +349,14 @@ def _lower_func_ast_to_l2_ops(
 
         elif name == "gated_delta_net":
             h_in = data_ins[0] if data_ins else "h_n"
+            gdn_attrs = dict(op.attrs)
+            gdn_states = [load_state_map[di] for di in data_ins[1:] if di in load_state_map]
+            if not gdn_states and op.state_reads:
+                gdn_states = [sr.state_name for sr in op.state_reads]
+            if len(gdn_states) >= 1:
+                gdn_attrs["rec_state"] = gdn_states[0]
+            if len(gdn_states) >= 2:
+                gdn_attrs["conv_state"] = gdn_states[1]
             gdn_p = phase
             phase += 1
             for pn, po in (
@@ -367,7 +375,7 @@ def _lower_func_ast_to_l2_ops(
                     attrs={"weight": pn, "shared_input": h_in, "merge_group": "gdn_in"},
                 )
             _add(f"conv_ring_{idx}", "conv1d_ring", "compute_mem", (f"qkv_lin_{idx}",), (f"qkv_conv_{idx}",))
-            _add(f"gdn_{idx}", "gated_delta_net", "compute_attn", (f"qkv_conv_{idx}", f"z_lin_{idx}", f"a_lin_{idx}", f"b_lin_{idx}"), outs, attrs=dict(op.attrs))
+            _add(f"gdn_{idx}", "gated_delta_net", "compute_attn", (f"qkv_conv_{idx}", f"z_lin_{idx}", f"a_lin_{idx}", f"b_lin_{idx}"), outs, attrs=gdn_attrs)
 
         elif name == "moe_ffn":
             h_in = data_ins[0] if data_ins else "h_ffn"

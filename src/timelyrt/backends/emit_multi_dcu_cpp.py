@@ -20,6 +20,7 @@ from __future__ import annotations
 from typing import Any, Dict
 
 from timelyrt.ir.l3_host import L3HostIR
+from timelyrt.passes.host_kernel_coplan import inspect_ssa_edges
 from timelyrt.semantics.translation_validator import derive_deployment_placement
 
 
@@ -28,6 +29,7 @@ def _inspect_multi_ir(host_ir: L3HostIR) -> Dict[str, Any]:
     names = {op["op_name"] for op in ops}
     fused = {f for op in ops for f in op.get("fused_ops", [])}
     all_atoms = names | fused
+    ssa = inspect_ssa_edges(ops)
     has_qknorm = ("q_norm" in all_atoms) or ("k_norm" in all_atoms) or (not ops)
     has_gelu = "gelu_mul" in all_atoms
     merge_qkv = ("qkv_proj" in names) or (not ops)
@@ -45,32 +47,101 @@ def _inspect_multi_ir(host_ir: L3HostIR) -> Dict[str, Any]:
         )
         or (not ops)
     )
-    # FV-Round 13: Track ordered operand roles of non-commutative silu_mul / gelu_mul
-    # so unmerged `(u, g)` or `(g, g)` writes the exact weight slabs into out_gu[0..I) / out_gu[I..2*I)!
-    sym_to_gu: Dict[str, str] = {}
-    act_in0_role, act_in1_role = "gate", "up"
-    for op in ops:
-        on = op["op_name"]
-        outs = op.get("outputs", [])
-        ins = op.get("inputs", [])
-        if on == "gate_proj" and outs:
-            sym_to_gu[outs[0]] = "gate"
-        elif on == "up_proj" and outs:
-            sym_to_gu[outs[0]] = "up"
-        elif on == "gate_up_proj" and len(outs) >= 2:
-            sym_to_gu[outs[0]] = "gate"
-            sym_to_gu[outs[1]] = "up"
-        elif on in ("silu_mul", "gelu_mul") and len(ins) >= 2:
-            act_in0_role = sym_to_gu.get(ins[0], "gate")
-            act_in1_role = sym_to_gu.get(ins[1], "up")
     return {
         "has_qknorm": has_qknorm,
         "has_gelu": has_gelu,
         "merge_qkv": merge_qkv,
         "merge_gate_up": merge_gate_up,
         "fuse_res_norm": fuse_res_norm,
-        "act_in0_role": act_in0_role,
-        "act_in1_role": act_in1_role,
+        "act_in0_role": ssa["act_in0_role"],
+        "act_in1_role": ssa["act_in1_role"],
+        "kv_mode": ssa["kv_mode"],
+        "attn_k_src": ssa["attn_k_src"],
+        "attn_v_src": ssa["attn_v_src"],
+        "res2_reads_orig_h": ssa["res2_reads_orig_h"],
+        "post_attn_norm_w": ssa["post_attn_norm_w"],
+        "pre_ffn_norm_w": ssa["pre_ffn_norm_w"],
+        "post_ffn_norm_w": ssa["post_ffn_norm_w"],
+    }
+
+
+def _build_qk_rope_kv_helper(
+    *,
+    ir: Dict[str, Any],
+    qk_kernel: str,
+    qk_args: str,
+    qk_eps: str,
+    stream_expr: str,
+    hq_expr: str,
+    hk_expr: str,
+) -> str:
+    kv_mode = ir["kv_mode"]
+    if kv_mode == "normal":
+        return (
+            f"        hipLaunchKernelGGL({qk_kernel},\n"
+            f"            dim3(ln, {hq_expr} + {hk_expr}), dim3(WF_SIZE), 0, {stream_expr},\n"
+            f"            qkv_buf, {qk_args}pos_p, sl_p, q_out, kl, vl,\n"
+            f"            ln, {hq_expr}, {hk_expr}, CFG_DH, CFG_BLOCK_SIZE, {qk_eps}CFG_ROPE_THETA);"
+        )
+    if kv_mode == "swap":
+        return (
+            f"        hipLaunchKernelGGL({qk_kernel},\n"
+            f"            dim3(ln, {hq_expr} + {hk_expr}), dim3(WF_SIZE), 0, {stream_expr},\n"
+            f"            qkv_buf, {qk_args}pos_p, sl_p, q_out, vl, kl,\n"
+            f"            ln, {hq_expr}, {hk_expr}, CFG_DH, CFG_BLOCK_SIZE, {qk_eps}CFG_ROPE_THETA);"
+        )
+    # dup_k or dup_v: de-fused QK-norm + RoPE + two explicit single-tensor KV stores
+    qw_expr = "lw.q_norm" if ir["has_qknorm"] else "nullptr"
+    kw_expr = "lw.k_norm" if ir["has_qknorm"] else "nullptr"
+    stride_expr = f"({hq_expr} + 2 * {hk_expr}) * CFG_DH"
+    lines = [
+        f"        hipLaunchKernelGGL(timely_unfused_head_norm_bf16, dim3(ln, {hq_expr}), dim3(WF_SIZE), 0, {stream_expr},",
+        f"            qkv_buf, {qw_expr}, q_out, ln, 0, {hq_expr}, {stride_expr}, CFG_DH, CFG_RMS_EPS);",
+        f"        hipLaunchKernelGGL(timely_unfused_head_norm_bf16, dim3(ln, {hk_expr}), dim3(WF_SIZE), 0, {stream_expr},",
+        f"            qkv_buf, {kw_expr}, k_tmp, ln, {hq_expr}, {hk_expr}, {stride_expr}, CFG_DH, CFG_RMS_EPS);",
+        f"        hipLaunchKernelGGL(timely_unfused_rope_inplace_bf16, dim3(ln, {hq_expr}), dim3(WF_SIZE), 0, {stream_expr},",
+        f"            q_out, pos_p, ln, {hq_expr}, CFG_DH, CFG_ROPE_THETA);",
+        f"        hipLaunchKernelGGL(timely_unfused_rope_inplace_bf16, dim3(ln, {hk_expr}), dim3(WF_SIZE), 0, {stream_expr},",
+        f"            k_tmp, pos_p, ln, {hk_expr}, CFG_DH, CFG_ROPE_THETA);",
+    ]
+    if kv_mode == "dup_k":
+        lines.extend([
+            f"        hipLaunchKernelGGL(timely_unfused_kv_store_bf16, dim3(ln, {hk_expr}), dim3(WF_SIZE), 0, {stream_expr},",
+            f"            k_tmp, qkv_buf, sl_p, kl, vl, ln, {hq_expr} + {hk_expr}, {stride_expr}, {hk_expr}, CFG_DH, CFG_BLOCK_SIZE, 1);",
+            f"        hipLaunchKernelGGL(timely_unfused_kv_store_bf16, dim3(ln, {hk_expr}), dim3(WF_SIZE), 0, {stream_expr},",
+            f"            k_tmp, qkv_buf, sl_p, vl, kl, ln, {hq_expr} + {hk_expr}, {stride_expr}, {hk_expr}, CFG_DH, CFG_BLOCK_SIZE, 1);",
+        ])
+    else:  # dup_v
+        lines.extend([
+            f"        hipLaunchKernelGGL(timely_unfused_kv_store_bf16, dim3(ln, {hk_expr}), dim3(WF_SIZE), 0, {stream_expr},",
+            f"            k_tmp, qkv_buf, sl_p, vl, kl, ln, {hq_expr} + {hk_expr}, {stride_expr}, {hk_expr}, CFG_DH, CFG_BLOCK_SIZE, 0);",
+            f"        hipLaunchKernelGGL(timely_unfused_kv_store_bf16, dim3(ln, {hk_expr}), dim3(WF_SIZE), 0, {stream_expr},",
+            f"            k_tmp, qkv_buf, sl_p, kl, vl, ln, {hq_expr} + {hk_expr}, {stride_expr}, {hk_expr}, CFG_DH, CFG_BLOCK_SIZE, 0);",
+        ])
+    return "\n".join(lines)
+
+
+def _extra_norm_weight_helpers(ir: Dict[str, Any]) -> Dict[str, Any]:
+    extra_norm_fields: list[str] = []
+    if ir["post_attn_norm_w"]:
+        extra_norm_fields.append(ir["post_attn_norm_w"])
+    if ir["pre_ffn_norm_w"] != "post_norm" and ir["pre_ffn_norm_w"] not in extra_norm_fields:
+        extra_norm_fields.append(ir["pre_ffn_norm_w"])
+    if ir["post_ffn_norm_w"] and ir["post_ffn_norm_w"] not in extra_norm_fields:
+        extra_norm_fields.append(ir["post_ffn_norm_w"])
+    struct_decls = "".join(f"\n    hip_bfloat16 *{f} = nullptr;" for f in extra_norm_fields)
+    load_lines = []
+    for f in extra_norm_fields:
+        load_lines.append(
+            f'            layers[l].{f} = load_norm1d(p, "{f}");'
+        )
+    free_lines = [f"            if (layers[l].{f}) (void)hipFree(layers[l].{f});" for f in extra_norm_fields]
+    return {
+        "fields": extra_norm_fields,
+        "struct_decls": struct_decls,
+        "load_lines": "\n".join(load_lines),
+        "free_lines": "\n".join(free_lines),
+        "need_post_norm_buf": bool(ir["post_attn_norm_w"] or ir["post_ffn_norm_w"]),
     }
 
 
@@ -131,10 +202,87 @@ def emit_tp2_engine_cpp(host_ir: L3HostIR) -> str:
             "            res_buf, norm_w, out_norm, ln, CFG_D, CFG_RMS_EPS);"
         )
     )
+    tp2_resnorm_out_body = (
+        "        hipLaunchKernelGGL(timely_fused_residual_rms_norm_out_bf16, dim3(ln), dim3(BLOCK_THREADS), 0, st,\n"
+        "            a_buf, b_buf, norm_w, res_out_buf, out_norm, ln, CFG_D, CFG_RMS_EPS);"
+        if ir["fuse_res_norm"]
+        else (
+            "        hipLaunchKernelGGL(timely_residual_add_out_bf16, dim3(ln), dim3(BLOCK_THREADS), 0, st,\n"
+            "            a_buf, b_buf, res_out_buf, ln, CFG_D);\n"
+            "        hipLaunchKernelGGL(timely_rms_norm_bf16, dim3(ln), dim3(BLOCK_THREADS), 0, st,\n"
+            "            res_out_buf, norm_w, out_norm, ln, CFG_D, CFG_RMS_EPS);"
+        )
+    )
+    tp2_qk_helper_body = _build_qk_rope_kv_helper(
+        ir=ir, qk_kernel=qk_kernel, qk_args=qk_args, qk_eps=qk_eps,
+        stream_expr="st", hq_expr="CFG_HQ_SHARD", hk_expr="CFG_HK_SHARD",
+    )
+    enorm = _extra_norm_weight_helpers(ir)
+    tp2_attn_k = "kl" if ir["attn_k_src"] == "k" else "vl"
+    tp2_attn_v = "vl" if ir["attn_v_src"] == "v" else "kl"
+    tp2_pre_ffn_w = f"lw.{ir['pre_ffn_norm_w']}"
+    tp2_post_attn_nb1 = (
+        f"            hipLaunchKernelGGL(timely_rms_norm_bf16, dim3(M), dim3(BLOCK_THREADS), 0, s_full,\n"
+        f"                act_proj_out, lw.{ir['post_attn_norm_w']}, act_post_norm, M, CFG_D, CFG_RMS_EPS);\n"
+        if ir["post_attn_norm_w"] else ""
+    )
+    tp2_d1_nb1 = "act_post_norm" if ir["post_attn_norm_w"] else "act_proj_out"
+    tp2_res1_nb1 = (
+        f"            run_res_norm_out(s_full, M, act_hidden, {tp2_d1_nb1}, {tp2_pre_ffn_w}, act_res_mid, act_norm);"
+        if ir["res2_reads_orig_h"]
+        else f"            run_res_norm(s_full, M, act_hidden, {tp2_d1_nb1}, {tp2_pre_ffn_w}, act_norm);"
+    )
+    tp2_post_ffn_nb1 = (
+        f"            hipLaunchKernelGGL(timely_rms_norm_bf16, dim3(M), dim3(BLOCK_THREADS), 0, s_full,\n"
+        f"                act_down_out, lw.{ir['post_ffn_norm_w']}, act_post_norm, M, CFG_D, CFG_RMS_EPS);\n"
+        if ir["post_ffn_norm_w"] else ""
+    )
+    tp2_d2_nb1 = "act_post_norm" if ir["post_ffn_norm_w"] else "act_down_out"
+
+    tp2_post_attn_nb2 = (
+        f"                hipLaunchKernelGGL(timely_rms_norm_bf16, dim3(ln), dim3(BLOCK_THREADS), 0, sc,\n"
+        f"                    act_proj_out + (size_t)o * CFG_D, lw.{ir['post_attn_norm_w']}, act_post_norm + (size_t)o * CFG_D, ln, CFG_D, CFG_RMS_EPS);\n"
+        if ir["post_attn_norm_w"] else ""
+    )
+    tp2_d1_nb2 = "act_post_norm + (size_t)o * CFG_D" if ir["post_attn_norm_w"] else "act_proj_out + (size_t)o * CFG_D"
+    tp2_res1_nb2 = (
+        f"                run_res_norm_out(sc, ln, act_hidden + (size_t)o * CFG_D, {tp2_d1_nb2},\n"
+        f"                                 {tp2_pre_ffn_w}, act_res_mid + (size_t)o * CFG_D, act_norm + (size_t)o * CFG_D);"
+        if ir["res2_reads_orig_h"]
+        else (
+            f"                run_res_norm(sc, ln, act_hidden + (size_t)o * CFG_D, {tp2_d1_nb2},\n"
+            f"                             {tp2_pre_ffn_w}, act_norm + (size_t)o * CFG_D);"
+        )
+    )
+    tp2_post_ffn_nb2_loop = (
+        f"                    hipLaunchKernelGGL(timely_rms_norm_bf16, dim3(ln), dim3(BLOCK_THREADS), 0, sc,\n"
+        f"                        act_down_out + (size_t)o * CFG_D, layers[l - 1].{ir['post_ffn_norm_w']}, act_post_norm + (size_t)o * CFG_D, ln, CFG_D, CFG_RMS_EPS);\n"
+        if ir["post_ffn_norm_w"] else ""
+    )
+    tp2_post_ffn_nb2_final = (
+        f"            hipLaunchKernelGGL(timely_rms_norm_bf16, dim3(ln), dim3(BLOCK_THREADS), 0, sc,\n"
+        f"                act_down_out + (size_t)o * CFG_D, layers[CFG_L - 1].{ir['post_ffn_norm_w']}, act_post_norm + (size_t)o * CFG_D, ln, CFG_D, CFG_RMS_EPS);\n"
+        if ir["post_ffn_norm_w"] else ""
+    )
+    tp2_d2_nb2 = "act_post_norm + (size_t)o * CFG_D" if ir["post_ffn_norm_w"] else "act_down_out + (size_t)o * CFG_D"
+    tp2_extra_act_allocs = ""
+    if ir["res2_reads_orig_h"]:
+        tp2_extra_act_allocs += "        TIMELY_HIP_CHECK(hipMalloc(&act_res_mid,  T * CFG_D * 2));\n"
+    if enorm["need_post_norm_buf"]:
+        tp2_extra_act_allocs += "        TIMELY_HIP_CHECK(hipMalloc(&act_post_norm, T * CFG_D * 2));\n"
+    if ir["kv_mode"] in ("dup_k", "dup_v"):
+        tp2_extra_act_allocs += "        TIMELY_HIP_CHECK(hipMalloc(&act_k_tmp,    T * CFG_HK_SHARD * CFG_DH * 2));\n"
+    tp2_extra_norm_bytes = f" + (uint64_t)CFG_D * {2 * len(enorm['fields'])}" if enorm["fields"] else ""
+    tp2_post_norm_load = (
+        '            layers[l].post_norm = (hip_bfloat16*)loader.load_to_device(p + "post_attention_layernorm.weight", (uint64_t)CFG_D * 2);'
+        if ir["pre_ffn_norm_w"] == "post_norm"
+        else ""
+    )
+    tp2_std_norm_bytes = "(uint64_t)CFG_D * 4" if ir["pre_ffn_norm_w"] == "post_norm" else "(uint64_t)CFG_D * 2"
 
     return f'''// Auto-generated by TimelyRT L3 Host IR -> Pure Library Real-Weight TP=2 Engine (Audit #5)
 // Module: {host_ir.module_name} | Mode: {host_ir.deployment_mode}
-// Lowered AST/L2 features: qk_norm={ir["has_qknorm"]}, act={act_kernel}, merge_qkv={ir["merge_qkv"]}, merge_gate_up={ir["merge_gate_up"]}, fuse_res_norm={ir["fuse_res_norm"]}
+// Lowered AST/L2 features: qk_norm={ir["has_qknorm"]}, act={act_kernel}, merge_qkv={ir["merge_qkv"]}, merge_gate_up={ir["merge_gate_up"]}, fuse_res_norm={ir["fuse_res_norm"]}, kv_mode={ir["kv_mode"]}, attn_kv=({ir["attn_k_src"]},{ir["attn_v_src"]}), res2_orig_h={ir["res2_reads_orig_h"]}
 // Staggered NB=2 pipeline: 1x {comp_cus}-CU compute stream + 1x {comm_cus}-CU RCCL comm stream (stream-safe!)
 
 #include <hip/hip_runtime.h>
@@ -199,7 +347,7 @@ static constexpr int CFG_FUSE_RES_NORM = {1 if ir["fuse_res_norm"] else 0};
 
 struct ShardedLayerWeights {{
     hip_bfloat16 *in_norm = nullptr, *qkv_w = nullptr, *q_norm = nullptr, *k_norm = nullptr;
-    hip_bfloat16 *o_proj = nullptr, *post_norm = nullptr, *gate_up_w = nullptr, *down_proj = nullptr;
+    hip_bfloat16 *o_proj = nullptr, *post_norm = nullptr, *gate_up_w = nullptr, *down_proj = nullptr;{enorm["struct_decls"]}
 }};
 
 struct TP2RankState {{
@@ -235,6 +383,7 @@ struct TP2RankState {{
     hip_bfloat16 *act_hidden = nullptr, *act_norm = nullptr, *act_qkv = nullptr;
     hip_bfloat16 *act_q = nullptr, *act_attn_out = nullptr, *act_proj_out = nullptr;
     hip_bfloat16 *act_gate_up = nullptr, *act_silu = nullptr, *act_down_out = nullptr;
+    hip_bfloat16 *act_res_mid = nullptr, *act_post_norm = nullptr, *act_k_tmp = nullptr;
     hip_bfloat16 *act_sample_h = nullptr, *act_logits = nullptr;
     hip_bfloat16 *d_k_cache = nullptr, *d_v_cache = nullptr;
     int32_t *d_tok_ids = nullptr, *d_positions = nullptr, *d_slots = nullptr, *d_req_idx = nullptr;
@@ -273,6 +422,22 @@ struct TP2RankState {{
         w_lm_head = loader.has("lm_head.weight") ? (hip_bfloat16*)loader.load_to_device("lm_head.weight", emb_b) : w_embed;
         weights_bytes = emb_b + (uint64_t)CFG_D * 2 + (w_lm_head != w_embed ? emb_b : 0);
 
+        auto load_norm1d = [&](const std::string& p, const std::string& nm) -> hip_bfloat16* {{
+            const std::string cands[5] = {{
+                p + nm + ".weight", p + "self_attn." + nm + ".weight",
+                p + "mlp." + nm + ".weight", p + nm + "_layernorm.weight",
+                p + "post_attention_layernorm.weight",
+            }};
+            for (const auto& k : cands) {{
+                if (loader.has(k)) return (hip_bfloat16*)loader.load_to_device(k, (uint64_t)CFG_D * 2);
+            }}
+            hip_bfloat16* dp = nullptr;
+            TIMELY_HIP_CHECK(hipMalloc(&dp, (size_t)CFG_D * 2));
+            std::vector<hip_bfloat16> ones(CFG_D, hip_bfloat16(1.0f));
+            TIMELY_HIP_CHECK(hipMemcpy(dp, ones.data(), (size_t)CFG_D * 2, hipMemcpyHostToDevice));
+            return dp;
+        }};
+        (void)load_norm1d;
         for (int l = 0; l < CFG_L; ++l) {{
             std::string p = "model.layers." + std::to_string(l) + ".";
             layers[l].in_norm = (hip_bfloat16*)loader.load_to_device(p + "input_layernorm.weight", (uint64_t)CFG_D * 2);
@@ -286,12 +451,13 @@ struct TP2RankState {{
             }}
             layers[l].o_proj = (hip_bfloat16*)loader.load_row_shard_to_device(
                 p + "self_attn.o_proj.weight", CFG_D, CFG_HQ * CFG_DH, rank, CFG_TP, o_b);
-            layers[l].post_norm = (hip_bfloat16*)loader.load_to_device(p + "post_attention_layernorm.weight", (uint64_t)CFG_D * 2);
+{tp2_post_norm_load}
+{enorm["load_lines"]}
             layers[l].gate_up_w = (hip_bfloat16*)loader.load_merged_col_shards_to_device(
                 {{p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight"}}, rank, CFG_TP, gu_b);
             layers[l].down_proj = (hip_bfloat16*)loader.load_row_shard_to_device(
                 p + "mlp.down_proj.weight", CFG_D, CFG_I, rank, CFG_TP, dn_b);
-            weights_bytes += qkv_b + o_b + gu_b + dn_b + (uint64_t)CFG_D * 4 + (CFG_HAS_QKNORM ? (uint64_t)CFG_DH * 4 : 0);
+            weights_bytes += qkv_b + o_b + gu_b + dn_b + {tp2_std_norm_bytes}{tp2_extra_norm_bytes} + (CFG_HAS_QKNORM ? (uint64_t)CFG_DH * 4 : 0);
         }}
 
         size_t T = (size_t)max_toks;
@@ -304,7 +470,7 @@ struct TP2RankState {{
         TIMELY_HIP_CHECK(hipMalloc(&act_gate_up,  T * 2 * CFG_I_SHARD * 2));
         TIMELY_HIP_CHECK(hipMalloc(&act_silu,     T * CFG_I_SHARD * 2));
         TIMELY_HIP_CHECK(hipMalloc(&act_down_out, T * CFG_D * 2));
-        TIMELY_HIP_CHECK(hipMalloc(&act_sample_h, (size_t)max_reqs * CFG_D * 2));
+{tp2_extra_act_allocs}        TIMELY_HIP_CHECK(hipMalloc(&act_sample_h, (size_t)max_reqs * CFG_D * 2));
         TIMELY_HIP_CHECK(hipMalloc(&act_logits,   (size_t)max_reqs * CFG_V * 2));
 
         uint64_t half_kv = (uint64_t)CFG_L * num_kv_blocks * CFG_BLOCK_SIZE * CFG_HK_SHARD * CFG_DH * 2ULL;
@@ -354,6 +520,28 @@ struct TP2RankState {{
     void run_res_norm(hipStream_t st, int ln, hip_bfloat16* res_buf, const hip_bfloat16* delta_buf,
                       const hip_bfloat16* norm_w, hip_bfloat16* out_norm) {{
 {tp2_resnorm_body}
+    }}
+
+    void run_res_norm_out(hipStream_t st, int ln, const hip_bfloat16* a_buf, const hip_bfloat16* b_buf,
+                          const hip_bfloat16* norm_w, hip_bfloat16* res_out_buf, hip_bfloat16* out_norm) {{
+{tp2_resnorm_out_body}
+    }}
+
+    void run_qk_rope_kv(hipStream_t st, int ln, const ShardedLayerWeights& lw,
+                        const hip_bfloat16* qkv_buf, const int32_t* pos_p, const int32_t* sl_p,
+                        hip_bfloat16* q_out, hip_bfloat16* k_tmp, hip_bfloat16* kl, hip_bfloat16* vl) {{
+        (void)lw; (void)k_tmp;
+{tp2_qk_helper_body}
+    }}
+
+    void free_extra() {{
+        TIMELY_HIP_CHECK(hipSetDevice(dev_id));
+        if (act_res_mid) (void)hipFree(act_res_mid);
+        if (act_post_norm) (void)hipFree(act_post_norm);
+        if (act_k_tmp) (void)hipFree(act_k_tmp);
+        for (int l = 0; l < CFG_L; ++l) {{
+{enorm["free_lines"]}
+        }}
     }}
 
     void run_attn_slice(hipStream_t st, hipblasHandle_t bh, int off, int len,
@@ -439,22 +627,19 @@ struct TP2RankState {{
             hip_bfloat16* vl = d_v_cache + (int64_t)l * lkv;
 
             run_qkv_proj(s_full, blas_full, M, lw, act_norm, act_qkv);
-            hipLaunchKernelGGL({qk_kernel},
-                dim3(M, CFG_HQ_SHARD + CFG_HK_SHARD), dim3(WF_SIZE), 0, s_full,
-                act_qkv, {qk_args}pos_ptr, sl_ptr, act_q, kl, vl,
-                M, CFG_HQ_SHARD, CFG_HK_SHARD, CFG_DH, CFG_BLOCK_SIZE, {qk_eps}CFG_ROPE_THETA);
-            run_attn_slice(s_full, blas_full, 0, M, kl, vl, sm_scale);
+            run_qk_rope_kv(s_full, M, lw, act_qkv, pos_ptr, sl_ptr, act_q, act_k_tmp, kl, vl);
+            run_attn_slice(s_full, blas_full, 0, M, {tp2_attn_k}, {tp2_attn_v}, sm_scale);
             gemm(s_full, blas_full, M, CFG_D, CFG_HQ_SHARD * CFG_DH, act_attn_out, lw.o_proj, act_proj_out);
             TIMELY_NCCL_CHECK(ncclAllReduce(act_proj_out, act_proj_out, (size_t)M * CFG_D, ncclBfloat16, ncclSum, comm, s_full));
-            run_res_norm(s_full, M, act_hidden, act_proj_out, lw.post_norm, act_norm);
+{tp2_post_attn_nb1}{tp2_res1_nb1}
 
             run_gate_up_proj(s_full, blas_full, M, lw, act_norm, act_gate_up);
             hipLaunchKernelGGL({act_kernel}, dim3(M), dim3(BLOCK_THREADS), 0, s_full,
                 act_gate_up, act_silu, M, CFG_I_SHARD);
             gemm(s_full, blas_full, M, CFG_D, CFG_I_SHARD, act_silu, lw.down_proj, act_down_out);
             TIMELY_NCCL_CHECK(ncclAllReduce(act_down_out, act_down_out, (size_t)M * CFG_D, ncclBfloat16, ncclSum, comm, s_full));
-            const hip_bfloat16* nw = (l + 1 < CFG_L) ? layers[l + 1].in_norm : w_final_norm;
-            run_res_norm(s_full, M, act_hidden, act_down_out, nw, act_norm);
+{tp2_post_ffn_nb1}            const hip_bfloat16* nw = (l + 1 < CFG_L) ? layers[l + 1].in_norm : w_final_norm;
+            run_res_norm(s_full, M, act_hidden, {tp2_d2_nb1}, nw, act_norm);
         }}
         if (num_samples > 0) {{
             hipLaunchKernelGGL(timely_gather_rows_bf16, dim3(num_samples), dim3(BLOCK_THREADS), 0, s_full,
@@ -493,18 +678,18 @@ struct TP2RankState {{
                 int o = offs[b], ln = lens[b];
                 if (l > 0) {{
                     TIMELY_HIP_CHECK(hipStreamWaitEvent(sc, ev_ar2_done[b], 0));
-                    run_res_norm(sc, ln, act_hidden + (size_t)o * CFG_D, act_down_out + (size_t)o * CFG_D,
+{tp2_post_ffn_nb2_loop}                    run_res_norm(sc, ln, act_hidden + (size_t)o * CFG_D, {tp2_d2_nb2},
                                  lw.in_norm, act_norm + (size_t)o * CFG_D);
                 }}
                 run_qkv_proj(sc, blas_comp, ln, lw, act_norm + (size_t)o * CFG_D,
                              act_qkv + (size_t)o * (CFG_HQ_SHARD + 2 * CFG_HK_SHARD) * CFG_DH);
-                hipLaunchKernelGGL({qk_kernel},
-                    dim3(ln, CFG_HQ_SHARD + CFG_HK_SHARD), dim3(WF_SIZE), 0, sc,
-                    act_qkv + (size_t)o * (CFG_HQ_SHARD + 2 * CFG_HK_SHARD) * CFG_DH,
-                    {qk_args}pos_ptr + o, sl_ptr + o,
-                    act_q + (size_t)o * CFG_HQ_SHARD * CFG_DH, kl, vl,
-                    ln, CFG_HQ_SHARD, CFG_HK_SHARD, CFG_DH, CFG_BLOCK_SIZE, {qk_eps}CFG_ROPE_THETA);
-                run_attn_slice(sc, blas_comp, o, ln, kl, vl, sm_scale);
+                run_qk_rope_kv(sc, ln, lw,
+                               act_qkv + (size_t)o * (CFG_HQ_SHARD + 2 * CFG_HK_SHARD) * CFG_DH,
+                               pos_ptr + o, sl_ptr + o,
+                               act_q + (size_t)o * CFG_HQ_SHARD * CFG_DH,
+                               act_k_tmp ? (act_k_tmp + (size_t)o * CFG_HK_SHARD * CFG_DH) : nullptr,
+                               kl, vl);
+                run_attn_slice(sc, blas_comp, o, ln, {tp2_attn_k}, {tp2_attn_v}, sm_scale);
                 gemm(sc, blas_comp, ln, CFG_D, CFG_HQ_SHARD * CFG_DH,
                      act_attn_out + (size_t)o * CFG_HQ_SHARD * CFG_DH, lw.o_proj,
                      act_proj_out + (size_t)o * CFG_D);
@@ -519,8 +704,7 @@ struct TP2RankState {{
             auto launch_ffn = [&](int b) {{
                 int o = offs[b], ln = lens[b];
                 TIMELY_HIP_CHECK(hipStreamWaitEvent(sc, ev_ar1_done[b], 0));
-                run_res_norm(sc, ln, act_hidden + (size_t)o * CFG_D, act_proj_out + (size_t)o * CFG_D,
-                             lw.post_norm, act_norm + (size_t)o * CFG_D);
+{tp2_post_attn_nb2}{tp2_res1_nb2}
                 run_gate_up_proj(sc, blas_comp, ln, lw, act_norm + (size_t)o * CFG_D,
                                  act_gate_up + (size_t)o * 2 * CFG_I_SHARD);
                 hipLaunchKernelGGL({act_kernel}, dim3(ln), dim3(BLOCK_THREADS), 0, sc,
@@ -547,7 +731,7 @@ struct TP2RankState {{
         for (int b = 0; b < 2; ++b) {{
             int o = offs[b], ln = lens[b];
             TIMELY_HIP_CHECK(hipStreamWaitEvent(sc, ev_ar2_done[b], 0));
-            run_res_norm(sc, ln, act_hidden + (size_t)o * CFG_D, act_down_out + (size_t)o * CFG_D,
+{tp2_post_ffn_nb2_final}            run_res_norm(sc, ln, act_hidden + (size_t)o * CFG_D, {tp2_d2_nb2},
                          w_final_norm, act_norm + (size_t)o * CFG_D);
         }}
         if (num_samples > 0) {{
@@ -605,6 +789,7 @@ TimelyTP2Handle* timely_tp2_create(const char* model_dir, int dev0, int dev1) {{
 void timely_tp2_destroy(TimelyTP2Handle* h) {{
     if (!h) return;
     h->sync_all();
+    for (int r = 0; r < CFG_TP; ++r) h->ranks[r].free_extra();
     delete h;
 }}
 
@@ -1196,10 +1381,89 @@ def emit_1p1d_engine_cpp(host_ir: L3HostIR) -> str:
             "            res_buf, norm_w, out_norm, ln, CFG_D, CFG_RMS_EPS);"
         )
     )
+    pd_resnorm_out_body = (
+        "        hipLaunchKernelGGL(timely_fused_residual_rms_norm_out_bf16, dim3(ln), dim3(BLOCK_THREADS), 0, s_comp,\n"
+        "            a_buf, b_buf, norm_w, res_out_buf, out_norm, ln, CFG_D, CFG_RMS_EPS);"
+        if ir["fuse_res_norm"]
+        else (
+            "        hipLaunchKernelGGL(timely_residual_add_out_bf16, dim3(ln), dim3(BLOCK_THREADS), 0, s_comp,\n"
+            "            a_buf, b_buf, res_out_buf, ln, CFG_D);\n"
+            "        hipLaunchKernelGGL(timely_rms_norm_bf16, dim3(ln), dim3(BLOCK_THREADS), 0, s_comp,\n"
+            "            res_out_buf, norm_w, out_norm, ln, CFG_D, CFG_RMS_EPS);"
+        )
+    )
+    pd_qk_helper_body = _build_qk_rope_kv_helper(
+        ir=ir, qk_kernel=qk_kernel, qk_args=qk_args, qk_eps=qk_eps,
+        stream_expr="s_comp", hq_expr="CFG_HQ", hk_expr="CFG_HK",
+    )
+    enorm = _extra_norm_weight_helpers(ir)
+    pd_attn_k = "kl" if ir["attn_k_src"] == "k" else "vl"
+    pd_attn_v = "vl" if ir["attn_v_src"] == "v" else "kl"
+    pd_attn_k_p = "kl_p" if ir["attn_k_src"] == "k" else "vl_p"
+    pd_attn_v_p = "vl_p" if ir["attn_v_src"] == "v" else "kl_p"
+    pd_pre_ffn_w = f"lw.{ir['pre_ffn_norm_w']}"
+    pd_extra_act_allocs = ""
+    if ir["res2_reads_orig_h"]:
+        pd_extra_act_allocs += "        TIMELY_HIP_CHECK(hipMalloc(&act_res_mid,  T * CFG_D * 2));\n"
+    if enorm["need_post_norm_buf"]:
+        pd_extra_act_allocs += "        TIMELY_HIP_CHECK(hipMalloc(&act_post_norm, T * CFG_D * 2));\n"
+    if ir["kv_mode"] in ("dup_k", "dup_v"):
+        pd_extra_act_allocs += "        TIMELY_HIP_CHECK(hipMalloc(&act_k_tmp,    T * CFG_HK * CFG_DH * 2));\n"
+    pd_post_norm_load = (
+        '            layers[l].post_norm = (hip_bfloat16*)loader.load_to_device(p + "post_attention_layernorm.weight", (uint64_t)CFG_D * 2);'
+        if ir["pre_ffn_norm_w"] == "post_norm"
+        else ""
+    )
+
+    def _pd_res_ffn_block(prefix: str, ln_expr: str) -> str:
+        s_expr = f"{prefix}s_comp"
+        h_buf = f"{prefix}act_hidden"
+        p_buf = f"{prefix}act_proj_out"
+        pn_buf = f"{prefix}act_post_norm"
+        rm_buf = f"{prefix}act_res_mid"
+        n_buf = f"{prefix}act_norm"
+        gu_buf = f"{prefix}act_gate_up"
+        si_buf = f"{prefix}act_silu"
+        dn_buf = f"{prefix}act_down_out"
+        lines = []
+        if ir["post_attn_norm_w"]:
+            lines.append(
+                f"            hipLaunchKernelGGL(timely_rms_norm_bf16, dim3({ln_expr}), dim3(BLOCK_THREADS), 0, {s_expr},\n"
+                f"                {p_buf}, lw.{ir['post_attn_norm_w']}, {pn_buf}, {ln_expr}, CFG_D, CFG_RMS_EPS);"
+            )
+            d1 = pn_buf
+        else:
+            d1 = p_buf
+        if ir["res2_reads_orig_h"]:
+            lines.append(f"            {prefix}run_res_norm_out({ln_expr}, {h_buf}, {d1}, {pd_pre_ffn_w}, {rm_buf}, {n_buf});")
+        else:
+            lines.append(f"            {prefix}run_res_norm({ln_expr}, {h_buf}, {d1}, {pd_pre_ffn_w}, {n_buf});")
+        lines.append(f"            {prefix}run_gate_up_proj({ln_expr}, lw, {n_buf}, {gu_buf});")
+        lines.append(
+            f"            hipLaunchKernelGGL({act_kernel}, dim3({ln_expr}), dim3(BLOCK_THREADS), 0, {s_expr},\n"
+            f"                {gu_buf}, {si_buf}, {ln_expr}, CFG_I);"
+        )
+        lines.append(f"            {prefix}gemm({ln_expr}, CFG_D, CFG_I, {si_buf}, lw.down_proj, {dn_buf});")
+        if ir["post_ffn_norm_w"]:
+            lines.append(
+                f"            hipLaunchKernelGGL(timely_rms_norm_bf16, dim3({ln_expr}), dim3(BLOCK_THREADS), 0, {s_expr},\n"
+                f"                {dn_buf}, lw.{ir['post_ffn_norm_w']}, {pn_buf}, {ln_expr}, CFG_D, CFG_RMS_EPS);"
+            )
+            d2 = pn_buf
+        else:
+            d2 = dn_buf
+        nw_expr = f"(l + 1 < CFG_L) ? {prefix}layers[l + 1].in_norm : {prefix}w_final_norm"
+        lines.append(f"            const hip_bfloat16* nw = {nw_expr};")
+        lines.append(f"            {prefix}run_res_norm({ln_expr}, {h_buf}, {d2}, nw, {n_buf});")
+        return "\n".join(lines)
+
+    pd_dec1_tail = _pd_res_ffn_block("", "1")
+    pd_decb_tail = _pd_res_ffn_block("", "B")
+    pd_pre_tail = _pd_res_ffn_block("np.", "chunk")
 
     return f'''// Auto-generated by TimelyRT L3 Host IR -> Pure Library Real-Weight 1P1D Engine (Audit #1, #5)
 // Module: {host_ir.module_name} | Mode: {host_ir.deployment_mode}
-// Lowered AST/L2 features: qk_norm={ir["has_qknorm"]}, act={act_kernel}, merge_qkv={ir["merge_qkv"]}, merge_gate_up={ir["merge_gate_up"]}, fuse_res_norm={ir["fuse_res_norm"]}
+// Lowered AST/L2 features: qk_norm={ir["has_qknorm"]}, act={act_kernel}, merge_qkv={ir["merge_qkv"]}, merge_gate_up={ir["merge_gate_up"]}, fuse_res_norm={ir["fuse_res_norm"]}, kv_mode={ir["kv_mode"]}, attn_kv=({ir["attn_k_src"]},{ir["attn_v_src"]}), res2_orig_h={ir["res2_reads_orig_h"]}
 // Uses Matrix-Core FlashAttention-2 (`timely_run_flash_prefill_gqa_bf16`) + exact `timeof(K_pre[l])` P2P!
 
 #include <hip/hip_runtime.h>
@@ -1247,7 +1511,7 @@ static constexpr int CFG_FUSE_RES_NORM = {1 if ir["fuse_res_norm"] else 0};
 
 struct FullLayerWeights {{
     hip_bfloat16 *in_norm = nullptr, *qkv_w = nullptr, *q_norm = nullptr, *k_norm = nullptr;
-    hip_bfloat16 *o_proj = nullptr, *post_norm = nullptr, *gate_up_w = nullptr, *down_proj = nullptr;
+    hip_bfloat16 *o_proj = nullptr, *post_norm = nullptr, *gate_up_w = nullptr, *down_proj = nullptr;{enorm["struct_decls"]}
 }};
 
 struct P1D1Node {{
@@ -1268,6 +1532,7 @@ struct P1D1Node {{
     hip_bfloat16 *act_hidden = nullptr, *act_norm = nullptr, *act_qkv = nullptr;
     hip_bfloat16 *act_q = nullptr, *act_attn_out = nullptr, *act_proj_out = nullptr;
     hip_bfloat16 *act_gate_up = nullptr, *act_silu = nullptr, *act_down_out = nullptr;
+    hip_bfloat16 *act_res_mid = nullptr, *act_post_norm = nullptr, *act_k_tmp = nullptr;
     hip_bfloat16 *act_sample_h = nullptr, *act_logits = nullptr;
     hip_bfloat16 *d_k_cache = nullptr, *d_v_cache = nullptr;
     int32_t *d_tok_ids = nullptr, *d_positions = nullptr, *d_slots = nullptr, *d_req_idx = nullptr;
@@ -1289,6 +1554,22 @@ struct P1D1Node {{
         w_embed = (hip_bfloat16*)loader.load_to_device("model.embed_tokens.weight", emb_b);
         w_final_norm = (hip_bfloat16*)loader.load_to_device("model.norm.weight", (uint64_t)CFG_D * 2);
         w_lm_head = loader.has("lm_head.weight") ? (hip_bfloat16*)loader.load_to_device("lm_head.weight", emb_b) : w_embed;
+        auto load_norm1d = [&](const std::string& p, const std::string& nm) -> hip_bfloat16* {{
+            const std::string cands[5] = {{
+                p + nm + ".weight", p + "self_attn." + nm + ".weight",
+                p + "mlp." + nm + ".weight", p + nm + "_layernorm.weight",
+                p + "post_attention_layernorm.weight",
+            }};
+            for (const auto& k : cands) {{
+                if (loader.has(k)) return (hip_bfloat16*)loader.load_to_device(k, (uint64_t)CFG_D * 2);
+            }}
+            hip_bfloat16* dp = nullptr;
+            TIMELY_HIP_CHECK(hipMalloc(&dp, (size_t)CFG_D * 2));
+            std::vector<hip_bfloat16> ones(CFG_D, hip_bfloat16(1.0f));
+            TIMELY_HIP_CHECK(hipMemcpy(dp, ones.data(), (size_t)CFG_D * 2, hipMemcpyHostToDevice));
+            return dp;
+        }};
+        (void)load_norm1d;
         for (int l = 0; l < CFG_L; ++l) {{
             std::string p = "model.layers." + std::to_string(l) + ".";
             layers[l].in_norm = (hip_bfloat16*)loader.load_to_device(p + "input_layernorm.weight", (uint64_t)CFG_D * 2);
@@ -1300,7 +1581,8 @@ struct P1D1Node {{
                 layers[l].k_norm = (hip_bfloat16*)loader.load_to_device(p + "self_attn.k_norm.weight", (uint64_t)CFG_DH * 2);
             }}
             layers[l].o_proj = (hip_bfloat16*)loader.load_to_device(p + "self_attn.o_proj.weight", (uint64_t)CFG_D * CFG_HQ * CFG_DH * 2);
-            layers[l].post_norm = (hip_bfloat16*)loader.load_to_device(p + "post_attention_layernorm.weight", (uint64_t)CFG_D * 2);
+{pd_post_norm_load}
+{enorm["load_lines"]}
             layers[l].gate_up_w = (hip_bfloat16*)loader.load_merged_rows_to_device(
                 {{p + "mlp.gate_proj.weight", p + "mlp.up_proj.weight"}}, gb);
             layers[l].down_proj = (hip_bfloat16*)loader.load_to_device(p + "mlp.down_proj.weight", (uint64_t)CFG_D * CFG_I * 2);
@@ -1316,7 +1598,7 @@ struct P1D1Node {{
         TIMELY_HIP_CHECK(hipMalloc(&act_gate_up,  T * 2 * CFG_I * 2));
         TIMELY_HIP_CHECK(hipMalloc(&act_silu,     T * CFG_I * 2));
         TIMELY_HIP_CHECK(hipMalloc(&act_down_out, T * CFG_D * 2));
-        TIMELY_HIP_CHECK(hipMalloc(&act_sample_h, (size_t)MAX_DEC_REQS * CFG_D * 2));
+{pd_extra_act_allocs}        TIMELY_HIP_CHECK(hipMalloc(&act_sample_h, (size_t)MAX_DEC_REQS * CFG_D * 2));
         TIMELY_HIP_CHECK(hipMalloc(&act_logits,   (size_t)MAX_DEC_REQS * CFG_V * 2));
 
         uint64_t half_kv = (uint64_t)CFG_L * num_kv_blocks * CFG_BLOCK_SIZE * CFG_HK * CFG_DH * 2ULL;
@@ -1371,6 +1653,28 @@ struct P1D1Node {{
 {pd_resnorm_body}
     }}
 
+    void run_res_norm_out(int ln, const hip_bfloat16* a_buf, const hip_bfloat16* b_buf,
+                          const hip_bfloat16* norm_w, hip_bfloat16* res_out_buf, hip_bfloat16* out_norm) {{
+{pd_resnorm_out_body}
+    }}
+
+    void run_qk_rope_kv(int ln, const FullLayerWeights& lw,
+                        const hip_bfloat16* qkv_buf, const int32_t* pos_p, const int32_t* sl_p,
+                        hip_bfloat16* q_out, hip_bfloat16* k_tmp, hip_bfloat16* kl, hip_bfloat16* vl) {{
+        (void)lw; (void)k_tmp;
+{pd_qk_helper_body}
+    }}
+
+    void free_extra() {{
+        TIMELY_HIP_CHECK(hipSetDevice(dev_id));
+        if (act_res_mid) (void)hipFree(act_res_mid);
+        if (act_post_norm) (void)hipFree(act_post_norm);
+        if (act_k_tmp) (void)hipFree(act_k_tmp);
+        for (int l = 0; l < CFG_L; ++l) {{
+{enorm["free_lines"]}
+        }}
+    }}
+
     int32_t run_decode_token(int32_t tok_id, int pos, hipEvent_t* wait_per_layer_ev, hipEvent_t wait_bulk_ev) {{
         TIMELY_HIP_CHECK(hipSetDevice(dev_id));
         int32_t ri = 0, sr = 0, sq = 0;
@@ -1395,22 +1699,13 @@ struct P1D1Node {{
             hip_bfloat16* kl = d_k_cache + (int64_t)l * lkv;
             hip_bfloat16* vl = d_v_cache + (int64_t)l * lkv;
             run_qkv_proj(1, lw, act_norm, act_qkv);
-            hipLaunchKernelGGL({qk_kernel},
-                dim3(1, CFG_HQ + CFG_HK), dim3(WF_SIZE), 0, s_comp,
-                act_qkv, {qk_args}d_positions, d_slots,
-                act_q, kl, vl, 1, CFG_HQ, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, {qk_eps}CFG_ROPE_THETA);
+            run_qk_rope_kv(1, lw, act_qkv, d_positions, d_slots, act_q, act_k_tmp, kl, vl);
             hipLaunchKernelGGL(timely_paged_gqa_attention_bf16,
                 dim3(1, CFG_HQ), dim3(BLOCK_THREADS), 0, s_comp,
-                act_q, kl, vl, d_block_tables, d_req_idx, d_positions,
+                act_q, {pd_attn_k}, {pd_attn_v}, d_block_tables, d_req_idx, d_positions,
                 act_attn_out, 1, CFG_HQ, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, max_blocks_per_req, sm_scale);
             gemm(1, CFG_D, CFG_HQ * CFG_DH, act_attn_out, lw.o_proj, act_proj_out);
-            run_res_norm(1, act_hidden, act_proj_out, lw.post_norm, act_norm);
-            run_gate_up_proj(1, lw, act_norm, act_gate_up);
-            hipLaunchKernelGGL({act_kernel}, dim3(1), dim3(BLOCK_THREADS), 0, s_comp,
-                act_gate_up, act_silu, 1, CFG_I);
-            gemm(1, CFG_D, CFG_I, act_silu, lw.down_proj, act_down_out);
-            const hip_bfloat16* nw = (l + 1 < CFG_L) ? layers[l + 1].in_norm : w_final_norm;
-            run_res_norm(1, act_hidden, act_down_out, nw, act_norm);
+{pd_dec1_tail}
         }}
         hipLaunchKernelGGL(timely_gather_rows_bf16, dim3(1), dim3(BLOCK_THREADS), 0, s_comp,
             act_norm, d_samp_rows, act_sample_h, 1, CFG_D);
@@ -1454,22 +1749,13 @@ struct P1D1Node {{
             hip_bfloat16* kl = d_k_cache + (int64_t)l * lkv;
             hip_bfloat16* vl = d_v_cache + (int64_t)l * lkv;
             run_qkv_proj(B, lw, act_norm, act_qkv);
-            hipLaunchKernelGGL({qk_kernel},
-                dim3(B, CFG_HQ + CFG_HK), dim3(WF_SIZE), 0, s_comp,
-                act_qkv, {qk_args}d_positions, d_slots,
-                act_q, kl, vl, B, CFG_HQ, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, {qk_eps}CFG_ROPE_THETA);
+            run_qk_rope_kv(B, lw, act_qkv, d_positions, d_slots, act_q, act_k_tmp, kl, vl);
             hipLaunchKernelGGL(timely_paged_gqa_attention_bf16,
                 dim3(B, CFG_HQ), dim3(BLOCK_THREADS), 0, s_comp,
-                act_q, kl, vl, d_block_tables, d_req_idx, d_positions,
+                act_q, {pd_attn_k}, {pd_attn_v}, d_block_tables, d_req_idx, d_positions,
                 act_attn_out, B, CFG_HQ, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, max_blocks_per_req, sm_scale);
             gemm(B, CFG_D, CFG_HQ * CFG_DH, act_attn_out, lw.o_proj, act_proj_out);
-            run_res_norm(B, act_hidden, act_proj_out, lw.post_norm, act_norm);
-            run_gate_up_proj(B, lw, act_norm, act_gate_up);
-            hipLaunchKernelGGL({act_kernel}, dim3(B), dim3(BLOCK_THREADS), 0, s_comp,
-                act_gate_up, act_silu, B, CFG_I);
-            gemm(B, CFG_D, CFG_I, act_silu, lw.down_proj, act_down_out);
-            const hip_bfloat16* nw = (l + 1 < CFG_L) ? layers[l + 1].in_norm : w_final_norm;
-            run_res_norm(B, act_hidden, act_down_out, nw, act_norm);
+{pd_decb_tail}
         }}
         hipLaunchKernelGGL(timely_gather_rows_bf16, dim3(B), dim3(BLOCK_THREADS), 0, s_comp,
             act_norm, d_samp_rows, act_sample_h, B, CFG_D);
@@ -1512,6 +1798,8 @@ Timely1P1DHandle* timely_1p1d_create(const char* model_dir, int dev_p, int dev_d
 
 void timely_1p1d_destroy(Timely1P1DHandle* h) {{
     if (!h) return;
+    h->node_p.free_extra();
+    h->node_d.free_extra();
     delete h;
 }}
 
@@ -1563,10 +1851,7 @@ void timely_1p1d_prefill_and_transfer_g(
             hip_bfloat16* vl_p = np.d_v_cache + (int64_t)l * lkv;
 
             np.run_qkv_proj(chunk, lw, np.act_norm, np.act_qkv);
-            hipLaunchKernelGGL({qk_kernel},
-                dim3(chunk, CFG_HQ + CFG_HK), dim3(WF_SIZE), 0, np.s_comp,
-                np.act_qkv, {qk_args}np.d_positions, np.d_slots,
-                np.act_q, kl_p, vl_p, chunk, CFG_HQ, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, {qk_eps}CFG_ROPE_THETA);
+            np.run_qk_rope_kv(chunk, lw, np.act_qkv, np.d_positions, np.d_slots, np.act_q, np.act_k_tmp, kl_p, vl_p);
 
             if (stream_mode && (((l + 1) % G == 0) || (l == CFG_L - 1))) {{
                 int l_start = (l / G) * G;
@@ -1585,18 +1870,12 @@ void timely_1p1d_prefill_and_transfer_g(
 
             // Round 3 Audit P1-6: Single-Kernel On-Chip MMAC FlashAttention-2 Causal Prefill!
             timely_run_flash_prefill_gqa_bf16(
-                np.s_comp, np.blas, np.flash_sc, np.act_q, kl_p, vl_p,
+                np.s_comp, np.blas, np.flash_sc, np.act_q, {pd_attn_k_p}, {pd_attn_v_p},
                 np.d_block_tables, np.act_attn_out, 0, chunk, off,
                 CFG_HQ, CFG_HK, CFG_DH, CFG_BLOCK_SIZE, sm_scale);
 
             np.gemm(chunk, CFG_D, CFG_HQ * CFG_DH, np.act_attn_out, lw.o_proj, np.act_proj_out);
-            np.run_res_norm(chunk, np.act_hidden, np.act_proj_out, lw.post_norm, np.act_norm);
-            np.run_gate_up_proj(chunk, lw, np.act_norm, np.act_gate_up);
-            hipLaunchKernelGGL({act_kernel}, dim3(chunk), dim3(BLOCK_THREADS), 0, np.s_comp,
-                np.act_gate_up, np.act_silu, chunk, CFG_I);
-            np.gemm(chunk, CFG_D, CFG_I, np.act_silu, lw.down_proj, np.act_down_out);
-            const hip_bfloat16* nw = (l + 1 < CFG_L) ? np.layers[l + 1].in_norm : np.w_final_norm;
-            np.run_res_norm(chunk, np.act_hidden, np.act_down_out, nw, np.act_norm);
+{pd_pre_tail}
         }}
         if (is_last_chunk) {{
             h_sr_val = chunk - 1; h_sq_val = 0;

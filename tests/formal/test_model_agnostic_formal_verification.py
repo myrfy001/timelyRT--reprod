@@ -2042,6 +2042,305 @@ def dual_mlp_layer(h: Tile["N,D"], w, K, V_cache, *, l, r, pos):
         assert not tv_lb.ok and any("AffineStrideError" in e and "bad_lb_dh" in e for e in tv_lb.errors), tv_lb
 
 
+def test_fv15_all_backends_euf_equivalence_and_ssa_mutation_fidelity() -> None:
+    """FV-Round 15: Extend EUF Symbolic Term-Graph Translation Validation (`T_L1 === T_emitted`
+    and `S_L1 === S_emitted`) and real SSA dataflow lowering to ALL 5 deployment backends
+    (`single_dense`, `tp_overlap`, `pd_stream`, `qwen3_moe`, `qwen35_hybrid`).
+
+    Verifies:
+      1. Every backend records its target tag in `tv.checked_targets` (`tp_overlap`, `pd_stream`,
+         `qwen3_moe`, `qwen35_hybrid`) and validates BOTH microbatch/branch paths (`run_nb1`+`run_nb2`,
+         prefill+decode, `hybrid_full_layer`+`hybrid_linear_layer`).
+      2. SSA mutations (`mut_res: h_mid -> h`, `K <-> V_cache`, `V_cache <- k`, `attn(q, K, K)`,
+         and `Gemma4Norm` 4-norm with TP>1 replicated `norm_1d` accounting) compile with distinct
+         emitted C++ SHA-256 and pass full EUF equivalence.
+      3. Tampering emitted C++ or injecting an unsupported custom op in ANY of the 4 backends
+         triggers `[EUFEquivalenceError]` (never silent `ok=True`).
+    """
+    import hashlib
+    from timelyrt.driver import compile_specs
+    from timelyrt.passes import run_optimization_pipeline
+    from timelyrt.passes.host_kernel_coplan import infer_dense_layer_extra_specs
+    from timelyrt.semantics.checker import check_module
+    from timelyrt.semantics.translation_validator import validate_translation
+
+    def _sha(p: str) -> str:
+        return hashlib.sha256(Path(p).read_bytes()).hexdigest()
+
+    def _run_tv(spec_paths: list[Path], out_dir: Path, name: str):
+        r = compile_specs(spec_paths, out_dir, module_name=name, validate_ir=True)
+        assert r.ok, f"{name} compile failed: {r.errors}"
+        l1 = parse_files(spec_paths, module_name=name)
+        l2, hir, _, _ = run_optimization_pipeline(l1, check_module(l1))
+        cpp = Path(r.emitted_files["host_cpp"]).read_text(encoding="utf-8")
+        hip = Path(r.emitted_files["kernel_hip"]).read_text(encoding="utf-8")
+        tv = validate_translation(l1, l2, hir, emitted_cpp=cpp, emitted_hip=hip)
+        assert tv.ok, f"{name} TV failed: {tv.errors}"
+        return r, l1, l2, hir, cpp, hip, tv
+
+    dense_src = Path("src/specs/models/qwen3_dense.py").read_text(encoding="utf-8")
+    moe_src = Path("src/specs/models/qwen3_moe.py").read_text(encoding="utf-8")
+    hyb_src = Path("src/specs/models/qwen35_hybrid.py").read_text(encoding="utf-8")
+
+    gemma_tp_spec = """
+import timely
+from timely import Tile, dense, paged, singleton
+
+MODEL_ARCH = "qwen3_dense"
+MODEL_NAME = "Gemma4Norm-TP"
+L = 4
+D = 1024
+I = 2816
+V = 4096
+Hq = 16
+Hk = 4
+Dh = 64
+R = 16
+S = 1024
+TIED_EMBEDDINGS = True
+
+K = timely.State((L, R, S, Hk, Dh), (dense, singleton, paged(16), dense, dense), dtype="bf16")
+V_cache = timely.State((L, R, S, Hk, Dh), (dense, singleton, paged(16), dense, dense), dtype="bf16")
+
+@timely.func
+def gemma4_tp_layer(h: Tile["N,D"], w, K, V_cache, *, l, r, pos):
+    h_n = timely.rms_norm(h, w.in_norm)
+    q = timely.linear(h_n, w.q_proj)
+    k = timely.linear(h_n, w.k_proj)
+    v = timely.linear(h_n, w.v_proj)
+    q, k = timely.qk_norm(q, k, w.q_norm, w.k_norm)
+    q, k = timely.rope(q, k, pos)
+    timely.store(K[l, r, pos:pos+N], k)
+    timely.store(V_cache[l, r, pos:pos+N], v)
+    a = timely.attn(q, timely.load(K[l, r, :pos+N]), timely.load(V_cache[l, r, :pos+N]))
+    o = timely.rms_norm(timely.linear(a, w.o_proj), w.post_attn_norm)
+    h_mid = timely.residual_add(h, o)
+    h_f = timely.rms_norm(h_mid, w.pre_ffn_norm)
+    act = timely.silu_mul(timely.linear(h_f, w.gate_proj), timely.linear(h_f, w.up_proj))
+    d = timely.rms_norm(timely.linear(act, w.down_proj), w.post_ffn_norm)
+    return timely.residual_add(h_mid, d)
+"""
+
+    tp_flow = Path("src/specs/flows/tp_overlap.py")
+    hw_2x = Path("src/specs/hardware/k500sm_2x_pcie.py")
+    pd_flow = Path("src/specs/flows/pd_streaming.py")
+    hw_1p1d = Path("src/specs/hardware/k500sm_1p1d.py")
+    cb_flow = Path("src/specs/flows/continuous_batch.py")
+    hw_1x = Path("src/specs/hardware/k500sm_1x.py")
+
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+
+        # ---- 1. TP=2 (`tp_overlap`): base + SSA mutations + Gemma4Norm + negative controls ----
+        f_d_base = td_p / "d_base.py"
+        f_d_base.write_text(dense_src, encoding="utf-8")
+        f_d_res = td_p / "d_res.py"
+        f_d_res.write_text(
+            dense_src.replace(
+                "return timely.residual_add(h_mid, timely.linear(act, w.down_proj))",
+                "return timely.residual_add(h, timely.linear(act, w.down_proj))",
+            ),
+            encoding="utf-8",
+        )
+        f_d_swap = td_p / "d_swap.py"
+        f_d_swap.write_text(
+            dense_src.replace("timely.store(K[l, r, pos:pos+N], k)", "timely.store(K[l, r, pos:pos+N], v)")
+                     .replace("timely.store(V_cache[l, r, pos:pos+N], v)", "timely.store(V_cache[l, r, pos:pos+N], k)"),
+            encoding="utf-8",
+        )
+        f_d_dupk = td_p / "d_dupk.py"
+        f_d_dupk.write_text(
+            dense_src.replace("timely.store(V_cache[l, r, pos:pos+N], v)", "timely.store(V_cache[l, r, pos:pos+N], k)"),
+            encoding="utf-8",
+        )
+        f_d_gemma = td_p / "d_gemma.py"
+        f_d_gemma.write_text(gemma_tp_spec, encoding="utf-8")
+
+        r_tp_base, l1_tp, l2_tp, hir_tp, cpp_tp_base, hip_tp_base, tv_tp_base = _run_tv(
+            [f_d_base, tp_flow, hw_2x], td_p / "tp_base", "fv15_tp_base"
+        )
+        assert "cpp" in tv_tp_base.checked_targets and "tp_overlap" in tv_tp_base.checked_targets
+        tp_shas = {_sha(r_tp_base.emitted_files["host_cpp"])}
+        for tag, fp in (("res", f_d_res), ("swap", f_d_swap), ("dupk", f_d_dupk), ("gemma", f_d_gemma)):
+            r_m, _, l2_m, _, cpp_m, _, tv_m = _run_tv([fp, tp_flow, hw_2x], td_p / f"tp_{tag}", f"fv15_tp_{tag}")
+            assert "tp_overlap" in tv_m.checked_targets
+            tp_shas.add(_sha(r_m.emitted_files["host_cpp"]))
+            if tag == "res":
+                assert "run_res_norm_out(" in cpp_m and "act_res_mid" in cpp_m
+            elif tag == "dupk":
+                assert "timely_unfused_kv_store_bf16" in cpp_m
+            elif tag == "gemma":
+                # Verify TP>1 keeps 1D norms replicated (3 * 1024 * 2 B = 6144 B/layer, NOT divided by tp=2!)
+                ex = infer_dense_layer_extra_specs(l2_m.layer_blocks[0].ops, l2_m.constants, tp=2)
+                assert ex["extra_weights_bytes_per_layer"] == 3 * 1024 * 2, ex
+                assert "lw.post_attn_norm" in cpp_m and "lw.pre_ffn_norm" in cpp_m and "lw.post_ffn_norm" in cpp_m
+        assert len(tp_shas) == 5, "All 5 TP variants must emit distinct C++ SHA-256"
+
+        # Negative controls on TP: tamper run_nb1 AND tamper run_nb2 separately
+        tv_tp_bad_nb1 = validate_translation(
+            l1_tp, l2_tp, hir_tp,
+            emitted_cpp=cpp_tp_base.replace("run_attn_slice(s_full, blas_full, 0, M, kl, vl,", "run_attn_slice(s_full, blas_full, 0, M, vl, kl,", 1),
+            emitted_hip=hip_tp_base,
+        )
+        assert not tv_tp_bad_nb1.ok and any("EUFEquivalenceError" in e and "run_nb1" in e for e in tv_tp_bad_nb1.errors), tv_tp_bad_nb1
+
+        tv_tp_bad_nb2 = validate_translation(
+            l1_tp, l2_tp, hir_tp,
+            emitted_cpp=cpp_tp_base.replace("run_attn_slice(sc, blas_comp, o, ln, kl, vl,", "run_attn_slice(sc, blas_comp, o, ln, vl, kl,", 1),
+            emitted_hip=hip_tp_base,
+        )
+        assert not tv_tp_bad_nb2.ok and any("EUFEquivalenceError" in e and "run_nb2" in e for e in tv_tp_bad_nb2.errors), tv_tp_bad_nb2
+
+        # Negative control: unsupported custom linear op on TP must fail EUF (never silent ok=True!)
+        f_d_custom = td_p / "d_custom.py"
+        f_d_custom.write_text(
+            dense_src.replace(
+                "act = timely.silu_mul(timely.linear(h_f, w.gate_proj), timely.linear(h_f, w.up_proj))",
+                "h_c = timely.linear(h_f, w.custom_proj)\n    act = timely.silu_mul(timely.linear(h_c, w.gate_proj), timely.linear(h_c, w.up_proj))",
+            ),
+            encoding="utf-8",
+        )
+        r_tp_cust = compile_specs([f_d_custom, tp_flow, hw_2x], td_p / "tp_cust", module_name="fv15_tp_cust", validate_ir=True)
+        assert not r_tp_cust.ok and any("EUFEquivalenceError" in e for e in r_tp_cust.errors), r_tp_cust
+
+        # ---- 2. 1P1D (`pd_stream`): base + SSA mutations + Gemma4Norm + negative control ----
+        r_pd_base, l1_pd, l2_pd, hir_pd, cpp_pd_base, hip_pd_base, tv_pd_base = _run_tv(
+            [f_d_base, pd_flow, hw_1p1d], td_p / "pd_base", "fv15_pd_base"
+        )
+        assert "cpp" in tv_pd_base.checked_targets and "pd_stream" in tv_pd_base.checked_targets
+        pd_shas = {_sha(r_pd_base.emitted_files["host_cpp"])}
+        for tag, fp in (("res", f_d_res), ("swap", f_d_swap), ("dupk", f_d_dupk), ("gemma", f_d_gemma)):
+            r_m, _, _, _, _, _, tv_m = _run_tv([fp, pd_flow, hw_1p1d], td_p / f"pd_{tag}", f"fv15_pd_{tag}")
+            assert "pd_stream" in tv_m.checked_targets
+            pd_shas.add(_sha(r_m.emitted_files["host_cpp"]))
+        assert len(pd_shas) == 5, "All 5 1P1D variants must emit distinct C++ SHA-256"
+
+        tv_pd_bad = validate_translation(
+            l1_pd, l2_pd, hir_pd,
+            emitted_cpp=cpp_pd_base.replace("np.act_q, kl_p, vl_p,", "np.act_q, vl_p, kl_p,", 1),
+            emitted_hip=hip_pd_base,
+        )
+        assert not tv_pd_bad.ok and any("EUFEquivalenceError" in e and "pd_stream:prefill" in e for e in tv_pd_bad.errors), tv_pd_bad
+
+        # ---- 3. MoE (`qwen3_moe`): base + SSA mutations + negative controls ----
+        f_m_base = td_p / "m_base.py"
+        f_m_base.write_text(moe_src, encoding="utf-8")
+        f_m_res = td_p / "m_res.py"
+        f_m_res.write_text(
+            moe_src.replace(
+                "return timely.residual_add(h_mid, timely.moe_ffn(",
+                "return timely.residual_add(h, timely.moe_ffn(",
+            ),
+            encoding="utf-8",
+        )
+        f_m_swap = td_p / "m_swap.py"
+        f_m_swap.write_text(
+            moe_src.replace("timely.store(K[l, r, pos:pos+N], k)", "timely.store(K[l, r, pos:pos+N], v)")
+                   .replace("timely.store(V_cache[l, r, pos:pos+N], v)", "timely.store(V_cache[l, r, pos:pos+N], k)"),
+            encoding="utf-8",
+        )
+        f_m_dupk = td_p / "m_dupk.py"
+        f_m_dupk.write_text(
+            moe_src.replace("timely.store(V_cache[l, r, pos:pos+N], v)", "timely.store(V_cache[l, r, pos:pos+N], k)"),
+            encoding="utf-8",
+        )
+
+        r_m_base, l1_m, l2_m, hir_m, cpp_m_base, hip_m_base, tv_m_base = _run_tv(
+            [f_m_base, cb_flow, hw_2x], td_p / "m_base", "fv15_m_base"
+        )
+        assert "cpp" in tv_m_base.checked_targets and "qwen3_moe" in tv_m_base.checked_targets
+        m_shas = {_sha(r_m_base.emitted_files["host_cpp"])}
+        for tag, fp in (("res", f_m_res), ("swap", f_m_swap), ("dupk", f_m_dupk)):
+            r_m, _, _, _, cpp_m, _, tv_m = _run_tv([fp, cb_flow, hw_2x], td_p / f"m_{tag}", f"fv15_m_{tag}")
+            assert "qwen3_moe" in tv_m.checked_targets
+            m_shas.add(_sha(r_m.emitted_files["host_cpp"]))
+            if tag == "res":
+                assert "timely_fused_residual_rms_norm_out_bf16" in cpp_m
+        assert len(m_shas) == 4, "All 4 MoE variants must emit distinct C++ SHA-256"
+
+        tv_m_bad = validate_translation(
+            l1_m, l2_m, hir_m,
+            emitted_cpp=cpp_m_base.replace("scatter_ffn_pack_mb(slab, mb, 1, sp);", "// dropped_experts;", 1),
+            emitted_hip=hip_m_base,
+        )
+        assert not tv_m_bad.ok and any("EUFEquivalenceError" in e and "qwen3_moe" in e for e in tv_m_bad.errors), tv_m_bad
+
+        # ---- 4. Hybrid (`qwen35_hybrid`): base + full/linear SSA mutations + negative controls ----
+        f_h_base = td_p / "h_base.py"
+        f_h_base.write_text(hyb_src, encoding="utf-8")
+        f_h_swap = td_p / "h_swap.py"
+        f_h_swap.write_text(
+            hyb_src.replace("timely.store(K[l, r, pos:pos+N], k)", "timely.store(K[l, r, pos:pos+N], v)")
+                   .replace("timely.store(V_cache[l, r, pos:pos+N], v)", "timely.store(V_cache[l, r, pos:pos+N], k)"),
+            encoding="utf-8",
+        )
+        f_h_dupk = td_p / "h_dupk.py"
+        f_h_dupk.write_text(
+            hyb_src.replace("timely.store(V_cache[l, r, pos:pos+N], v)", "timely.store(V_cache[l, r, pos:pos+N], k)"),
+            encoding="utf-8",
+        )
+        # Explicit residual mutation `h_mid -> h` in hybrid_full_layer AND hybrid_linear_layer
+        f_h_res = td_p / "h_res.py"
+        f_h_res.write_text(
+            hyb_src.replace(
+                "    return timely.ffn(h, timely.attn(q, timely.load(K[l, r, :pos+N]), timely.load(V_cache[l, r, :pos+N])), w)",
+                "    a = timely.attn(q, timely.load(K[l, r, :pos+N]), timely.load(V_cache[l, r, :pos+N]))\n"
+                "    h_mid = timely.residual_add(h, timely.linear(a, w.o_proj))\n"
+                "    h_f = timely.rms_norm(h_mid, w.post_norm)\n"
+                "    act = timely.silu_mul(timely.linear(h_f, w.gate_proj), timely.linear(h_f, w.up_proj))\n"
+                "    return timely.residual_add(h, timely.linear(act, w.down_proj))",
+            ).replace(
+                "    return timely.ffn(h, out, w)",
+                "    h_mid = timely.residual_add(h, timely.linear(out, w.o_proj))\n"
+                "    h_f = timely.rms_norm(h_mid, w.post_norm)\n"
+                "    act = timely.silu_mul(timely.linear(h_f, w.gate_proj), timely.linear(h_f, w.up_proj))\n"
+                "    return timely.residual_add(h, timely.linear(act, w.down_proj))",
+            ),
+            encoding="utf-8",
+        )
+
+        r_h_base, l1_h, l2_h, hir_h, cpp_h_base, hip_h_base, tv_h_base = _run_tv(
+            [f_h_base, cb_flow, hw_1x], td_p / "h_base", "fv15_h_base"
+        )
+        assert "cpp" in tv_h_base.checked_targets and "qwen35_hybrid" in tv_h_base.checked_targets
+        h_shas = {_sha(r_h_base.emitted_files["host_cpp"])}
+        for tag, fp in (("swap", f_h_swap), ("dupk", f_h_dupk), ("res", f_h_res)):
+            r_m, _, _, _, cpp_m, _, tv_m = _run_tv([fp, cb_flow, hw_1x], td_p / f"h_{tag}", f"fv15_h_{tag}")
+            assert "qwen35_hybrid" in tv_m.checked_targets
+            h_shas.add(_sha(r_m.emitted_files["host_cpp"]))
+            if tag == "res":
+                assert "timely_hybrid_res_rms_norm_1p_out_bf16" in cpp_m
+        assert len(h_shas) == 4, "All 4 Hybrid variants must emit distinct C++ SHA-256"
+
+        # Negative controls on Hybrid: tamper full branch AND tamper linear branch
+        tv_h_bad_full = validate_translation(
+            l1_h, l2_h, hir_h,
+            emitted_cpp=cpp_h_base.replace("act_q, kl, vl,", "act_q, vl, kl,", 1),
+            emitted_hip=hip_h_base,
+        )
+        assert not tv_h_bad_full.ok and any("EUFEquivalenceError" in e and "full" in e for e in tv_h_bad_full.errors), tv_h_bad_full
+
+        tv_h_bad_lin = validate_translation(
+            l1_h, l2_h, hir_h,
+            emitted_cpp=cpp_h_base.replace("timely_hybrid_causal_conv1d_silu_bf16", "timely_noop_dropped_conv1d", 1),
+            emitted_hip=hip_h_base,
+        )
+        assert not tv_h_bad_lin.ok and any("EUFEquivalenceError" in e and "linear" in e for e in tv_h_bad_lin.errors), tv_h_bad_lin
+
+        # Negative control: swapping RecState <-> ConvState in hybrid_linear_layer must trigger EUF!
+        f_h_badst = td_p / "h_badst.py"
+        f_h_badst.write_text(
+            hyb_src.replace(
+                "timely.load(RecState[l, r]), timely.load(ConvState[l, r])",
+                "timely.load(ConvState[l, r]), timely.load(RecState[l, r])",
+            ),
+            encoding="utf-8",
+        )
+        r_h_badst = compile_specs([f_h_badst, cb_flow, hw_1x], td_p / "h_badst", module_name="fv15_h_badst", validate_ir=True)
+        assert not r_h_badst.ok and any("EUFEquivalenceError" in e and "linear" in e for e in r_h_badst.errors), r_h_badst
+
+
+
 
 
 

@@ -334,7 +334,10 @@ def build_l1_euf_signature(fn: L1Func, *, entry_param: Optional[str] = None) -> 
 
         elif name == "gated_delta_net":
             x_t = _get(d_inputs[0])
-            t = sym_app("gated_delta_net", x_t)
+            st_args = [sym_atom(f"state:{state_loads[di]}") for di in d_inputs[1:] if di in state_loads]
+            if not st_args and op.state_reads:
+                st_args = [sym_atom(f"state:{sr.state_name}") for sr in op.state_reads]
+            t = sym_app("gated_delta_net", x_t, *st_args)
             if outs:
                 env[outs[0]] = t
                 last_out_terms = (t,)
@@ -705,6 +708,606 @@ def _parse_cpp_layer_calls(
     )
 
 
+def _strip_cpp_comments(src: str) -> str:
+    code = re.sub(r"/\*.*?\*/", "", src, flags=re.S)
+    return re.sub(r"//[^\n]*", "", code)
+
+
+def _extract_balanced_brace_body(code: str, open_brace_idx: int) -> Tuple[str, int]:
+    """Return `(inner_body, end_idx_after_close_brace)` starting from `{` at `open_brace_idx`."""
+    if open_brace_idx < 0 or open_brace_idx >= len(code) or code[open_brace_idx] != "{":
+        return "", open_brace_idx
+    depth = 1
+    i = open_brace_idx + 1
+    while i < len(code) and depth > 0:
+        ch = code[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        i += 1
+    return code[open_brace_idx + 1 : i - 1], i
+
+
+def _extract_cpp_method_bodies(code: str, names: Sequence[str]) -> Dict[str, Tuple[List[str], str]]:
+    """Extract C++ helper method `(param_names, body)` directly from comment-stripped source."""
+    out: Dict[str, Tuple[List[str], str]] = {}
+    for nm in names:
+        m = re.search(rf"\bvoid\s+{re.escape(nm)}\s*\(([^)]*)\)\s*\{{", code, flags=re.S)
+        if not m:
+            continue
+        params: List[str] = []
+        for p in _split_cpp_args(m.group(1)):
+            pm = re.search(r"([A-Za-z_][A-Za-z0-9_]*)\s*$", p)
+            if pm:
+                params.append(pm.group(1))
+        body, _ = _extract_balanced_brace_body(code, m.end() - 1)
+        out[nm] = (params, body)
+    return out
+
+
+def _expand_helper_calls(body: str, helpers: Dict[str, Tuple[List[str], str]]) -> str:
+    """Expand helper method calls (`run_qkv_proj`, `run_res_norm`, etc.) by substituting actual args."""
+    if not helpers:
+        return body
+    hpat = re.compile(r"(?:\b[A-Za-z_][A-Za-z0-9_]*\.)?\b(" + "|".join(re.escape(k) for k in helpers) + r")\s*\(")
+    out_parts: List[str] = []
+    pos = 0
+    while True:
+        m = hpat.search(body, pos)
+        if not m:
+            out_parts.append(body[pos:])
+            break
+        out_parts.append(body[pos : m.start()])
+        hname = m.group(1)
+        p_start = m.end()
+        depth = 1
+        i = p_start
+        while i < len(body) and depth > 0:
+            if body[i] == "(":
+                depth += 1
+            elif body[i] == ")":
+                depth -= 1
+            i += 1
+        actuals = _split_cpp_args(body[p_start : i - 1])
+        pos = i
+        if pos < len(body) and body[pos] == ";":
+            pos += 1
+        params, hbody = helpers[hname]
+        # Substitute parameter names simultaneously (avoids cascading replacement when e.g. kl/vl swap!)
+        subst = {p: actuals[idx].strip() for idx, p in enumerate(params) if idx < len(actuals)}
+        if subst:
+            ppat = re.compile(r"\b(" + "|".join(re.escape(k) for k in subst) + r")\b")
+            expanded = ppat.sub(lambda mm: subst[mm.group(1)], hbody)
+        else:
+            expanded = hbody
+        out_parts.append(expanded)
+    return "".join(out_parts)
+
+
+def _norm_multi_buf(expr: str) -> str:
+    s = expr.strip()
+    # Handle ternary microbatch pointer `(act_k_tmp ? (act_k_tmp + ...) : nullptr)` -> `act_k_tmp`
+    tm = re.match(r"^([A-Za-z_][A-Za-z0-9_.]*)\s*\?\s*\(([^)]+)\)\s*:\s*nullptr$", s)
+    if tm:
+        s = tm.group(1)
+    # Strip leading `np.` / `nd.` object prefix
+    s = re.sub(r"^(?:np|nd)\.", "", s)
+    # Detect explicit slice offsets for split gate_up (`+ (size_t)M_cur * HCFG_I`, `+ CFG_I`, `+ CFG_I_SHARD`)
+    if re.search(r"\+\s*(?:\(size_t\)\s*(?:M_cur|B)\s*\*\s*HCFG_I|CFG_I(?:_SHARD)?)\b", s):
+        base = s.split("+", 1)[0].strip()
+        return f"{base}:slice_up"
+    if re.search(r"\+\s*Q_DIM\s*\+\s*K_DIM\b", s):
+        base = s.split("+", 1)[0].strip()
+        return f"{base}:v"
+    if re.search(r"\+\s*Q_DIM\b", s):
+        base = s.split("+", 1)[0].strip()
+        return f"{base}:k"
+    if re.search(r"\+\s*HCFG_FULL_QG\s*\+\s*HCFG_FULL_KV\b", s):
+        base = s.split("+", 1)[0].strip()
+        return f"{base}:v"
+    if re.search(r"\+\s*HCFG_FULL_QG\b", s):
+        base = s.split("+", 1)[0].strip()
+        return f"{base}:k"
+    # Strip microbatch offset `+ (size_t)o * ...`
+    s = re.sub(r"\s*\+\s*\(size_t\)\s*o\s*\*.*$", "", s).strip()
+    return s
+
+
+def _parse_multi_backend_layer_calls(
+    layer_body: str,
+    *,
+    entry_param: str,
+    cross_layer_res: bool,
+    k_state_name: str = "K",
+    v_state_name: str = "V_cache",
+    rec_state_name: str = "RecState",
+    conv_state_name: str = "ConvState",
+    has_qknorm_cfg: bool = True,
+    has_conv1d_cfg: bool = True,
+    is_hybrid_linear: bool = False,
+) -> LayerEUFSignature:
+    """Unified zero-comment-trusting C++ EUF term-graph parser for TP, 1P1D, MoE, and Hybrid backends."""
+    code = _strip_cpp_comments(layer_body)
+
+    buf_env: Dict[str, SymTerm] = {
+        "act_hidden": sym_atom(f"in:{entry_param}"),
+        "act_h": sym_atom(f"in:{entry_param}"),
+    }
+    if cross_layer_res:
+        in_norm_t = sym_app("rms_norm", sym_atom(f"in:{entry_param}"), sym_atom("w:in_norm"))
+        buf_env["act_norm"] = in_norm_t
+        buf_env["act_norm_buf"] = in_norm_t
+
+    state_writes: Dict[str, SymTerm] = {}
+    last_term: SymTerm = buf_env["act_hidden"]
+    ops_seen: List[str] = []
+    moe_router_in: Optional[SymTerm] = None
+    moe_ffn_ran = False
+    gdn_in_src: Optional[SymTerm] = None
+    conv_ran = False
+
+    def _get_buf(expr: str) -> SymTerm:
+        k = _norm_multi_buf(expr)
+        return buf_env.get(k, sym_atom(f"buf:{k}"))
+
+    def _norm_w(w_expr: str) -> str:
+        w = w_expr.strip()
+        w = re.sub(r"^(?:np|nd)\.", "", w)
+        if w in ("nw", "next_norm_w", "w_final_norm"):
+            return "in_norm"
+        if w == "w_in_norm":
+            return "in_norm"
+        if w == "w_post_norm":
+            return "post_norm"
+        if w == "w_q_norm":
+            return "q_norm"
+        if w == "w_k_norm":
+            return "k_norm"
+        if w == "w_qkv":
+            return "qkv_w"
+        if w == "w_o":
+            return "o_proj"
+        if w == "w_router":
+            return "router"
+        # Handle `layers[l - 1].post_ffn_norm` or `layers[CFG_L - 1].post_ffn_norm`
+        ml = re.match(r"^layers\[[^\]]+\]\.([A-Za-z_][A-Za-z0-9_]*)$", w)
+        if ml:
+            return ml.group(1)
+        if w.startswith("lw."):
+            return w[3:]
+        return w
+
+    def _st_name_for_kv_ptr(ptr_expr: str) -> str:
+        p = _norm_multi_buf(ptr_expr)
+        if p in ("kl", "kl_p", "k_layer") or "k_cache" in p:
+            return k_state_name
+        if p in ("vl", "vl_p", "v_layer") or "v_cache" in p:
+            return v_state_name
+        return f"unknown_kv:{p}"
+
+    # Skip duplicate `else` branch of hybrid prefill `if (M_cur >= 4) { flash_prefill } else { paged_gqa }`
+    skip_spans: List[Tuple[int, int]] = []
+    for hm in re.finditer(
+        r"if\s*\(\s*M_cur\s*>=\s*4\s*\)\s*\{[^}]*timely_run_flash_prefill_gqa_bf16[^}]*\}\s*else\s*\{([^}]*)\}",
+        code,
+        flags=re.S,
+    ):
+        skip_spans.append((hm.start(1), hm.end(1)))
+
+    def _in_skip(idx: int) -> bool:
+        return any(s <= idx < e for s, e in skip_spans)
+
+    call_pat = re.compile(
+        r"(?:\b(?:np|nd|blas_lt)\.)?\b("
+        r"gemm_bf16_nt|gemm_strided_c|gemm|hipLaunchKernelGGL|ncclAllReduce|"
+        r"run_attn_slice|timely_run_flash_prefill_gqa_bf16|"
+        r"scatter_ffn_pack_mb|unpermute_combine_mb"
+        r")\s*\("
+    )
+
+    pos = 0
+    while True:
+        m = call_pat.search(code, pos)
+        if not m:
+            break
+        callee = m.group(1)
+        p_start = m.end()
+        depth = 1
+        i = p_start
+        while i < len(code) and depth > 0:
+            if code[i] == "(":
+                depth += 1
+            elif code[i] == ")":
+                depth -= 1
+            i += 1
+        arg_text = code[p_start : i - 1]
+        pos = i
+        if _in_skip(m.start()):
+            continue
+
+        args = _split_cpp_args(arg_text)
+
+        if callee in ("gemm", "gemm_bf16_nt"):
+            # TP / MoE: 8 args (st, bh, M, N, K, A, B, C); 1P1D / Hybrid: 6 args (M, N, K, A, B, C)
+            if len(args) >= 8:
+                a_expr, b_expr, c_expr = args[5], args[6], args[7]
+            elif len(args) >= 6:
+                a_expr, b_expr, c_expr = args[3], args[4], args[5]
+            else:
+                continue
+            a_t = _get_buf(a_expr)
+            w_name = _norm_w(b_expr)
+            c_buf = _norm_multi_buf(c_expr)
+            if w_name == "qkv_w":
+                buf_env[f"{c_buf}:q"] = sym_app("linear", a_t, sym_atom("w:q_proj"))
+                buf_env[f"{c_buf}:k"] = sym_app("linear", a_t, sym_atom("w:k_proj"))
+                buf_env[f"{c_buf}:v"] = sym_app("linear", a_t, sym_atom("w:v_proj"))
+                buf_env[c_buf] = sym_app("linear", a_t, sym_atom("w:qkv_w"))
+                ops_seen.extend(["linear:q_proj", "linear:k_proj", "linear:v_proj"])
+            elif w_name == "gate_up_w":
+                buf_env[f"{c_buf}:gate"] = sym_app("linear", a_t, sym_atom("w:gate_proj"))
+                buf_env[f"{c_buf}:up"] = sym_app("linear", a_t, sym_atom("w:up_proj"))
+                buf_env[c_buf] = sym_app("linear", a_t, sym_atom("w:gate_up_w"))
+                ops_seen.extend(["linear:gate_proj", "linear:up_proj"])
+            elif w_name == "router":
+                moe_router_in = a_t
+                buf_env[c_buf] = sym_app("router", a_t)
+                ops_seen.append("router")
+            elif w_name in ("in_proj_all", "in_proj_qkv"):
+                gdn_in_src = a_t
+                buf_env[c_buf] = sym_app("linear", a_t, sym_atom(f"w:{w_name}"))
+                ops_seen.append(f"linear:{w_name}")
+            elif w_name in ("in_proj_z", "in_proj_a", "in_proj_b"):
+                buf_env[c_buf] = sym_app("linear", a_t, sym_atom(f"w:{w_name}"))
+                ops_seen.append(f"linear:{w_name}")
+            else:
+                canon_w = "o_proj" if (w_name == "out_proj" and is_hybrid_linear) else w_name
+                t = sym_app("linear", a_t, sym_atom(f"w:{canon_w}"))
+                buf_env[c_buf] = t
+                last_term = t
+                ops_seen.append(f"linear:{canon_w}")
+
+        elif callee == "gemm_strided_c":
+            # TP: 9 args (st, bh, M, N, K, A, B, C, ldc); 1P1D: 7 args (M, N, K, A, B, C, ldc)
+            if len(args) >= 9:
+                a_expr, b_expr, c_expr = args[5], args[6], args[7]
+            elif len(args) >= 7:
+                a_expr, b_expr, c_expr = args[3], args[4], args[5]
+            else:
+                continue
+            a_t = _get_buf(a_expr)
+            c_norm = _norm_multi_buf(c_expr)
+            # Determine weight role from offset expression on lw.qkv_w or lw.gate_up_w
+            if "qkv_w" in b_expr:
+                if "Q_DIM + K_DIM" in b_expr:
+                    w_role = "v_proj"
+                elif "Q_DIM" in b_expr:
+                    w_role = "k_proj"
+                else:
+                    w_role = "q_proj"
+                t = sym_app("linear", a_t, sym_atom(f"w:{w_role}"))
+                if c_norm.endswith(":v") or c_norm.endswith(":k"):
+                    buf_env[c_norm] = t
+                else:
+                    buf_env[f"{c_norm}:q"] = t
+                ops_seen.append(f"linear:{w_role}")
+            elif "gate_up_w" in b_expr:
+                w_role = "up_proj" if ("CFG_I" in b_expr and "+" in b_expr) else "gate_proj"
+                t = sym_app("linear", a_t, sym_atom(f"w:{w_role}"))
+                if c_norm.endswith(":slice_up"):
+                    base = c_norm[: -len(":slice_up")]
+                    buf_env[f"{base}:up"] = t
+                else:
+                    buf_env[f"{c_norm}:gate"] = t
+                ops_seen.append(f"linear:{w_role}")
+
+        elif callee == "ncclAllReduce" and len(args) >= 2:
+            src_b = _norm_multi_buf(args[0])
+            dst_b = _norm_multi_buf(args[1])
+            buf_env[dst_b] = _get_buf(src_b)
+            ops_seen.append("all_reduce")
+
+        elif callee == "run_attn_slice" and len(args) >= 6:
+            # run_attn_slice(st, bh, off, len, kl, vl, sm_scale)
+            k_st = _st_name_for_kv_ptr(args[4])
+            v_st = _st_name_for_kv_ptr(args[5])
+            q_t = _get_buf("act_q")
+            t = sym_app(
+                "paged_attn",
+                q_t,
+                sym_app(f"state:{k_st}", state_writes.get(k_st, sym_atom(f"pre:{k_st}"))),
+                sym_app(f"state:{v_st}", state_writes.get(v_st, sym_atom(f"pre:{v_st}"))),
+            )
+            buf_env["act_attn_out"] = t
+            last_term = t
+            ops_seen.append("paged_attn")
+
+        elif callee == "timely_run_flash_prefill_gqa_bf16" and len(args) >= 8:
+            # (st, bh, sc, q, kl, vl, bt, out, ...)
+            q_t = _get_buf(args[3])
+            k_st = _st_name_for_kv_ptr(args[4])
+            v_st = _st_name_for_kv_ptr(args[5])
+            out_buf = _norm_multi_buf(args[7])
+            t = sym_app(
+                "paged_attn",
+                q_t,
+                sym_app(f"state:{k_st}", state_writes.get(k_st, sym_atom(f"pre:{k_st}"))),
+                sym_app(f"state:{v_st}", state_writes.get(v_st, sym_atom(f"pre:{v_st}"))),
+            )
+            buf_env[out_buf] = t
+            last_term = t
+            ops_seen.append("paged_attn")
+
+        elif callee == "scatter_ffn_pack_mb":
+            moe_ffn_ran = True
+            ops_seen.append("moe_experts")
+
+        elif callee == "unpermute_combine_mb":
+            if moe_router_in is not None and moe_ffn_ran:
+                t = sym_app("moe_ffn", moe_router_in)
+                buf_env["comb_out"] = t
+                last_term = t
+                ops_seen.append("moe_ffn")
+
+        elif callee == "hipLaunchKernelGGL" and len(args) >= 6:
+            kname = args[0].strip().split("::")[-1]
+            kargs = args[5:]
+
+            if kname in ("timely_rms_norm_bf16", "timely_hybrid_rms_norm_1p_bf16") and len(kargs) >= 3:
+                x_t = _get_buf(kargs[0])
+                raw_w = re.sub(r"^(?:np|nd)\.", "", kargs[1].strip())
+                w_name = _norm_w(kargs[1])
+                out_buf = _norm_multi_buf(kargs[2])
+                t = sym_app("rms_norm", x_t, sym_atom(f"w:{w_name}"))
+                buf_env[out_buf] = t
+                # Cross-layer trailing next-layer `in_norm` (`nw` / `w_final_norm`) prepares layer `l+1`'s input;
+                # layer `l`'s return term remains `res2` (`last_term`).
+                if not (cross_layer_res and raw_w in ("nw", "next_norm_w", "w_final_norm")):
+                    last_term = t
+                ops_seen.append("rms_norm")
+
+            elif kname == "timely_fused_qk_norm_rope_kv_store_bf16" and len(kargs) >= 8:
+                src = _norm_multi_buf(kargs[0])
+                q_out = _norm_multi_buf(kargs[5])
+                k_st = _st_name_for_kv_ptr(kargs[6])
+                v_st = _st_name_for_kv_ptr(kargs[7])
+                q_in = buf_env.get(f"{src}:q", _get_buf(src))
+                k_in = buf_env.get(f"{src}:k", _get_buf(src))
+                v_in = buf_env.get(f"{src}:v", _get_buf(src))
+                q_t = sym_app("rope_q", sym_app("q_norm", q_in, sym_atom("w:q_norm")))
+                k_t = sym_app("rope_k", sym_app("k_norm", k_in, sym_atom("w:k_norm")))
+                buf_env[q_out] = q_t
+                state_writes[k_st] = k_t
+                state_writes[v_st] = v_in
+                ops_seen.extend(["q_norm", "k_norm", "rope", f"store:{k_st}", f"store:{v_st}"])
+
+            elif kname == "timely_fused_rope_kv_store_no_qknorm_bf16" and len(kargs) >= 6:
+                src = _norm_multi_buf(kargs[0])
+                q_out = _norm_multi_buf(kargs[3])
+                k_st = _st_name_for_kv_ptr(kargs[4])
+                v_st = _st_name_for_kv_ptr(kargs[5])
+                q_in = buf_env.get(f"{src}:q", _get_buf(src))
+                k_in = buf_env.get(f"{src}:k", _get_buf(src))
+                v_in = buf_env.get(f"{src}:v", _get_buf(src))
+                buf_env[q_out] = sym_app("rope_q", q_in)
+                state_writes[k_st] = sym_app("rope_k", k_in)
+                state_writes[v_st] = v_in
+                ops_seen.extend(["rope", f"store:{k_st}", f"store:{v_st}"])
+
+            elif kname == "timely_hybrid_full_qk_rope_kv_bf16" and len(kargs) >= 15:
+                # (qg, k, v, s1, s2, s3, qw, kw, pos, slots, q_out, gate_out, k_dst, v_dst, M [, kv_dup_mode])
+                qg_b = _norm_multi_buf(kargs[0])
+                k_b = _norm_multi_buf(kargs[1])
+                v_b = _norm_multi_buf(kargs[2])
+                q_in = buf_env.get(f"{qg_b}:q", _get_buf(qg_b))
+                k_in = buf_env.get(k_b, buf_env.get(f"{qg_b}:k", _get_buf(k_b)))
+                v_in = buf_env.get(v_b, buf_env.get(f"{qg_b}:v", _get_buf(v_b)))
+                if has_qknorm_cfg:
+                    q_t = sym_app("rope_q", sym_app("q_norm", q_in, sym_atom("w:q_norm")))
+                    k_t = sym_app("rope_k", sym_app("k_norm", k_in, sym_atom("w:k_norm")))
+                else:
+                    q_t = sym_app("rope_q", q_in)
+                    k_t = sym_app("rope_k", k_in)
+                q_out = _norm_multi_buf(kargs[10])
+                k_st = _st_name_for_kv_ptr(kargs[12])
+                v_st = _st_name_for_kv_ptr(kargs[13])
+                dup_mode = int(kargs[15].strip()) if len(kargs) >= 16 and kargs[15].strip().isdigit() else 0
+                buf_env[q_out] = q_t
+                if dup_mode == 1:
+                    state_writes[k_st] = k_t
+                    state_writes[v_st] = k_t
+                elif dup_mode == 2:
+                    state_writes[k_st] = v_in
+                    state_writes[v_st] = v_in
+                else:
+                    state_writes[k_st] = k_t
+                    state_writes[v_st] = v_in
+                ops_seen.extend(["rope", f"store:{k_st}", f"store:{v_st}"])
+
+            elif kname == "timely_unfused_head_norm_bf16" and len(kargs) >= 5:
+                src = _norm_multi_buf(kargs[0])
+                w_name = _norm_w(kargs[1])
+                dst = _norm_multi_buf(kargs[2])
+                head_off = kargs[4].strip()
+                if f"{src}:q" in buf_env and head_off == "0":
+                    in_t = buf_env[f"{src}:q"]
+                elif f"{src}:k" in buf_env and "CFG_HQ" in head_off:
+                    in_t = buf_env[f"{src}:k"]
+                else:
+                    in_t = _get_buf(src)
+                if w_name == "nullptr":
+                    buf_env[dst] = in_t
+                else:
+                    op_tag = "q_norm" if "q_norm" in w_name else "k_norm"
+                    buf_env[dst] = sym_app(op_tag, in_t, sym_atom(f"w:{op_tag}"))
+                    ops_seen.append(op_tag)
+
+            elif kname == "timely_unfused_rope_inplace_bf16" and len(kargs) >= 4:
+                buf = _norm_multi_buf(kargs[0])
+                heads = kargs[3].strip()
+                is_q = "CFG_HQ" in heads or buf == "act_q"
+                buf_env[buf] = sym_app("rope_q" if is_q else "rope_k", _get_buf(buf))
+                if not is_q:
+                    ops_seen.append("rope")
+
+            elif kname == "timely_unfused_kv_store_bf16" and len(kargs) >= 12:
+                k_src = _norm_multi_buf(kargs[0])
+                v_src = _norm_multi_buf(kargs[1])
+                k_dst, v_dst = kargs[3], kargs[4]
+                v_head_off = kargs[6]
+                write_k = kargs[11].strip()
+                k_in_t = buf_env.get(f"{k_src}:k", _get_buf(k_src))
+                v_in_t = (
+                    buf_env[f"{v_src}:v"]
+                    if (f"{v_src}:v" in buf_env and "CFG_HK" in v_head_off)
+                    else _get_buf(v_src)
+                )
+                if write_k == "1":
+                    st_name = _st_name_for_kv_ptr(k_dst)
+                    state_writes[st_name] = k_in_t
+                    ops_seen.append(f"store:{st_name}")
+                else:
+                    st_name = _st_name_for_kv_ptr(v_dst)
+                    state_writes[st_name] = v_in_t
+                    ops_seen.append(f"store:{st_name}")
+
+            elif kname == "timely_paged_gqa_attention_bf16" and len(kargs) >= 7:
+                q_t = _get_buf(kargs[0])
+                k_st = _st_name_for_kv_ptr(kargs[1])
+                v_st = _st_name_for_kv_ptr(kargs[2])
+                out_buf = _norm_multi_buf(kargs[6])
+                t = sym_app(
+                    "paged_attn",
+                    q_t,
+                    sym_app(f"state:{k_st}", state_writes.get(k_st, sym_atom(f"pre:{k_st}"))),
+                    sym_app(f"state:{v_st}", state_writes.get(v_st, sym_atom(f"pre:{v_st}"))),
+                )
+                buf_env[out_buf] = t
+                last_term = t
+                ops_seen.append("paged_attn")
+
+            elif kname in ("timely_hybrid_causal_conv1d_silu_bf16", "timely_hybrid_causal_conv1d_silu_batched_bf16"):
+                if has_conv1d_cfg:
+                    conv_ran = True
+                    ops_seen.append("conv1d_ring")
+
+            elif kname in ("timely_hybrid_gated_deltanet_bf16", "timely_hybrid_gated_deltanet_batched_bf16"):
+                out_idx = 12 if kname == "timely_hybrid_gated_deltanet_bf16" else 15
+                if len(kargs) > out_idx and gdn_in_src is not None:
+                    out_buf = _norm_multi_buf(kargs[out_idx])
+                    st_args = [sym_atom(f"state:{rec_state_name}")]
+                    if conv_ran:
+                        st_args.append(sym_atom(f"state:{conv_state_name}"))
+                    t = sym_app("gated_delta_net", gdn_in_src, *st_args)
+                    buf_env[out_buf] = t
+                    last_term = t
+                    ops_seen.append("gated_delta_net")
+
+            elif kname in ("timely_fused_residual_rms_norm_bf16", "timely_hybrid_res_rms_norm_1p_bf16") and len(kargs) >= 4:
+                a_buf = _norm_multi_buf(kargs[0])
+                b_buf = _norm_multi_buf(kargs[1])
+                w_name = _norm_w(kargs[2])
+                norm_out = _norm_multi_buf(kargs[3])
+                res_t = sym_app("residual_add", _get_buf(a_buf), _get_buf(b_buf))
+                buf_env[a_buf] = res_t
+                buf_env[norm_out] = sym_app("rms_norm", res_t, sym_atom(f"w:{w_name}"))
+                last_term = res_t
+                ops_seen.extend(["residual_add", "rms_norm"])
+
+            elif kname in ("timely_fused_residual_rms_norm_out_bf16", "timely_hybrid_res_rms_norm_1p_out_bf16") and len(kargs) >= 5:
+                a_buf = _norm_multi_buf(kargs[0])
+                b_buf = _norm_multi_buf(kargs[1])
+                w_name = _norm_w(kargs[2])
+                res_out = _norm_multi_buf(kargs[3])
+                norm_out = _norm_multi_buf(kargs[4])
+                res_t = sym_app("residual_add", _get_buf(a_buf), _get_buf(b_buf))
+                buf_env[res_out] = res_t
+                buf_env[norm_out] = sym_app("rms_norm", res_t, sym_atom(f"w:{w_name}"))
+                last_term = res_t
+                ops_seen.extend(["residual_add", "rms_norm"])
+
+            elif kname == "timely_residual_add_bf16" and len(kargs) >= 2:
+                a_buf = _norm_multi_buf(kargs[0])
+                b_buf = _norm_multi_buf(kargs[1])
+                res_t = sym_app("residual_add", _get_buf(a_buf), _get_buf(b_buf))
+                buf_env[a_buf] = res_t
+                last_term = res_t
+                ops_seen.append("residual_add")
+
+            elif kname == "timely_residual_add_out_bf16" and len(kargs) >= 3:
+                a_buf = _norm_multi_buf(kargs[0])
+                b_buf = _norm_multi_buf(kargs[1])
+                out_buf = _norm_multi_buf(kargs[2])
+                res_t = sym_app("residual_add", _get_buf(a_buf), _get_buf(b_buf))
+                buf_env[out_buf] = res_t
+                last_term = res_t
+                ops_seen.append("residual_add")
+
+            elif kname in ("timely_fused_silu_mul_bf16", "timely_fused_gelu_mul_bf16") and len(kargs) >= 2:
+                act_tag = "gelu_mul" if "gelu" in kname else "silu_mul"
+                src = _norm_multi_buf(kargs[0])
+                dst = _norm_multi_buf(kargs[1])
+                g_t = buf_env.get(f"{src}:gate", _get_buf(src))
+                u_t = buf_env.get(f"{src}:up", _get_buf(src))
+                t = sym_app(act_tag, g_t, u_t)
+                buf_env[dst] = t
+                last_term = t
+                ops_seen.append(act_tag)
+
+            elif kname == "timely_hybrid_split_act_mul_bf16" and len(kargs) >= 6:
+                act_tag = "gelu_mul" if kargs[5].strip() == "1" else "silu_mul"
+                g_b = _norm_multi_buf(kargs[0])
+                u_b = _norm_multi_buf(kargs[1])
+                dst = _norm_multi_buf(kargs[2])
+                t = sym_app(act_tag, _get_buf(g_b), _get_buf(u_b))
+                buf_env[dst] = t
+                last_term = t
+                ops_seen.append(act_tag)
+
+    return LayerEUFSignature(
+        func_name="emitted_cpp",
+        return_terms=(last_term,),
+        state_writes=state_writes,
+        op_multiset=tuple(ops_seen),
+    )
+
+
+def _derive_kv_state_names(l1_sig: LayerEUFSignature, fn: L1Func) -> Tuple[str, str]:
+    k_st_nm, v_st_nm = "K", "V_cache"
+    seen = list(l1_sig.state_writes.keys())
+    for op in fn.ops:
+        for sr in op.state_reads:
+            if sr.state_name not in seen:
+                seen.append(sr.state_name)
+    for st_nm in seen:
+        if st_nm.lower().startswith("k"):
+            k_st_nm = st_nm
+        elif st_nm.lower().startswith("v"):
+            v_st_nm = st_nm
+    return k_st_nm, v_st_nm
+
+
+def _compare_euf_signatures(
+    label: str,
+    l1_sig: LayerEUFSignature,
+    em_sig: LayerEUFSignature,
+    errors: List[str],
+) -> None:
+    if l1_sig.return_terms != em_sig.return_terms:
+        errors.append(
+            f"[EUFEquivalenceError] ({label}) Return value term mismatch between L1 AST and emitted C++:\n"
+            f"  T_L1     = {[t.pretty() for t in l1_sig.return_terms]}\n"
+            f"  T_emitted= {[t.pretty() for t in em_sig.return_terms]}"
+        )
+    if l1_sig.state_writes != em_sig.state_writes:
+        errors.append(
+            f"[EUFEquivalenceError] ({label}) State-store term mismatch between L1 AST and emitted C++:\n"
+            f"  S_L1     = { {k: v.pretty() for k, v in l1_sig.state_writes.items()} }\n"
+            f"  S_emitted= { {k: v.pretty() for k, v in em_sig.state_writes.items()} }"
+        )
+
+
 # ---------------------------------------------------------------------------
 # 4. Static Affine Layout & Placement Checker on Emitted Code + L2/L3 IR
 # ---------------------------------------------------------------------------
@@ -782,7 +1385,7 @@ def check_affine_and_placement(
             from timelyrt.passes.host_kernel_coplan import infer_dense_layer_extra_specs
 
             layer0_ops = l2.layer_blocks[0].ops if l2.layer_blocks else []
-            extra_w_per_l = infer_dense_layer_extra_specs(layer0_ops, mc)["extra_weights_bytes_per_layer"]
+            extra_w_per_l = infer_dense_layer_extra_specs(layer0_ops, mc, tp=tp)["extra_weights_bytes_per_layer"]
             tied = bool(mc.get("TIED_EMBEDDINGS", False))
             expected_w = (
                 L * (
@@ -1624,45 +2227,214 @@ def validate_translation(
                     f"[AffineStrideError] Hybrid HIP kernel body contains {desc}"
                 )
 
-    # 2. EUF Symbolic Term-Graph Equivalence (for single-DCU dense / arbitrary @timely.func C++20 lowering)
+    # 2. EUF Symbolic Term-Graph Equivalence across ALL 5 C++20/HIP backends
+    #    (single_dense, tp_overlap, pd_stream, qwen3_moe, qwen35_hybrid)
     l1_sig: Optional[LayerEUFSignature] = None
     em_sig: Optional[LayerEUFSignature] = None
 
-    if host_ir.deployment_mode == "single_dense" and l1.funcs and emitted_cpp:
-        fn = next(iter(l1.funcs.values()))
-        entry_param = fn.params[0] if fn.params else "h"
-        l1_sig = build_l1_euf_signature(fn, entry_param=entry_param)
-        layer_body = _extract_layer_loop_body(emitted_cpp)
-        if not layer_body:
-            errors.append("[EUFValidationError] Could not locate lowered L3 layer op sequence in emitted C++")
-        else:
-            # Derive declared K/V state names directly from L1 state declarations (model-agnostic!)
-            k_st_nm, v_st_nm = "K", "V"
-            for st_nm in l1_sig.state_writes.keys():
-                if st_nm.lower().startswith("k"):
-                    k_st_nm = st_nm
-                elif st_nm.lower().startswith("v"):
-                    v_st_nm = st_nm
-            em_sig = _parse_cpp_layer_calls(
-                layer_body,
-                entry_param=entry_param,
-                cross_layer_res=bool(host_ir.cross_layer_res_norm),
-                k_state_name=k_st_nm,
-                v_state_name=v_st_nm,
+    if l1.funcs and emitted_cpp:
+        cpp_nocom = _strip_cpp_comments(emitted_cpp)
+        if host_ir.deployment_mode == "tp_overlap":
+            fn = next(iter(l1.funcs.values()))
+            entry_param = fn.params[0] if fn.params else "h"
+            l1_sig = build_l1_euf_signature(fn, entry_param=entry_param)
+            k_st_nm, v_st_nm = _derive_kv_state_names(l1_sig, fn)
+            helpers = _extract_cpp_method_bodies(
+                cpp_nocom,
+                ("run_qkv_proj", "run_gate_up_proj", "run_res_norm", "run_res_norm_out", "run_qk_rope_kv"),
             )
-            checked_targets.append("cpp")
-            if l1_sig.return_terms != em_sig.return_terms:
-                errors.append(
-                    "[EUFEquivalenceError] Return value term mismatch between L1 AST and emitted C++:\n"
-                    f"  T_L1     = {[t.pretty() for t in l1_sig.return_terms]}\n"
-                    f"  T_emitted= {[t.pretty() for t in em_sig.return_terms]}"
+            checked_targets.extend(["cpp", "tp_overlap"])
+            # 2a. Validate `run_nb1` layer loop
+            m_nb1 = re.search(r"\bvoid\s+run_nb1\s*\([^)]*\)\s*\{", cpp_nocom, flags=re.S)
+            nb1_fn_body = _extract_balanced_brace_body(cpp_nocom, m_nb1.end() - 1)[0] if m_nb1 else ""
+            m_nb1_loop = re.search(r"for\s*\(\s*int\s+l\s*=\s*0\s*;\s*l\s*<\s*CFG_L\s*;\s*\+\+l\s*\)\s*\{", nb1_fn_body)
+            nb1_loop = _extract_balanced_brace_body(nb1_fn_body, m_nb1_loop.end() - 1)[0] if m_nb1_loop else ""
+            if not nb1_loop:
+                errors.append("[EUFValidationError] Could not locate `run_nb1` layer loop in TP C++")
+            else:
+                em_nb1 = _parse_multi_backend_layer_calls(
+                    _expand_helper_calls(nb1_loop, helpers),
+                    entry_param=entry_param,
+                    cross_layer_res=True,
+                    k_state_name=k_st_nm,
+                    v_state_name=v_st_nm,
                 )
-            if l1_sig.state_writes != em_sig.state_writes:
-                errors.append(
-                    "[EUFEquivalenceError] State-store term mismatch between L1 AST and emitted C++:\n"
-                    f"  S_L1     = { {k: v.pretty() for k, v in l1_sig.state_writes.items()} }\n"
-                    f"  S_emitted= { {k: v.pretty() for k, v in em_sig.state_writes.items()} }"
+                em_sig = em_nb1
+                _compare_euf_signatures("tp_overlap:run_nb1", l1_sig, em_nb1, errors)
+
+            # 2b. Validate `run_nb2` staggered microbatch pipeline (`launch_attn` + `launch_ffn` + final `res2`)
+            m_nb2 = re.search(r"\bvoid\s+run_nb2\s*\([^)]*\)\s*\{", cpp_nocom, flags=re.S)
+            nb2_fn_body = _extract_balanced_brace_body(cpp_nocom, m_nb2.end() - 1)[0] if m_nb2 else ""
+            m_la = re.search(r"auto\s+launch_attn\s*=\s*\[&\]\s*\(\s*int\s+b\s*\)\s*\{", nb2_fn_body)
+            m_lf = re.search(r"auto\s+launch_ffn\s*=\s*\[&\]\s*\(\s*int\s+b\s*\)\s*\{", nb2_fn_body)
+            m_fin = re.search(r"for\s*\(\s*int\s+b\s*=\s*0\s*;\s*b\s*<\s*2\s*;\s*\+\+b\s*\)\s*\{", nb2_fn_body)
+            if not (m_la and m_lf and m_fin):
+                errors.append("[EUFValidationError] Could not locate `run_nb2` launch_attn/launch_ffn/final blocks in TP C++")
+            else:
+                la_body = _extract_balanced_brace_body(nb2_fn_body, m_la.end() - 1)[0]
+                # Remove `if (l > 0) { ... }` (prev layer's trailing res2 + in_norm)
+                m_prev = re.search(r"if\s*\(\s*l\s*>\s*0\s*\)\s*\{", la_body)
+                if m_prev:
+                    _, prev_end = _extract_balanced_brace_body(la_body, m_prev.end() - 1)
+                    la_body = la_body[: m_prev.start()] + la_body[prev_end:]
+                lf_body = _extract_balanced_brace_body(nb2_fn_body, m_lf.end() - 1)[0]
+                fin_body = _extract_balanced_brace_body(nb2_fn_body, m_fin.end() - 1)[0]
+                em_nb2 = _parse_multi_backend_layer_calls(
+                    _expand_helper_calls(la_body + "\n" + lf_body + "\n" + fin_body, helpers),
+                    entry_param=entry_param,
+                    cross_layer_res=True,
+                    k_state_name=k_st_nm,
+                    v_state_name=v_st_nm,
                 )
+                _compare_euf_signatures("tp_overlap:run_nb2", l1_sig, em_nb2, errors)
+
+        elif host_ir.deployment_mode == "pd_stream":
+            fn = next(iter(l1.funcs.values()))
+            entry_param = fn.params[0] if fn.params else "h"
+            l1_sig = build_l1_euf_signature(fn, entry_param=entry_param)
+            k_st_nm, v_st_nm = _derive_kv_state_names(l1_sig, fn)
+            helpers = _extract_cpp_method_bodies(
+                cpp_nocom,
+                ("run_qkv_proj", "run_gate_up_proj", "run_res_norm", "run_res_norm_out", "run_qk_rope_kv"),
+            )
+            checked_targets.extend(["cpp", "pd_stream"])
+            for fn_tag, fn_re in (
+                ("pd_stream:decode_tok", r"\bint32_t\s+run_decode_token\s*\([^)]*\)\s*\{"),
+                ("pd_stream:decode_batch", r"\bvoid\s+run_decode_batch\s*\([^)]*\)\s*\{"),
+                ("pd_stream:prefill", r"\bvoid\s+timely_1p1d_prefill_and_transfer_g\s*\([^)]*\)\s*\{"),
+            ):
+                m_fn = re.search(fn_re, cpp_nocom, flags=re.S)
+                fn_body = _extract_balanced_brace_body(cpp_nocom, m_fn.end() - 1)[0] if m_fn else ""
+                m_lp = re.search(r"for\s*\(\s*int\s+l\s*=\s*0\s*;\s*l\s*<\s*CFG_L\s*;\s*\+\+l\s*\)\s*\{", fn_body)
+                lp_body = _extract_balanced_brace_body(fn_body, m_lp.end() - 1)[0] if m_lp else ""
+                if not lp_body:
+                    errors.append(f"[EUFValidationError] Could not locate layer loop for `{fn_tag}` in 1P1D C++")
+                else:
+                    em_pd = _parse_multi_backend_layer_calls(
+                        _expand_helper_calls(lp_body, helpers),
+                        entry_param=entry_param,
+                        cross_layer_res=True,
+                        k_state_name=k_st_nm,
+                        v_state_name=v_st_nm,
+                    )
+                    if em_sig is None:
+                        em_sig = em_pd
+                    _compare_euf_signatures(fn_tag, l1_sig, em_pd, errors)
+
+        elif host_ir.model_arch == "qwen3_moe":
+            fn = next(iter(l1.funcs.values()))
+            entry_param = fn.params[0] if fn.params else "h"
+            l1_sig = build_l1_euf_signature(fn, entry_param=entry_param)
+            k_st_nm, v_st_nm = _derive_kv_state_names(l1_sig, fn)
+            checked_targets.extend(["cpp", "qwen3_moe"])
+            m_ssa = re.search(r"\bvoid\s+exec_ssa_layer_step\s*\([^)]*\)\s*\{", cpp_nocom, flags=re.S)
+            ssa_body = _extract_balanced_brace_body(cpp_nocom, m_ssa.end() - 1)[0] if m_ssa else ""
+            if not ssa_body:
+                errors.append("[EUFValidationError] Could not locate `exec_ssa_layer_step` in MoE C++")
+            else:
+                em_sig = _parse_multi_backend_layer_calls(
+                    ssa_body,
+                    entry_param=entry_param,
+                    cross_layer_res=False,
+                    k_state_name=k_st_nm,
+                    v_state_name=v_st_nm,
+                )
+                _compare_euf_signatures("qwen3_moe:exec_ssa_layer_step", l1_sig, em_sig, errors)
+
+        elif host_ir.model_arch == "qwen35_hybrid":
+            checked_targets.extend(["cpp", "qwen35_hybrid"])
+            full_fn: Optional[L1Func] = None
+            lin_fn: Optional[L1Func] = None
+            for fn_cand in l1.funcs.values():
+                op_names = {o.op_name for o in fn_cand.ops}
+                if "gated_delta_net" in op_names:
+                    lin_fn = fn_cand
+                else:
+                    full_fn = fn_cand
+            h_qk_v, _ = _find_constexpr_int(cpp_nocom, ("HCFG_HAS_QK_NORM",))
+            h_cv_v, _ = _find_constexpr_int(cpp_nocom, ("HCFG_HAS_CONV1D",))
+            has_qk_cfg = (h_qk_v is None) or (h_qk_v != 0)
+            has_cv_cfg = (h_cv_v is None) or (h_cv_v != 0)
+            # Derive linear state names from L1 state declarations (model-agnostic!)
+            rec_st_nm, conv_st_nm = "RecState", "ConvState"
+            for st_nm, st_obj in l1.states.items():
+                fmts = " ".join(str(f) for f in getattr(st_obj, "formats", ()))
+                if "ring" in fmts:
+                    conv_st_nm = st_nm
+                elif "singleton_snap" in fmts or st_nm.lower().startswith("rec"):
+                    rec_st_nm = st_nm
+
+            for fn_tag, fn_re in (
+                ("qwen35_hybrid:prefill", r"\bint32_t\s+prefill_single_req\s*\([^)]*\)\s*\{"),
+                ("qwen35_hybrid:decode", r"\bvoid\s+decode_batch_step\s*\([^)]*\)\s*\{"),
+            ):
+                m_fn = re.search(fn_re, cpp_nocom, flags=re.S)
+                fn_body = _extract_balanced_brace_body(cpp_nocom, m_fn.end() - 1)[0] if m_fn else ""
+                m_lp = re.search(r"for\s*\(\s*int\s+l\s*=\s*0\s*;\s*l\s*<\s*HCFG_L\s*;\s*\+\+l\s*\)\s*\{", fn_body)
+                lp_body = _extract_balanced_brace_body(fn_body, m_lp.end() - 1)[0] if m_lp else ""
+                m_if = re.search(r"if\s*\(\s*lw\.is_full\s*\)\s*\{", lp_body)
+                if not (lp_body and m_if):
+                    errors.append(f"[EUFValidationError] Could not locate Hybrid layer loop for `{fn_tag}`")
+                    continue
+                full_branch, after_if = _extract_balanced_brace_body(lp_body, m_if.end() - 1)
+                m_el = re.search(r"\belse\s*\{", lp_body[after_if:])
+                if not m_el:
+                    errors.append(f"[EUFValidationError] Could not locate Hybrid `else` linear branch for `{fn_tag}`")
+                    continue
+                lin_branch, after_el = _extract_balanced_brace_body(lp_body, after_if + m_el.end() - 1)
+                shared_tail = lp_body[after_el:]
+
+                if full_fn is not None:
+                    ep_f = full_fn.params[0] if full_fn.params else "h"
+                    l1_full = build_l1_euf_signature(full_fn, entry_param=ep_f)
+                    k_st_nm, v_st_nm = _derive_kv_state_names(l1_full, full_fn)
+                    em_full = _parse_multi_backend_layer_calls(
+                        full_branch + "\n" + shared_tail,
+                        entry_param=ep_f,
+                        cross_layer_res=True,
+                        k_state_name=k_st_nm,
+                        v_state_name=v_st_nm,
+                        has_qknorm_cfg=has_qk_cfg,
+                        has_conv1d_cfg=has_cv_cfg,
+                        is_hybrid_linear=False,
+                    )
+                    if l1_sig is None:
+                        l1_sig, em_sig = l1_full, em_full
+                    _compare_euf_signatures(f"{fn_tag}:full", l1_full, em_full, errors)
+
+                if lin_fn is not None:
+                    ep_l = lin_fn.params[0] if lin_fn.params else "h"
+                    l1_lin = build_l1_euf_signature(lin_fn, entry_param=ep_l)
+                    em_lin = _parse_multi_backend_layer_calls(
+                        lin_branch + "\n" + shared_tail,
+                        entry_param=ep_l,
+                        cross_layer_res=True,
+                        rec_state_name=rec_st_nm,
+                        conv_state_name=conv_st_nm,
+                        has_qknorm_cfg=has_qk_cfg,
+                        has_conv1d_cfg=has_cv_cfg,
+                        is_hybrid_linear=True,
+                    )
+                    _compare_euf_signatures(f"{fn_tag}:linear", l1_lin, em_lin, errors)
+
+        else:
+            fn = next(iter(l1.funcs.values()))
+            entry_param = fn.params[0] if fn.params else "h"
+            l1_sig = build_l1_euf_signature(fn, entry_param=entry_param)
+            layer_body = _extract_layer_loop_body(emitted_cpp)
+            if not layer_body:
+                errors.append("[EUFValidationError] Could not locate lowered L3 layer op sequence in emitted C++")
+            else:
+                k_st_nm, v_st_nm = _derive_kv_state_names(l1_sig, fn)
+                em_sig = _parse_cpp_layer_calls(
+                    layer_body,
+                    entry_param=entry_param,
+                    cross_layer_res=bool(host_ir.cross_layer_res_norm),
+                    k_state_name=k_st_nm,
+                    v_state_name=v_st_nm,
+                )
+                checked_targets.append("cpp")
+                _compare_euf_signatures("single_dense", l1_sig, em_sig, errors)
 
     # 3. Cross-target SSA op-graph integrity + Python/Triton AST syntax & unbound-global symbol check
     expected_ops = [

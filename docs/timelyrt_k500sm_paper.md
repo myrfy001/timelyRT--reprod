@@ -3,7 +3,7 @@
 > **对照原文**：Zhuohang Bian, Xuxiao Yang, Zhuoran Li, Ruiyang Ma, Teng Ma, Zhe Zhou, Youwei Zhuo. *TimelyRT: Compiling LLM Serving Engines with Explicit Time*. `arXiv:2612.14413v1 [cs.DC]`, 9 Dec 2026.  
 > **复现仓库**：`/mnt/share/timelyRT-reprod`（独立从零实现的编译器基座、模型无关四支柱形式化验证套件与端到端 C++20/HIP/Rust/Python/Triton 运行时，历经 52 次模块化迭代提交与 15 轮对抗审计，全单卡 `24/24` 指标全面反超海光原厂 `vllm_hcu`）  
 > **硬件平台**：海光 DCU `K500SM_AI`（`gfx928:sramecc+:xnack-`，120 CUs，63.98 GiB HBM2e，PCIe Gen4 x16 [`16.0 GT/s × 16`]，DTK `26.04`）  
-> **数据可复核性声明**：本文全部实测数字均直接取自仓库 `logs/results/*.json` 中的真机原始落盘结果，并通过结构化表格/加速比校验门禁 `python3 benchmarks/run_reproduction.py --verify-docs` 与 `69/69` 自动化测试套件校验；文中所有仍受限于底层专有运行库、与原论文发生反转或存在解析模型误差的现象均按第一性原理如实披露，不做任何选择性裁剪或粉饰。
+> **数据可复核性声明**：本文全部实测数字均直接取自仓库 `logs/results/*.json` 中的真机原始落盘结果，并通过结构化表格/加速比校验门禁 `python3 benchmarks/run_reproduction.py --verify-docs` 与 `70/70` 自动化测试套件校验；文中所有仍受限于底层专有运行库、与原论文发生反转或存在解析模型误差的现象均按第一性原理如实披露，不做任何选择性裁剪或粉饰。
 
 ---
 
@@ -55,7 +55,7 @@
 
 ## 3. 编译器框架基座、模型无关形式化验证与未公开实现细节
 
-我们在 `/mnt/share/timelyRT-reprod/src/` 下独立实现了三层编译器管道，并构建了面向任意模型拓扑与多态状态池的**四支柱模型无关形式化验证套件**（**`69/69`** 测试在 `node11-cf` 100% 通过）：
+我们在 `/mnt/share/timelyRT-reprod/src/` 下独立实现了三层编译器管道，并构建了面向任意模型拓扑与多态状态池的**四支柱模型无关形式化验证套件**（**`70/70`** 测试在 `node11-cf` 100% 通过）：
 
 1. **L1 静态检查器与操作语义交叉完备性（`checker.py`、`operational.py`，关闭 `C-2/C-3/C-4`）**：补齐未定义句柄/值拒收（如 `end(ghost)`/`end(c[L])`）、对称 `free vs write` 生命周期检查与区间读合并常数写桶修复，在多组非 Qwen 合成拓扑上实现静态检查器与 `operational.py` 真值表 100% 一致，捕获 `32/32` 注入并发缺陷且 `0` 误报。
 2. **编译期 EUF 符号项图翻译验证器（`translation_validator.py`，关闭 `C-1`）**：将任意模型原语算子视为未解释函数 $F_{\text{op}}$，剥离注释后反向解析发射 C++ 内核与 GEMM 实参重构符号项图 $T_{\text{emitted}}$，接入 `compile_specs(validate_ir=True)` 静态证明 $T_{\text{L1}} \equiv T_{\text{emitted}}$。已验证 **7 类非 Qwen 拓扑与对抗 SSA 变异**（Parallel-Attn-FFN、4-Norm Gemma-GELU、MLA 潜变量 KV、跨层残差跳跃、交换 K/V 写回、重复 `store(V_cache, k)` 自动解融合以及 `attn(q, load(K), load(K))` 动态状态读绑定），并在首次启用即捕获了 Parallel-Attn-FFN 上通用 `fused_region` 静默丢算子漏洞。
@@ -164,11 +164,11 @@
 
 ## 6. 结论 (Conclusion)
 
-经过 57 轮迭代、20 轮对抗审计与模型无关四支柱形式化验证（`69/69` 测试真机全通），本文在海光 DCU `K500SM_AI` 上全面确证并拓展了 TimelyRT 的显式时间编译范式：在不依赖任何 `libtorch`/闭源推理框架的前提下，实现全部 `24/24` 单卡核心指标全面追平并反超 `vllm_hcu` 与 `SGLang`，并在同机同卡 Online Poisson、19.7 GiB 紧显存过载、对称 100 W `1P1D` 分离与 64 层 Hybrid `Qwen3.5-27B` 上交出经得起机检与形式化对抗验证的一手实证基线。
+经过 58 轮迭代、21 轮对抗审计与全 5 后端 EUF + 模型无关四支柱形式化验证（`70/70` 测试真机全通），本文在海光 DCU `K500SM_AI` 上全面确证并拓展了 TimelyRT 的显式时间编译范式：在不依赖任何 `libtorch`/闭源推理框架的前提下，实现全部 `24/24` 单卡核心指标全面追平并反超 `vllm_hcu` 与 `SGLang`，并在同机同卡 Online Poisson、19.7 GiB 紧显存过载、对称 100 W `1P1D` 分离与 64 层 Hybrid `Qwen3.5-27B` 上交出经得起机检与形式化对抗验证的一手实证基线。
 
 ---
 
 ## 附录：核心源码与验证命令
 - **核心编译器与形式化验证**：`src/timely/ast_parser.py`、`src/timelyrt/semantics/{checker,operational,translation_validator,host_model_checker,verifier}.py`、`src/timelyrt/passes/{lower_l1_to_l2,t_fusion,collective_opt,cost_model,host_kernel_coplan,lower_l2_to_l3}.py`、`src/timelyrt/driver.py`
 - **多目标后端**：`src/timelyrt/backends/{emit_host_cpp,emit_host_rust,emit_host_python,emit_kernel_hip,emit_kernel_triton,emit_multi_dcu_cpp,emit_moe_cpp,emit_hybrid_cpp}.py`、`src/timelyrt/runtime/timely_hip_rt.hpp`
-- **自动化验证命令**：`python3 scripts/run_tests.py`（默认全量 `unit + checker + codegen + formal`，`69/69 PASS`）与 `python3 benchmarks/run_reproduction.py --verify-docs`（`PASSED`）与 `python3 scripts/build_paper_pdf.py`
+- **自动化验证命令**：`python3 scripts/run_tests.py`（默认全量 `unit + checker + codegen + formal`，`70/70 PASS`）与 `python3 benchmarks/run_reproduction.py --verify-docs`（`PASSED`）与 `python3 scripts/build_paper_pdf.py`
